@@ -2681,7 +2681,9 @@ pub async fn run_scanner_all_duties_concurrent_scenario(
     // Verify all 7 correctness invariants (INV-1..INV-7) & 6-source anti-vacuity!
     scanner.verify_invariants(oracle, true).await;
 
-    // Verify all clusters converged physically on disk after healing.
+    // All foreground writes and maintenance cycles have finished. Finalize any
+    // interrupted post-quorum cleanup before inspecting the recovered disk state.
+    site_a.sweep_tmp_orphans(&nodes[0]).await;
     let errs_a = site_a
         .verify_cluster_convergence("bkt-heal", &["mrf-target".to_string()])
         .await;
@@ -2947,7 +2949,7 @@ pub async fn run_scanner_cross_duty_ordering_chaos_scenario(
                 reply_drop_pct,
                 max_delay_ms,
             } => {
-                site_a.network.set_link_profile(
+                site_a.network.clog_link(
                     from,
                     to,
                     LinkFaultProfile {
@@ -2956,6 +2958,7 @@ pub async fn run_scanner_cross_duty_ordering_chaos_scenario(
                         post_apply_reply_drop_prob: f64::from(reply_drop_pct) / 100.0,
                         min_delay_ms: 1,
                         max_delay_ms,
+                        ..Default::default()
                     },
                 );
             }
@@ -2978,7 +2981,41 @@ pub async fn run_scanner_cross_duty_ordering_chaos_scenario(
                     json!({"node": node, "skew_ms": skew_ms}),
                 );
             }
-            FaultAction::BitrotShard { node, drive_idx } => {
+            FaultAction::BridgePartition {
+                left,
+                bridge,
+                right,
+            } => {
+                site_a.network.partition_bridge(&left, &bridge, &right);
+            }
+            FaultAction::PauseNode { node } => site_a.pause_node(&node),
+            FaultAction::ResumeNode { node } => site_a.resume_node(&node),
+            FaultAction::ClockDrift { node, drift_ppm } => {
+                site_a.clock.set_node_drift_ppm(&node, drift_ppm)
+            }
+            FaultAction::DriveSlow {
+                node,
+                drive_idx,
+                delay_ms,
+            } => {
+                let disk = &site_a.nodes[&node].disks[drive_idx];
+                let mut faults = disk.faults();
+                faults.min_io_delay_ms = delay_ms;
+                faults.max_io_delay_ms = delay_ms;
+                disk.set_faults(faults);
+            }
+            FaultAction::DriveFsyncError {
+                node,
+                drive_idx,
+                prob_pct,
+            } => {
+                let disk = &site_a.nodes[&node].disks[drive_idx];
+                let mut faults = disk.faults();
+                faults.fsync_error_prob = f64::from(prob_pct) / 100.0;
+                disk.set_faults(faults);
+            }
+            FaultAction::DriveBitrot { node, drive_idx }
+            | FaultAction::BitrotShard { node, drive_idx } => {
                 if live_corrupt_slots.len() < max_tolerable_fault_drives
                     && site_a.inject_object_bitrot(
                         &node,
@@ -2991,18 +3028,30 @@ pub async fn run_scanner_cross_duty_ordering_chaos_scenario(
                     live_corrupt_slots.insert((node, drive_idx));
                 }
             }
-            FaultAction::TailTruncateShard { node, drive_idx } => {
+            FaultAction::DriveTailTruncate {
+                ref node,
+                drive_idx,
+                ..
+            }
+            | FaultAction::TailTruncateShard {
+                ref node,
+                drive_idx,
+            } => {
+                let trim_bytes = match action {
+                    FaultAction::DriveTailTruncate { trim_bytes, .. } => trim_bytes,
+                    _ => 1,
+                };
                 if tier_corrupt_slots.len() < max_tolerable_fault_drives
                     && site_a.inject_object_tail_truncate(
-                        &node,
+                        node,
                         drive_idx,
                         "chaos-bkt",
                         &tier_obj.key,
                         &tier_obj.version_id,
-                        1,
+                        trim_bytes,
                     )
                 {
-                    tier_corrupt_slots.insert((node, drive_idx));
+                    tier_corrupt_slots.insert((node.clone(), drive_idx));
                 }
             }
             FaultAction::WipeDrive { node, drive_idx } => {
@@ -3233,7 +3282,9 @@ pub async fn run_scanner_drive_replacement_and_unrecoverable_bitrot_scenario(
         );
     }
 
-    // Check wiped drive was physically rebuilt for every healthy object!
+    // The replacement drive has rejoined and the final repair cycle is quiescent.
+    site_a.sweep_tmp_orphans(&slots[0].0).await;
+    // Check wiped drive was physically rebuilt for every healthy object.
     let conv = site_a
         .verify_cluster_convergence("bkt-replace", &healthy_keys)
         .await;

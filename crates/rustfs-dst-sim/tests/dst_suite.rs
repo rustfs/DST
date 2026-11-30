@@ -12,30 +12,35 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Integration test suite proving determinism and invariant preservation across
-//! all RustFS DST scenarios (7 core + 19 enterprise + 7 scanner chaos + 4 composite/hot-reload + 7 gap)
-//! and official topologies (`4x4`, `3x2`, `4x2`). Gap scenarios are also run on
-//! `1x1`, `1x4`, and `3x1`. Historical scenarios are not campaign-tested on those
-//! topologies; several of them index a second node.
+//! Tests replay, seed diversity, checker sensitivity, and storage invariants.
 
+use rustfs_dst_sim::advanced::run_oracle_mutation_self_tests;
 use rustfs_dst_sim::scenarios::{ScenarioKind, run_scenario};
 use rustfs_dst_sim::topology::TopologyKind;
 
+fn supported_scenarios(topo: TopologyKind) -> impl Iterator<Item = ScenarioKind> {
+    ScenarioKind::ALL
+        .into_iter()
+        .filter(move |scenario| scenario.supports_topology(topo))
+}
+
 #[test]
-fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 48);
+fn scenario_matrix_passes() {
+    assert_eq!(ScenarioKind::ALL.len(), 52);
     assert_eq!(ScenarioKind::GAPS.len(), 7);
-    assert_eq!(ScenarioKind::CORE.len(), 7);
-    assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
+    assert_eq!(ScenarioKind::CORE.len(), 10);
+    assert_eq!(ScenarioKind::ENTERPRISE.len(), 20);
     assert_eq!(ScenarioKind::SCANNER.len(), 11);
     assert_eq!(ScenarioKind::COMPOSITE.len(), 4);
 
     for topo in [
+        TopologyKind::OneByOne,
+        TopologyKind::OneByFour,
         TopologyKind::FourByFour,
         TopologyKind::ThreeByTwo,
         TopologyKind::FourByTwo,
     ] {
-        for scenario in ScenarioKind::ALL {
+        for scenario in supported_scenarios(topo) {
             let report = run_scenario(scenario, topo, 2026);
             assert!(
                 report.passed,
@@ -67,13 +72,33 @@ fn gap_scenarios_pass_on_1x1_1x4_and_3x1() {
 
 #[test]
 fn turmoil_tcp_scenario_follows_topology_node_count() {
+    let one_by_one = run_scenario(ScenarioKind::TurmoilTcpCluster, TopologyKind::OneByOne, 7);
+    let one_by_four = run_scenario(ScenarioKind::TurmoilTcpCluster, TopologyKind::OneByFour, 7);
     let four = run_scenario(ScenarioKind::TurmoilTcpCluster, TopologyKind::FourByFour, 7);
     let three = run_scenario(ScenarioKind::TurmoilTcpCluster, TopologyKind::ThreeByTwo, 7);
+    assert!(
+        one_by_one.passed,
+        "1x1 turmoil failed: {:?}",
+        one_by_one.violations
+    );
+    assert!(
+        one_by_four.passed,
+        "1x4 turmoil failed: {:?}",
+        one_by_four.violations
+    );
     assert!(four.passed, "4-node turmoil failed: {:?}", four.violations);
     assert!(
         three.passed,
         "3-node turmoil failed: {:?}",
         three.violations
+    );
+    assert!(
+        !four.probes.is_empty(),
+        "turmoil scenario must export CodeProbe coverage metrics"
+    );
+    assert_ne!(
+        one_by_one.trace_sha256, one_by_four.trace_sha256,
+        "1x1 and 1x4 turmoil traces collided"
     );
     assert_ne!(
         four.trace_sha256, three.trace_sha256,
@@ -82,12 +107,58 @@ fn turmoil_tcp_scenario_follows_topology_node_count() {
 }
 
 #[test]
+fn oracle_mutation_self_tests_all_pass() {
+    let results = run_oracle_mutation_self_tests();
+    assert!(results.len() >= 7);
+    for r in results {
+        assert!(r.passed, "self-test {} failed: {}", r.name, r.detail);
+    }
+}
+
+#[test]
+fn distinct_seeds_explore_distinct_traces() {
+    for topo in [
+        TopologyKind::OneByOne,
+        TopologyKind::OneByFour,
+        TopologyKind::FourByFour,
+    ] {
+        for scenario in supported_scenarios(topo) {
+            let a = run_scenario(scenario, topo, 101);
+            let b = run_scenario(scenario, topo, 202);
+            assert!(
+                a.passed,
+                "{scenario} on {topo} seed=101 failed: {:?}",
+                a.violations
+            );
+            assert!(
+                b.passed,
+                "{scenario} on {topo} seed=202 failed: {:?}",
+                b.violations
+            );
+            assert_ne!(
+                a.trace_sha256, b.trace_sha256,
+                "scenario {scenario} on {topo} produced identical trace for seed=101 and seed=202 (seed-invariant!)"
+            );
+        }
+    }
+}
+
+#[test]
 fn identical_seeds_produce_identical_passing_reports() {
-    for scenario in ScenarioKind::ALL {
-        let a = run_scenario(scenario, TopologyKind::FourByFour, 42_4242);
-        let b = run_scenario(scenario, TopologyKind::FourByFour, 42_4242);
-        assert!(a.passed, "{scenario} failed: {:?}", a.violations);
-        assert_eq!(a, b, "non-determinism detected in scenario {scenario}!");
+    for topo in [
+        TopologyKind::OneByOne,
+        TopologyKind::OneByFour,
+        TopologyKind::FourByFour,
+    ] {
+        for scenario in supported_scenarios(topo) {
+            let a = run_scenario(scenario, topo, 42_4242);
+            let b = run_scenario(scenario, topo, 42_4242);
+            assert!(a.passed, "{scenario} on {topo} failed: {:?}", a.violations);
+            assert_eq!(
+                a, b,
+                "non-determinism detected in scenario {scenario} on {topo}!"
+            );
+        }
     }
 }
 

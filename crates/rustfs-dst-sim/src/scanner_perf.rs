@@ -551,6 +551,10 @@ async fn execute_perf_run_with_perf_disks(
             .saturating_duration_since(start_instant)
             .as_millis() as u64,
     };
+    trace.push(format!(
+        "perf:{media:?}:{mode:?}:durable={:02x?}",
+        site_a.all_durable_state_hash()
+    ));
     Ok((summary, fg_ops + bg_ops))
 }
 

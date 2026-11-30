@@ -31,19 +31,19 @@ Inspired by FoundationDB's Flow simulator, Tokio [`turmoil`](https://github.com/
 
 | Crate | Purpose |
 |---|---|
-| [`rustfs-dst-runtime`](crates/rustfs-dst-runtime) | Unified traits (`Clock`, `RngSource`, `Network`, `DiskIo`, `RuntimeEnv`) with production, in-memory deterministic simulator, Tokio `turmoil` virtual TCP adapter, and `madsim` compatibility layer. |
-| [`rustfs-dst-faults`](crates/rustfs-dst-faults) | Two-stage deterministic `Buggify` injector, `CodeProbe` coverage tracker with Antithesis-compatible JSONL assertion emission, RustFS commit `CrashPoint` registry, and `SwizzleClogScheduler`. |
-| [`rustfs-dst-sim`](crates/rustfs-dst-sim) | Simulated RustFS distributed erasure-coded storage engine (`SimECStore`) with GF(2^8) Cauchy Reed-Solomon, `xl.meta` atomic two-phase commit, quorum locking, online healing, real `turmoil` TCP cluster tests, and a 6-invariant `ConsistencyOracle`. |
-| [`rustfs-dst-cli`](crates/rustfs-dst-cli) | Joshua-style parallel multi-seed runner (`rustfs-dst run`), single-seed bit-exact reproducer (`rustfs-dst repro`), and determinism prover (`rustfs-dst verify-determinism`). |
+| [`rustfs-dst-runtime`](crates/rustfs-dst-runtime) | Unified traits (`Clock`, `RngSource`, `Network`, `DiskIo`, `RuntimeEnv`) with discrete-event `SimClock` (drift, skew, STW pauses, reboot reset), `SimNetwork` (bridge/asymmetric cuts, duplicate/corrupt frames, zombie timeouts), `SimDiskIo` (ALICE reordered/partial writeback, 512B sector tearing, `fsyncgate` EIO, `EROFS`, LSE, lost writes, fail-slow I/O), Tokio `turmoil` TCP adapter, and `madsim` compatibility layer. |
+| [`rustfs-dst-faults`](crates/rustfs-dst-faults) | Deterministic `Buggify` (including FDB knob perturbation), pre-registered `CodeProbe` coverage catalog with Antithesis-compatible JSONL emission, 10-point `CrashPoint` registry (multi-drive & drive-scoped), `SwizzleClogScheduler`, and Zeller's `ddmin` counterexample shrinker. |
+| [`rustfs-dst-sim`](crates/rustfs-dst-sim) | Simulated RustFS distributed erasure-coded storage engine (`SimECStore`) with GF(2^8) Cauchy Reed-Solomon, disk-side fencing, S3 multi-versioning, atomic 2PC + post-quorum finalize, `RLock`/`WLock` + renewal, real `turmoil` TCP RS cluster, `ConsistencyOracle`, Wing-Gong/Porcupine `LinearizabilityChecker`, 52 scenarios, and 7 mutation self-tests. |
+| [`rustfs-dst-cli`](crates/rustfs-dst-cli) | Parallel multi-seed runner (`rustfs-dst run --fail-fast`), single-seed reproducer (`rustfs-dst repro`), determinism & seed-diversity prover (`rustfs-dst verify-determinism --check-seed-diversity`), and tester mutation suite (`rustfs-dst self-test`). |
 
 ## Verified Invariants
 
-1. **Sequential S3 Read-After-Write Consistency**: GET responses must match a possible current version after acknowledged or indeterminate writes and deletes. LIST is checked against acknowledged live keys and their version metadata before repair.
-2. **Bit-Exact Data Integrity**: Every readable object matches the exact SHA-256 of an acknowledged or indeterminate write for that version. Silent bitrot up to the parity limit is detected and reconstructed transparently.
-3. **Crash Atomicity (Old-or-New-Never-Mixed)**: Abrupt power loss (`SimDiskIo::crash_and_reboot`) at any RustFS `xl.meta` commit window drops un-fsynced page-cache state without corrupting previously committed versions.
-4. **Quorum Safety**: Writes fail closed on minority partitions and roll back partial drive writes cleanly; reply drops after remote apply are modeled as indeterminate outcomes.
-5. **Distributed Lock Mutual Exclusion & Monotonic Fencing**: Monotonic-clock quorum leases remain immune to wall-clock skew jumps and issue strictly increasing fencing epochs.
-6. **Heal Convergence & Zero Orphan Leaks**: Post-heal, every drive in `4x4` (16 drives, EC:4), `3x2` (6 drives, EC:3), and `4x2` (8 drives, EC:4) converges to the identical generation with zero leaked `.rustfs.sys/tmp/` artifacts.
+1. **Concurrent Linearizability & S3 Read-After-Write Consistency**: Concurrent overlapping PUT/GET/DELETE/CAS histories are verified by an exact Wing-Gong/Porcupine `LinearizabilityChecker`; sequential GET/LIST results must match quorum-committed versions (excluding provably uncommitted orphans and counting `CorruptMeta` drives as unknown).
+2. **Bit-Exact Data Integrity**: Every readable current or historical version matches the exact SHA-256 of an acknowledged or indeterminate write. Silent bitrot, 1-byte tail truncation, and latent sector errors up to the parity limit are detected and reconstructed transparently.
+3. **Crash Atomicity (ALICE + POSIX fsync)**: Abrupt power loss (`crash_and_reboot` and ALICE `crash_and_reboot_with_reordered_writeback`) across all 10 `CrashPoint` windows, `fsyncgate` EIO, `EROFS`, and phantom lost writes never corrupt previously committed versions ("old-or-new-never-mixed").
+4. **Quorum Safety & Storage-Side Fencing**: Writes fail closed on minority/bridge partitions and roll back cleanly via retained `xl.meta.bkp` (removed only on post-quorum finalize); storage drives reject zombie writers carrying stale fencing tokens after STW pauses or clock drift.
+5. **Distributed Lock Mutual Exclusion (`RLock`/`WLock`) & Monotonic Fencing**: Monotonic-clock quorum leases (with Gray-Cheriton reboot blackout and lease renewal) remain immune to wall-clock skew jumps and issue strictly increasing fencing epochs across releases.
+6. **Heal Convergence & Zero Orphan Leaks**: Post-heal, every drive in `4x4` (16 drives, EC:4), `3x2` (6 drives, EC:3), and `4x2` (8 drives, EC:4) converges to the identical `(generation, version_id)` with zero leaked `.rustfs.sys/tmp/`, zero stranded `xl.meta.bkp`, and zero un-fsynced dirty object files.
 
 ## Quickstart
 
@@ -51,8 +51,11 @@ Inspired by FoundationDB's Flow simulator, Tokio [`turmoil`](https://github.com/
 # Run the full unit and integration test suite
 cargo test --workspace
 
-# Compare two passing reports for every scenario
-cargo run --release -p rustfs-dst-cli -- verify-determinism --topology 4x4 --seed 2026
+# Run tester mutation self-tests ("Watch the Watchmen")
+cargo run --release -p rustfs-dst-cli -- self-test
+
+# Compare two passing reports AND verify seed diversity for all 52 scenarios
+cargo run --release -p rustfs-dst-cli -- verify-determinism --topology 4x4 --seed 2026 --check-seed-diversity
 
 # Run a 100-seed parallel DST campaign on 4x4 and 3x2 topologies
 cargo run --release -p rustfs-dst-cli -- run --scenario all --topology 4x4 --seeds 100
@@ -77,7 +80,7 @@ cargo run --release -p rustfs-dst-cli -- repro --scenario swizzle-clog-chaos --t
 
 ## Documentation
 
-- [Coverage Matrix (7 Core + 19 Enterprise + 7 Scanner + 4 Composite + 7 Gap)](docs/coverage-matrix.md)
+- [Scenario coverage matrix](docs/coverage-matrix.md)
 - [Architecture & Upstream Trait Adoption Blueprint (`rustfs/rustfs`)](docs/architecture.md)
 - [Simulation Backends: In-Process, Turmoil, Madsim & Antithesis](docs/antithesis.md)
 - [Jepsen Distributed Verification Companion (`rustfs/Jepsen`)](https://github.com/rustfs/Jepsen)

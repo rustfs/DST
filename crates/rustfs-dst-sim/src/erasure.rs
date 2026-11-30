@@ -209,7 +209,29 @@ pub fn reconstruct(
             available: available.len(),
         });
     }
-    let chosen = &available[..data_shards];
+    let total = data_shards + parity_shards;
+    let mut chosen: Vec<&(usize, Vec<u8>)> = Vec::with_capacity(data_shards);
+    let mut seen_indices = std::collections::BTreeSet::new();
+    for entry in available {
+        if entry.0 >= total {
+            return Err(ErasureError::InvalidParams {
+                data: data_shards,
+                parity: parity_shards,
+            });
+        }
+        if seen_indices.insert(entry.0) {
+            chosen.push(entry);
+            if chosen.len() == data_shards {
+                break;
+            }
+        }
+    }
+    if chosen.len() < data_shards {
+        return Err(ErasureError::InsufficientShards {
+            needed: data_shards,
+            available: chosen.len(),
+        });
+    }
     let shard_len = chosen[0].1.len();
     if chosen.iter().any(|(_, b)| b.len() != shard_len) {
         return Err(ErasureError::ShardLengthMismatch);

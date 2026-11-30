@@ -29,7 +29,7 @@ use bytes::Bytes;
 use rustfs_dst_faults::probe::ProbeRegistry;
 use rustfs_dst_runtime::clock::Clock;
 use rustfs_dst_runtime::disk::{DiskIo, SimDiskIo};
-use rustfs_dst_runtime::rng::SimRng;
+use rustfs_dst_runtime::rng::{RngSource, SimRng};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -542,9 +542,9 @@ async fn seal_format(disk: &SimDiskIo, deployment_id: &str, crash_before_rename:
         .await
         .ok()
         .is_some_and(|bytes| {
-            bytes
-                .windows(deployment_id.len())
-                .any(|window| window == deployment_id.as_bytes())
+            serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|value| {
+                value["deployment_id"].as_str() == Some(deployment_id) && value["version"] == 1
+            })
         })
 }
 
@@ -563,7 +563,10 @@ pub async fn run_format_bootstrap_scenario(
 ) -> u64 {
     let rng = SimRng::from_seed(seed).fork("format-bootstrap");
     let disk = SimDiskIo::new("boot-0", rng.fork("disk"));
-    let interrupted_retryable = seal_format(&disk, "deploy-1", true).await;
+    let deployment_id = rng.gen_uuid_v4().to_string();
+    let pool_meta =
+        serde_json::to_vec(&json!({"pool": deployment_id})).expect("serialize pool metadata");
+    let interrupted_retryable = seal_format(&disk, &deployment_id, true).await;
     let mut boot = NodeBoot {
         resolves_local: true,
         configured_drives: topology.total_drives.max(1),
@@ -593,17 +596,13 @@ pub async fn run_format_bootstrap_scenario(
         .read_file(".rustfs.sys/format.json")
         .await
         .ok()
-        .is_some_and(|bytes| {
-            !bytes
-                .windows(b"deploy-1".len())
-                .any(|window| window == b"deploy-1")
-        });
+        .is_some_and(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).is_err());
     boot.format = FormatState::Poison;
     boot.ready = false;
     boot.peer_dials = 0;
     boot.reboot();
     let poison_not_ready = poison_visible && !boot.ready && boot.peer_dials == 0;
-    let repaired = seal_format(&disk, "deploy-1", false).await;
+    let repaired = seal_format(&disk, &deployment_id, false).await;
     boot.format = FormatState::Sealed;
     boot.reboot();
     let repaired_ready = repaired && boot.ready;
@@ -616,12 +615,9 @@ pub async fn run_format_bootstrap_scenario(
 
     let peer = SimDiskIo::new("boot-peer", rng.fork("peer"));
     peer.create_dir_all(".rustfs.sys").await.expect("peer dir");
-    peer.write_file(
-        ".rustfs.sys/pool.meta",
-        Bytes::from_static(br#"{"pool":"deploy-1"}"#),
-    )
-    .await
-    .expect("peer pool meta");
+    peer.write_file(".rustfs.sys/pool.meta", Bytes::copy_from_slice(&pool_meta))
+        .await
+        .expect("peer pool meta");
     peer.fsync_file(".rustfs.sys/pool.meta")
         .await
         .expect("fsync pool");
@@ -632,10 +628,7 @@ pub async fn run_format_bootstrap_scenario(
         .await
         .expect("rejoin dir");
     rejoining
-        .write_file(
-            ".rustfs.sys/pool.meta",
-            Bytes::from_static(br#"{"pool":"deploy-1"}"#),
-        )
+        .write_file(".rustfs.sys/pool.meta", Bytes::copy_from_slice(&pool_meta))
         .await
         .expect("rejoin pool meta");
     rejoining
@@ -656,7 +649,7 @@ pub async fn run_format_bootstrap_scenario(
         .await
         .expect("read local pool");
     let pool_matches = peer_meta == local_meta;
-    let rebuilt = pool_matches && seal_format(&rejoining, "deploy-1", false).await;
+    let rebuilt = pool_matches && seal_format(&rejoining, &deployment_id, false).await;
 
     let ok = interrupted_retryable
         && sealed_ready
@@ -681,7 +674,11 @@ pub async fn run_format_bootstrap_scenario(
             "bootstrap became ready with a partial format, poison file, or zero local drives",
         );
     }
-    trace.push(format!("bootstrap:ok={ok}:topology={}", topology.name));
+    trace.push(format!(
+        "bootstrap:ok={ok}:topology={}:rejoined_disk={}",
+        topology.name,
+        hex_bytes(rejoining.durable_state_hash())
+    ));
     6
 }
 
@@ -720,12 +717,15 @@ pub async fn run_conditional_etag_scenario(
         .get_object(&nodes[0], bucket, key)
         .await
         .expect("read after unquoted match");
+    let rng = cluster.rng.fork("conditional-replacement");
+    let mut replacement = vec![0u8; 1 + rng.gen_range_usize(1024)];
+    rng.fill_bytes(&mut replacement);
     let quoted_match = cluster
         .put_object(
             &nodes[0],
             bucket,
             key,
-            b"match-quoted",
+            &replacement,
             PutConditions {
                 if_match_sha256: Some(format!("\"{}\"", current.payload_sha256)),
                 ..PutConditions::default()
@@ -822,7 +822,8 @@ pub async fn run_conditional_etag_scenario(
         conditional_read(&live.payload_sha256, &inline, None, Some("nope")),
         ConditionalRead::Failed
     );
-    let writes_ok = unquoted_match.is_ok()
+    let writes_ok = live.payload == replacement
+        && unquoted_match.is_ok()
         && quoted_match.is_ok()
         && matches!(wrong, Err(StoreError::PreconditionFailed))
         && matches!(none_unquoted, Err(StoreError::PreconditionFailed))

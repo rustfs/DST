@@ -1,8 +1,8 @@
-# RustFS DST Coverage Matrix (7 Core + 19 Enterprise + 7 Scanner + 4 Composite & Hot-Reload + 7 Gap)
+# RustFS DST scenario coverage matrix
 
 Issue numbers below are the upstream behavior a scenario is intended to pin. A green DST run executes this repository's simulator (`SimECStore` or a smaller state machine). It is not a pass of `rustfs/rustfs`.
 
-## Core Storage & Consensus Scenarios (7)
+## Core Storage & Consensus Scenarios (10, `--scenario core`)
 
 | Scenario Slug | Verified Invariants & Fault Modes |
 |---|---|
@@ -10,11 +10,14 @@ Issue numbers below are the upstream behavior a scenario is intended to pin. A g
 | `crash-consistency` | Exhaustive `xl.meta` commit `CrashPoint` windows + `SimDiskIo::crash_and_reboot` un-fsynced page-cache drop ("old-or-new-never-mixed") |
 | `bitrot-heal` | Silent bitrot up to `parity_shards` drives, SHA-256 detection, GF(2^8) RS reconstruction, online healing |
 | `multipart-commit` | Staged parts, mid-commit crash, all-or-nothing visibility, abort cleanup |
-| `distributed-lock-skew` | Quorum lock mutual exclusion & strictly monotonic fencing epochs under +60s wall-clock jumps |
-| `turmoil-tcp-cluster` | Real Tokio `turmoil::Sim` 4-node virtual TCP cluster (`partition`, `hold`, `release`, `repair`) |
-| `swizzle-clog-chaos` | Combined partitions, asymmetric link cuts, link clog, post-apply reply drops, crashes, drive faults, and convergence |
+| `distributed-lock-skew` | Quorum lock mutual exclusion & strictly monotonic fencing epochs under +30..90s wall-clock jumps |
+| `turmoil-tcp-cluster` | Real Tokio `turmoil::Sim` virtual-TCP 2PC RS quorum cluster with per-host `SimDiskIo` crash/bounce, `fail_rate`, `partition`, `hold`, `release`, `repair`, and `CodeProbe` telemetry |
+| `swizzle-clog-chaos` | Combined symmetric/bridge/asymmetric partitions, link clog, reply drops, STW pauses, crashes, fail-slow/`fsync`/bitrot/tail-truncate drive faults, clock drift, and convergence |
+| `concurrent-linearizability` | True discrete-event (`auto_advance=false`) 4-client overlapping PUT/GET/DELETE/CAS + nemesis verified by exact Wing-Gong/Porcupine `LinearizabilityChecker` |
+| `fs-crash-matrix` | Exhaustive 9-point `CrashPoint` matrix (multi-drive, multipart post-commit, delete, heal), ALICE reordered/partial writeback + sector tearing, `fsyncgate` EIO, `EROFS`, LSE, phantom lost writes, and `CorruptMeta` quorum-intersection survival |
+| `gray-failure-fencing` | Fail-slow drives (FAST '18), monotonic clock drift, STW node pauses, zombie stale-fence rejection at storage drives, `RLock`/`WLock` + lease renewal, and non-transitive bridge partitions |
 
-## Enterprise Domain Scenarios (19)
+## Enterprise Domain Scenarios (20, `--scenario enterprise`)
 
 | # | Scenario Slug | Domain | Chaos States & Key Invariants |
 |---:|---|---|---|
@@ -36,7 +39,8 @@ Issue numbers below are the upstream behavior a scenario is intended to pin. A g
 | 16 | `tiered-remote-restore` | Tiered Remote Restore | `RestoreObject` bit-exactness, tier outage retry, anti-rollback protection (`#3074` never bumps `mod_time`), hot-cache TTL eviction keeping cold stub intact |
 | 17 | `s3-tables` | S3 Tables | Table Buckets, Namespaces, concurrent Iceberg `UpdateTableMetadataLocation` `versionToken` CAS + crashes -> strictly 1 winner/token, unbroken snapshot lineage |
 | 18 | `capacity-quota` | Capacity Quota | `HARD` & `FIFO` quotas across `PUT`, `CopyObject` (`#7947`), multipart reserve/abort, deletes, and WORM-safe FIFO eviction -> zero over-quota breach or byte leak |
-| 19 | `on-demand-migration` | On-Demand Migration | Lazy pull-through from legacy S3/MinIO, legacy outage, background sync -> local `PutObject` & delete tombstones strictly shadow legacy source (zero resurrection) |
+| 19 | `on-demand-migration` | On-Demand Migration | Lazy pull-through from legacy S3/MinIO, crash durability, legacy outage, background sync -> local `PutObject` & delete tombstones strictly shadow legacy source (zero resurrection) |
+| 20 | `s3-versioning-consistency` | S3 Versioning | Multi-version `PutObject`/`GetObject(versionId)`/`ListObjectVersions`, bitrot on non-current versions, delete-marker creation & permanent removal resurrecting prior version, permanent version deletion, and heal convergence |
 
 ## Scanner-Centric Issue-Driven Chaos Scenarios (7, `--scenario scanner`)
 
@@ -50,7 +54,7 @@ Mapped directly to 75+ real `rustfs/rustfs` and `rustfs/backlog` scanner, heal, 
 | S4 | `scanner-deep-bitrot-heal` | `#5821`, `#5837`, `#8005`, `#8007`, `#5863`, `#8015`, `#8377`, `#8764`, `backlog#2905` | Real `SimECStore` in-place bitrot heal avoiding `EEXIST`, `xl.meta` CRC/JSON bitrot classification & repair, 1-byte tail-truncated shard (`SimDiskIo::inject_tail_truncate`) detection & RS rebuild, stale delete-marker reconciliation on drive rejoin, accurate `drives_healed` count, Deep-mode cadence budget, batched multi-drive replacement generation |
 | S5 | `scanner-delete-recovery-and-enospc` | `#9517`, `#9560`, `#8464`, `#8666`, `#9673`, `#9594`, `#9461`, `#9647`, `#9015`, `backlog#3286` | Mid-delete crash consistency (zero phantom invisible keys or bucket resurrection), outdated generation reconciliation on rejoined drive, ignoring `.rustfs` system dirs, per-key exponential backoff + quarantine for ambiguous legacy residue, `DeleteObject` succeeding on 100%-full (`ENOSPC`) drive to reclaim space, sub-quorum stale multipart cleanup |
 | S6 | `scanner-ilm-repl-tier-coupling` | `#8620`, `#8454`, `#8768`, `#9354`, `#9670`, `#8834`, `#8758`, `#9434`, `#8321`, `#7959`, `#8362`, `backlog#2606` | Deleted lifecycle rule stops expiring across restart, benign `ObjectNotFound` on 500 already-deleted objects with O(1) heap, replication existing-object backfill resume across restart & zero site-repl size inflation, live delete HEAD 405 avoiding infinite HEAL loop, restore copy-back atomicity, tierless no-op & single-leader tier recovery skipping `FileCorrupt` orphans |
-| S7 | `scanner-pacing-memory-and-pool-fence` | `#8456`, `#8961`, `#8121`, `#8477`, `#9469`, `#9488`, `#7967`, `#8667`, `#7968`, `#9196`, `#8564`, `backlog#2932`, `backlog#3296`, `backlog#2147` | Strictly bounded scanner `old_cache` working set, dynamic concurrency recovery after transient `GetObject`, online local drive recovery from transient fault, lock-free periodic status reads, >64 `part.N` paginated probe, decommission/rebalance/migration pause-backlog proof monotonicity, source-cleanup 5s lock-timeout retry, zero `FileCorrupt` during live listing |
+| S7 | `scanner-pacing-memory-and-pool-fence` | `#8456`, `#8961`, `#8121`, `#8477`, `#9469`, `#9488`, `#7967`, `#8667`, `#7968`, `#9196`, `#8564`, `backlog#2932`, `backlog#3296`, `backlog#2147` | Strictly bounded scanner `old_cache` working set, dynamic concurrency recovery after transient `GetObject`, online local drive recovery from transient fault, lock-free periodic status reads, >64 `part.N` paginated probe, durable pause-backlog proof monotonicity across reboot, source-cleanup 5s lock-timeout retry, zero `FileCorrupt` during live listing |
 
 ## Composite Multi-Pool & Zero-Downtime Hot-Reload Scenarios (4, `--scenario composite` / `--scenario hot-reload`)
 

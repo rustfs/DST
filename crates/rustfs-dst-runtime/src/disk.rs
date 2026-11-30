@@ -16,9 +16,13 @@
 //!
 //! [`SimDiskIo`] explicitly separates the **volatile page cache** from the
 //! **durable media layer** so that RustFS's write-temp -> `fsync_file` ->
-//! `rename` -> `fsync_dir` durability protocol can be tested against abrupt
-//! power loss ([`SimDiskIo::crash_and_reboot`]), torn writes, silent bitrot,
-//! `ENOSPC`, and drive-offline faults.
+//! `rename` -> `fsync_dir` durability protocol can be tested against:
+//! - Abrupt power loss ([`SimDiskIo::crash_and_reboot`])
+//! - ALICE-style reordered/partial dirty page-cache writeback & silent sector
+//!   tearing ([`SimDiskIo::crash_and_reboot_with_reordered_writeback`])
+//! - Torn writes, silent bitrot, tail truncation, latent sector errors (LSE),
+//!   phantom/lost writes, `fsync` EIO ("fsyncgate"), `ENOSPC`, `EROFS`
+//!   read-only mounts, fail-slow drive latency, and offline drives.
 
 use crate::clock::{Clock, SimClock};
 use crate::rng::{RngSource, SimRng};
@@ -176,6 +180,8 @@ pub enum DiskError {
     Offline,
     #[error("no space left on device (ENOSPC)")]
     NoSpace,
+    #[error("read-only filesystem (EROFS): {0}")]
+    ReadOnly(String),
     #[error("injected I/O error: {0}")]
     Io(String),
     #[error("invalid path: {0}")]
@@ -232,6 +238,7 @@ fn map_io_err(path: &str, err: std::io::Error) -> DiskError {
         std::io::ErrorKind::NotFound => DiskError::NotFound(path.to_string()),
         std::io::ErrorKind::AlreadyExists => DiskError::AlreadyExists(path.to_string()),
         std::io::ErrorKind::StorageFull => DiskError::NoSpace,
+        std::io::ErrorKind::ReadOnlyFilesystem => DiskError::ReadOnly(path.to_string()),
         _ => DiskError::Io(err.to_string()),
     }
 }
@@ -346,14 +353,34 @@ impl DiskIo for RealDiskIo {
 pub struct DiskFaultConfig {
     /// Drive completely unreachable (`DiskError::Offline`).
     pub offline: bool,
+    /// Drive remounted read-only (`DiskError::ReadOnly` on all mutating ops).
+    #[serde(default)]
+    pub read_only: bool,
     /// Optional byte quota; writes exceeding this fail with `DiskError::NoSpace`.
     pub capacity_bytes: Option<u64>,
-    /// Probability `[0.0, 1.0]` of an injected write I/O error.
+    /// Probability `[0.0, 1.0]` of an injected write/rename/remove I/O error.
     pub write_error_prob: f64,
-    /// Probability `[0.0, 1.0]` of an injected read I/O error.
+    /// Probability `[0.0, 1.0]` of an injected read/list/stat I/O error.
     pub read_error_prob: f64,
     /// Probability `[0.0, 1.0]` that a write tears (persists only a prefix) before returning `Io`.
     pub torn_write_prob: f64,
+    /// Probability `[0.0, 1.0]` that `fsync_file` or `fsync_dir` fails with EIO ("fsyncgate").
+    #[serde(default)]
+    pub fsync_error_prob: f64,
+    /// Probability `[0.0, 1.0]` of a phantom/lost write where `fsync_file` returns `Ok(())`
+    /// while silently failing to persist the new bytes to durable media.
+    #[serde(default)]
+    pub lost_write_prob: f64,
+    /// Minimum virtual I/O latency in milliseconds (fail-slow gray-failure drive modeling).
+    #[serde(default)]
+    pub min_io_delay_ms: u64,
+    /// Maximum virtual I/O latency in milliseconds.
+    #[serde(default)]
+    pub max_io_delay_ms: u64,
+    /// Probability `[0.0, 1.0]` per dirty inode/dir entry of partial/reordered page-cache
+    /// flush during [`SimDiskIo::crash_and_reboot_with_reordered_writeback`].
+    #[serde(default)]
+    pub partial_flush_prob: f64,
 }
 
 /// Inode tracked separately from directory entries so file bytes and names
@@ -402,6 +429,8 @@ struct SimDiskInner {
     next_inode: u64,
     root: u64,
     faults: DiskFaultConfig,
+    /// Inode IDs affected by persistent Latent Sector Errors (LSE) returning EIO on read.
+    lse_inodes: BTreeSet<u64>,
     /// Total power-loss crashes simulated on this drive.
     crash_count: u64,
     /// Optional virtual performance & queue-contention profile.
@@ -433,6 +462,7 @@ impl SimDiskInner {
             next_inode: 2,
             root,
             faults: DiskFaultConfig::default(),
+            lse_inodes: BTreeSet::new(),
             crash_count: 0,
             perf: None,
             head_busy: false,
@@ -505,6 +535,15 @@ impl SimDiskInner {
     fn ensure_online(&self) -> Result<(), DiskError> {
         if self.faults.offline {
             Err(DiskError::Offline)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn ensure_writable(&self, path: &str) -> Result<(), DiskError> {
+        self.ensure_online()?;
+        if self.faults.read_only {
+            Err(DiskError::ReadOnly(path.to_string()))
         } else {
             Ok(())
         }
@@ -593,6 +632,107 @@ impl SimDiskInner {
         self.crash_count += 1;
     }
 
+    /// ALICE-style crash consistency simulation (Pillai et al., OSDI '14):
+    /// before power loss, dirty page-cache data and directory entries may be
+    /// partially flushed out of order, and dirty file overwrites can tear at
+    /// sector boundaries (mixing old durable blocks with new volatile bytes or
+    /// zero-filled tails) without ever having returned `EIO` to `write_file`.
+    fn crash_and_reboot_with_reordered_writeback(&mut self, rng: &SimRng) {
+        let flush_prob = if self.faults.partial_flush_prob > 0.0 {
+            self.faults.partial_flush_prob
+        } else {
+            0.5
+        };
+
+        let inode_ids: Vec<u64> = self.inodes.keys().copied().collect();
+        for id in inode_ids {
+            let Some(inode) = self.inodes.get_mut(&id) else {
+                continue;
+            };
+            if inode.is_dir {
+                // Independently flush a random subset of dirty directory additions/removals.
+                let mut next_durable = inode.durable_children.clone();
+                let all_names: BTreeSet<String> = inode
+                    .volatile_children
+                    .keys()
+                    .chain(inode.durable_children.keys())
+                    .cloned()
+                    .collect();
+                for name in all_names {
+                    let v = inode.volatile_children.get(&name).copied();
+                    let d = inode.durable_children.get(&name).copied();
+                    if v != d && rng.gen_bool(flush_prob) {
+                        match v {
+                            Some(child_id) => {
+                                next_durable.insert(name, child_id);
+                            }
+                            None => {
+                                next_durable.remove(&name);
+                            }
+                        }
+                    }
+                }
+                inode.durable_children = next_durable.clone();
+                inode.volatile_children = next_durable;
+            } else {
+                let is_dirty = inode
+                    .durable_data
+                    .as_ref()
+                    .is_none_or(|d| d != &inode.volatile_data);
+                if is_dirty && rng.gen_bool(flush_prob) {
+                    // Decide between full out-of-order flush vs silent power-loss sector tear.
+                    let roll = rng.gen_range_usize(3);
+                    let persisted = match roll {
+                        0 => inode.volatile_data.clone(),
+                        1 => {
+                            // Silent prefix tear (e.g., partial sector writeback / zero tail).
+                            let v = &inode.volatile_data;
+                            if v.len() > 1 {
+                                let cut = if v.len() > 512 {
+                                    (1 + rng.gen_range_usize(v.len() / 512)) * 512
+                                } else {
+                                    1 + rng.gen_range_usize(v.len() - 1)
+                                }
+                                .min(v.len() - 1);
+                                let mut torn = Vec::with_capacity(v.len());
+                                torn.extend_from_slice(&v[..cut]);
+                                if let Some(old) = &inode.durable_data {
+                                    // Mix prefix of new bytes with suffix of old durable bytes!
+                                    if old.len() > cut {
+                                        torn.extend_from_slice(&old[cut..]);
+                                    } else {
+                                        torn.resize(v.len(), 0u8);
+                                    }
+                                } else {
+                                    torn.resize(v.len(), 0u8);
+                                }
+                                Bytes::from(torn)
+                            } else {
+                                Bytes::new()
+                            }
+                        }
+                        _ => {
+                            // Zero-length or partial truncation on un-fsynced write.
+                            let v = &inode.volatile_data;
+                            if v.len() > 1 {
+                                let cut = 1 + rng.gen_range_usize(v.len() - 1);
+                                v.slice(..cut)
+                            } else {
+                                Bytes::new()
+                            }
+                        }
+                    };
+                    inode.durable_data = Some(persisted.clone());
+                    inode.volatile_data = persisted;
+                } else {
+                    inode.volatile_data = inode.durable_data.clone().unwrap_or_else(Bytes::new);
+                }
+            }
+        }
+        self.gc_unreachable();
+        self.crash_count += 1;
+    }
+
     fn gc_unreachable(&mut self) {
         let mut reachable = BTreeSet::new();
         let mut stack = vec![self.root];
@@ -605,6 +745,7 @@ impl SimDiskInner {
             }
         }
         self.inodes.retain(|id, _| reachable.contains(id));
+        self.lse_inodes.retain(|id| reachable.contains(id));
     }
 
     fn walk(
@@ -612,9 +753,13 @@ impl SimDiskInner {
         id: u64,
         prefix: &str,
         durable: bool,
+        visited: &mut BTreeSet<u64>,
         files: &mut Vec<(String, Bytes)>,
         dirs: &mut Vec<String>,
     ) {
+        if !visited.insert(id) {
+            return;
+        }
         if let Some(inode) = self.inodes.get(&id)
             && inode.is_dir
         {
@@ -633,7 +778,7 @@ impl SimDiskInner {
                 continue;
             };
             if inode.is_dir {
-                self.walk(*child, &path, durable, files, dirs);
+                self.walk(*child, &path, durable, visited, files, dirs);
             } else {
                 let data = if durable {
                     inode.durable_data.clone().unwrap_or_else(Bytes::new)
@@ -722,9 +867,10 @@ fn split_parent(path: &str) -> (&str, &str) {
 ///   reachable from the root. It does not flush dirty file data.
 /// - **Power loss ([`SimDiskIo::crash_and_reboot`])**: restores every inode
 ///   from its durable bytes and durable directory links.
-/// - **Bitrot ([`SimDiskIo::inject_bitrot`])**: flips a deterministic byte in a
-///   persisted file on both layers to test checksum detection & erasure healing.
-/// - **Capacity, EIO, torn writes, and offline drives**.
+/// - **ALICE reordered writeback ([`SimDiskIo::crash_and_reboot_with_reordered_writeback`])**:
+///   explores partial out-of-order page-cache flushes and silent sector tears.
+/// - **Bitrot, tail truncation, LSE, lost writes, `fsync` EIO, `EROFS`, fail-slow
+///   I/O latency, `ENOSPC`, torn writes, and offline drives**.
 #[derive(Clone, Debug)]
 pub struct SimDiskIo {
     inner: Arc<Mutex<SimDiskInner>>,
@@ -738,6 +884,16 @@ impl SimDiskIo {
             inner: Arc::new(Mutex::new(SimDiskInner::empty(id.into()))),
             rng,
             clock: None,
+        }
+    }
+
+    /// Create a simulated disk attached to a [`SimClock`] so fail-slow I/O
+    /// latency faults (`min_io_delay_ms` / `max_io_delay_ms`) advance virtual time.
+    pub fn with_clock(id: impl Into<String>, rng: SimRng, clock: SimClock) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(SimDiskInner::empty(id.into()))),
+            rng,
+            clock: Some(clock),
         }
     }
 
@@ -959,9 +1115,36 @@ impl SimDiskIo {
         inner.faults = faults;
     }
 
+    pub fn faults(&self) -> DiskFaultConfig {
+        self.inner
+            .lock()
+            .expect("SimDiskIo lock poisoned")
+            .faults
+            .clone()
+    }
+
     pub fn set_offline(&self, offline: bool) {
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
         inner.faults.offline = offline;
+    }
+
+    pub fn set_read_only(&self, read_only: bool) {
+        let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        inner.faults.read_only = read_only;
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.inner
+            .lock()
+            .expect("SimDiskIo lock poisoned")
+            .faults
+            .read_only
+    }
+
+    pub fn set_io_delay_ms(&self, min_ms: u64, max_ms: u64) {
+        let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        inner.faults.min_io_delay_ms = min_ms;
+        inner.faults.max_io_delay_ms = max_ms.max(min_ms);
     }
 
     pub fn set_capacity_bytes(&self, capacity_bytes: Option<u64>) {
@@ -977,6 +1160,27 @@ impl SimDiskIo {
             .offline
     }
 
+    async fn maybe_io_delay(&self) {
+        let Some(clock) = &self.clock else {
+            return;
+        };
+        let (min_ms, max_ms) = {
+            let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+            (inner.faults.min_io_delay_ms, inner.faults.max_io_delay_ms)
+        };
+        if max_ms == 0 {
+            return;
+        }
+        let delay_ms = if max_ms <= min_ms {
+            min_ms
+        } else {
+            min_ms + self.rng.gen_range_usize((max_ms - min_ms + 1) as usize) as u64
+        };
+        if delay_ms > 0 {
+            clock.sleep(Duration::from_millis(delay_ms)).await;
+        }
+    }
+
     /// Simulate an abrupt power failure and reboot: every un-fsynced write or
     /// directory mutation is lost, and the OS boots from the durable image.
     pub fn crash_and_reboot(&self) {
@@ -984,9 +1188,16 @@ impl SimDiskIo {
         inner.crash_and_reboot();
     }
 
+    /// Simulate an ALICE-style power failure where dirty page-cache writes and
+    /// directory entries may be partially flushed out-of-order or silently torn
+    /// at sector boundaries before reboot.
+    pub fn crash_and_reboot_with_reordered_writeback(&self) {
+        let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        inner.crash_and_reboot_with_reordered_writeback(&self.rng);
+    }
+
     /// Deterministically corrupt one byte of `path` on both volatile and durable
-    /// layers when they still have the same length (silent bitrot). Returns
-    /// `true` if the file existed and was flipped.
+    /// layers (silent bitrot). Returns `true` if the file existed and was flipped.
     pub fn inject_bitrot(&self, path: &str) -> bool {
         let Ok(norm) = normalize_path(path) else {
             return false;
@@ -1009,17 +1220,41 @@ impl SimDiskIo {
         corrupted[idx] ^= 0xFF;
         let bytes = Bytes::from(corrupted);
         let inode = inner.inodes.get_mut(&id).expect("inode");
-        if inode
-            .durable_data
-            .as_ref()
-            .is_some_and(|durable| durable.len() == existing.len())
+        if let Some(durable_bytes) = inode.durable_data.as_ref()
+            && !durable_bytes.is_empty()
         {
-            let mut durable = inode.durable_data.as_ref().expect("durable bytes").to_vec();
-            durable[idx] ^= 0xFF;
+            let mut durable = durable_bytes.to_vec();
+            let d_idx = idx % durable.len();
+            durable[d_idx] ^= 0xFF;
             inode.durable_data = Some(Bytes::from(durable));
         }
         inode.volatile_data = bytes;
         true
+    }
+
+    /// Deterministically inject a persistent Latent Sector Error (LSE) on `path`:
+    /// subsequent reads of that inode fail with `DiskError::Io("latent sector error")`
+    /// until the file is rewritten or replaced.
+    pub fn inject_latent_sector_error(&self, path: &str) -> bool {
+        let Ok(norm) = normalize_path(path) else {
+            return false;
+        };
+        let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        let Some(id) = inner.lookup(&norm, false) else {
+            return false;
+        };
+        if inner.inodes.get(&id).is_some_and(|inode| !inode.is_dir) {
+            inner.lse_inodes.insert(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clear all injected latent sector errors on this drive.
+    pub fn clear_latent_sector_errors(&self) {
+        let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        inner.lse_inodes.clear();
     }
 
     /// Deterministically truncate `trim_bytes` from the tail of `path` on both
@@ -1048,12 +1283,10 @@ impl SimDiskIo {
         let new_len = existing.len() - trim_bytes;
         let truncated = existing.slice(..new_len);
         let inode = inner.inodes.get_mut(&id).expect("inode");
-        if inode
-            .durable_data
-            .as_ref()
-            .is_some_and(|durable| durable.len() == existing.len())
+        if let Some(durable_bytes) = inode.durable_data.as_ref()
+            && durable_bytes.len() > trim_bytes
         {
-            inode.durable_data = Some(truncated.clone());
+            inode.durable_data = Some(durable_bytes.slice(..durable_bytes.len() - trim_bytes));
         }
         inode.volatile_data = truncated;
         true
@@ -1097,30 +1330,79 @@ impl SimDiskIo {
     /// Return all file paths currently present in the volatile image.
     pub fn all_files(&self) -> Vec<String> {
         let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        let mut visited = BTreeSet::new();
         let mut files = Vec::new();
         let mut dirs = Vec::new();
-        inner.walk(inner.root, "", false, &mut files, &mut dirs);
+        inner.walk(inner.root, "", false, &mut visited, &mut files, &mut dirs);
         files.into_iter().map(|(path, _)| path).collect()
     }
 
-    /// Compute a deterministic SHA-256 digest of the durable namespace.
-    pub fn durable_state_hash(&self) -> [u8; 32] {
+    /// Return all file paths currently present in the durable (post-fsync) image.
+    pub fn durable_files(&self) -> Vec<String> {
         let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        let mut visited = BTreeSet::new();
         let mut files = Vec::new();
         let mut dirs = Vec::new();
-        inner.walk(inner.root, "", true, &mut files, &mut dirs);
+        inner.walk(inner.root, "", true, &mut visited, &mut files, &mut dirs);
+        files.into_iter().map(|(path, _)| path).collect()
+    }
+
+    /// Return paths whose volatile contents or visibility are NOT yet durably synced.
+    pub fn dirty_file_paths(&self) -> Vec<String> {
+        let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        let mut v_visited = BTreeSet::new();
+        let mut v_files = Vec::new();
+        let mut v_dirs = Vec::new();
+        inner.walk(
+            inner.root,
+            "",
+            false,
+            &mut v_visited,
+            &mut v_files,
+            &mut v_dirs,
+        );
+
+        let mut d_visited = BTreeSet::new();
+        let mut d_files = Vec::new();
+        let mut d_dirs = Vec::new();
+        inner.walk(
+            inner.root,
+            "",
+            true,
+            &mut d_visited,
+            &mut d_files,
+            &mut d_dirs,
+        );
+
+        let d_map: BTreeMap<String, Bytes> = d_files.into_iter().collect();
+        let mut dirty = Vec::new();
+        for (path, data) in v_files {
+            if d_map.get(&path) != Some(&data) {
+                dirty.push(path);
+            }
+        }
+        dirty
+    }
+
+    /// Compute a collision-free length-prefixed SHA-256 digest of the durable namespace.
+    pub fn durable_state_hash(&self) -> [u8; 32] {
+        let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        let mut visited = BTreeSet::new();
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
+        inner.walk(inner.root, "", true, &mut visited, &mut files, &mut dirs);
         let mut hasher = Sha256::new();
         for dir in dirs {
-            hasher.update(b"D:");
+            hasher.update(b"D");
+            hasher.update((dir.len() as u64).to_le_bytes());
             hasher.update(dir.as_bytes());
-            hasher.update(b"\n");
         }
         for (path, data) in files {
-            hasher.update(b"F:");
+            hasher.update(b"F");
+            hasher.update((path.len() as u64).to_le_bytes());
             hasher.update(path.as_bytes());
-            hasher.update(b"=");
+            hasher.update((data.len() as u64).to_le_bytes());
             hasher.update(&data);
-            hasher.update(b"\n");
         }
         hasher.finalize().into()
     }
@@ -1149,6 +1431,7 @@ fn normalize_path(raw: &str) -> Result<String, DiskError> {
 impl DiskIo for SimDiskIo {
     async fn create_dir_all(&self, path: &str) -> Result<(), DiskError> {
         let norm = normalize_path(path)?;
+        self.maybe_io_delay().await;
         {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
             inner.ensure_online()?;
@@ -1156,7 +1439,7 @@ impl DiskIo for SimDiskIo {
         }
         self.simulate_io(DiskOpKind::Meta, 0).await;
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
-        inner.ensure_online()?;
+        inner.ensure_writable(path)?;
         inner.ensure_volatile_dir(&norm)?;
         Ok(())
     }
@@ -1166,6 +1449,7 @@ impl DiskIo for SimDiskIo {
         if norm.is_empty() {
             return Err(DiskError::InvalidPath(path.to_string()));
         }
+        self.maybe_io_delay().await;
         let len = data.len() as u64;
         {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
@@ -1198,7 +1482,7 @@ impl DiskIo for SimDiskIo {
         }
         self.simulate_io(DiskOpKind::Write, len).await;
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
-        inner.ensure_online()?;
+        inner.ensure_writable(path)?;
         let (parent_path, name) = split_parent(&norm);
         let parent_id = inner.ensure_volatile_dir(parent_path)?;
         let existing = inner
@@ -1230,6 +1514,8 @@ impl DiskIo for SimDiskIo {
         };
         if let Some(id) = existing {
             inner.inodes.get_mut(&id).expect("file inode").volatile_data = stored;
+            // Rewriting an inode remaps bad sectors on healthy rewrite.
+            inner.lse_inodes.remove(&id);
         } else {
             let id = inner.alloc(false);
             inner.inodes.get_mut(&id).expect("new file").volatile_data = stored;
@@ -1248,6 +1534,7 @@ impl DiskIo for SimDiskIo {
 
     async fn read_file(&self, path: &str) -> Result<Bytes, DiskError> {
         let norm = normalize_path(path)?;
+        self.maybe_io_delay().await;
         let (result, len) = {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
             inner.ensure_online()?;
@@ -1257,6 +1544,9 @@ impl DiskIo for SimDiskIo {
             let id = inner
                 .lookup(&norm, false)
                 .ok_or_else(|| DiskError::NotFound(path.to_string()))?;
+            if inner.lse_inodes.contains(&id) {
+                return Err(DiskError::Io(format!("latent sector error on {path}")));
+            }
             let inode = inner.inodes.get(&id).expect("inode");
             if inode.is_dir {
                 return Err(DiskError::InvalidPath(path.to_string()));
@@ -1279,6 +1569,7 @@ impl DiskIo for SimDiskIo {
         if src.is_empty() || dst.is_empty() {
             return Err(DiskError::InvalidPath(from.to_string()));
         }
+        self.maybe_io_delay().await;
         {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
             inner.ensure_online()?;
@@ -1299,7 +1590,7 @@ impl DiskIo for SimDiskIo {
         }
         self.simulate_io(DiskOpKind::Meta, 0).await;
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
-        inner.ensure_online()?;
+        inner.ensure_writable(to)?;
         let (src_parent, src_name) = split_parent(&src);
         let src_parent_id = inner
             .lookup(src_parent, false)
@@ -1310,8 +1601,32 @@ impl DiskIo for SimDiskIo {
             .and_then(|inode| inode.volatile_children.get(src_name))
             .copied()
             .ok_or_else(|| DiskError::NotFound(from.to_string()))?;
+        if src == dst {
+            return Ok(());
+        }
+        let src_is_dir = inner.inodes.get(&src_id).is_some_and(|inode| inode.is_dir);
+        // Prevent directory inode cycles (`rename("a", "a/b")`).
+        if src_is_dir && dst.starts_with(&format!("{src}/")) {
+            return Err(DiskError::InvalidPath(to.to_string()));
+        }
         let (dst_parent, dst_name) = split_parent(&dst);
         let dst_parent_id = inner.ensure_volatile_dir(dst_parent)?;
+        if let Some(existing_dst_id) = inner
+            .inodes
+            .get(&dst_parent_id)
+            .and_then(|inode| inode.volatile_children.get(dst_name))
+            .copied()
+            && let Some(existing_dst) = inner.inodes.get(&existing_dst_id)
+        {
+            match (src_is_dir, existing_dst.is_dir) {
+                (false, true) => return Err(DiskError::AlreadyExists(to.to_string())),
+                (true, false) => return Err(DiskError::InvalidPath(to.to_string())),
+                (true, true) if !existing_dst.volatile_children.is_empty() => {
+                    return Err(DiskError::AlreadyExists(to.to_string()));
+                }
+                _ => {}
+            }
+        }
         inner
             .inodes
             .get_mut(&src_parent_id)
@@ -1329,6 +1644,10 @@ impl DiskIo for SimDiskIo {
 
     async fn remove_file(&self, path: &str) -> Result<(), DiskError> {
         let norm = normalize_path(path)?;
+        if norm.is_empty() {
+            return Err(DiskError::InvalidPath(path.to_string()));
+        }
+        self.maybe_io_delay().await;
         {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
             inner.ensure_online()?;
@@ -1348,7 +1667,10 @@ impl DiskIo for SimDiskIo {
         }
         self.simulate_io(DiskOpKind::Meta, 0).await;
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
-        inner.ensure_online()?;
+        inner.ensure_writable(path)?;
+        if self.rng.gen_bool(inner.faults.write_error_prob) {
+            return Err(DiskError::Io("injected remove_file failure".to_string()));
+        }
         let (parent, name) = split_parent(&norm);
         let parent_id = inner
             .lookup(parent, false)
@@ -1373,13 +1695,17 @@ impl DiskIo for SimDiskIo {
 
     async fn remove_dir_all(&self, path: &str) -> Result<(), DiskError> {
         let norm = normalize_path(path)?;
+        self.maybe_io_delay().await;
         self.inner
             .lock()
             .expect("SimDiskIo lock poisoned")
             .ensure_online()?;
         self.simulate_io(DiskOpKind::Meta, 0).await;
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
-        inner.ensure_online()?;
+        inner.ensure_writable(path)?;
+        if self.rng.gen_bool(inner.faults.write_error_prob) {
+            return Err(DiskError::Io("injected remove_dir_all failure".to_string()));
+        }
         if norm.is_empty() {
             let root = inner.root;
             if let Some(inode) = inner.inodes.get_mut(&root) {
@@ -1388,20 +1714,24 @@ impl DiskIo for SimDiskIo {
             return Ok(());
         }
         let (parent, name) = split_parent(&norm);
-        let Some(parent_id) = inner.lookup(parent, false) else {
-            return Ok(());
-        };
-        inner
+        let parent_id = inner
+            .lookup(parent, false)
+            .ok_or_else(|| DiskError::NotFound(path.to_string()))?;
+        let removed = inner
             .inodes
             .get_mut(&parent_id)
             .expect("parent")
             .volatile_children
             .remove(name);
+        if removed.is_none() {
+            return Err(DiskError::NotFound(path.to_string()));
+        }
         Ok(())
     }
 
     async fn fsync_file(&self, path: &str) -> Result<(), DiskError> {
         let norm = normalize_path(path)?;
+        self.maybe_io_delay().await;
         {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
             inner.ensure_online()?;
@@ -1415,19 +1745,26 @@ impl DiskIo for SimDiskIo {
         self.simulate_io(DiskOpKind::Fsync, 0).await;
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
         inner.ensure_online()?;
+        if self.rng.gen_bool(inner.faults.fsync_error_prob) {
+            return Err(DiskError::Io("injected fsync_file EIO".to_string()));
+        }
         let id = inner
             .lookup(&norm, false)
             .ok_or_else(|| DiskError::NotFound(path.to_string()))?;
+        let lost_write = self.rng.gen_bool(inner.faults.lost_write_prob);
         let inode = inner.inodes.get_mut(&id).expect("inode");
         if inode.is_dir {
             return Err(DiskError::InvalidPath(path.to_string()));
         }
-        inode.durable_data = Some(inode.volatile_data.clone());
+        if !lost_write {
+            inode.durable_data = Some(inode.volatile_data.clone());
+        }
         Ok(())
     }
 
     async fn fsync_dir(&self, path: &str) -> Result<(), DiskError> {
         let norm = normalize_path(path)?;
+        self.maybe_io_delay().await;
         {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
             inner.ensure_online()?;
@@ -1441,6 +1778,9 @@ impl DiskIo for SimDiskIo {
         self.simulate_io(DiskOpKind::Fsync, 0).await;
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
         inner.ensure_online()?;
+        if self.rng.gen_bool(inner.faults.fsync_error_prob) {
+            return Err(DiskError::Io("injected fsync_dir EIO".to_string()));
+        }
         let id = inner
             .lookup(&norm, false)
             .ok_or_else(|| DiskError::NotFound(path.to_string()))?;
@@ -1462,6 +1802,7 @@ impl DiskIo for SimDiskIo {
 
     async fn list_dir(&self, path: &str) -> Result<Vec<String>, DiskError> {
         let norm = normalize_path(path)?;
+        self.maybe_io_delay().await;
         {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
             inner.ensure_online()?;
@@ -1475,6 +1816,9 @@ impl DiskIo for SimDiskIo {
         self.simulate_io(DiskOpKind::List, 0).await;
         let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
         inner.ensure_online()?;
+        if self.rng.gen_bool(inner.faults.read_error_prob) {
+            return Err(DiskError::Io("injected list_dir failure".to_string()));
+        }
         let id = inner
             .lookup(&norm, false)
             .ok_or_else(|| DiskError::NotFound(path.to_string()))?;
@@ -1487,6 +1831,7 @@ impl DiskIo for SimDiskIo {
 
     async fn stat(&self, path: &str) -> Result<FileStat, DiskError> {
         let norm = normalize_path(path)?;
+        self.maybe_io_delay().await;
         {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
             inner.ensure_online()?;
@@ -1497,6 +1842,9 @@ impl DiskIo for SimDiskIo {
         self.simulate_io(DiskOpKind::Meta, 0).await;
         let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
         inner.ensure_online()?;
+        if self.rng.gen_bool(inner.faults.read_error_prob) {
+            return Err(DiskError::Io("injected stat failure".to_string()));
+        }
         let id = inner
             .lookup(&norm, false)
             .ok_or_else(|| DiskError::NotFound(path.to_string()))?;
@@ -1618,6 +1966,137 @@ mod tests {
         assert_eq!(
             disk.read_file("bucket/obj/xl.meta.next").await,
             Err(DiskError::NotFound("bucket/obj/xl.meta.next".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn posix_rename_rejects_cycles_and_type_mismatches() {
+        let disk = SimDiskIo::new("d1", SimRng::from_seed(17));
+        disk.create_dir_all("dir_a/sub").await.unwrap();
+        disk.write_file("file_x", Bytes::from_static(b"hello"))
+            .await
+            .unwrap();
+        disk.write_file("dir_a/sub/f", Bytes::from_static(b"1"))
+            .await
+            .unwrap();
+
+        // Ancestor into descendant must fail (no inode cycle!).
+        assert!(matches!(
+            disk.rename("dir_a", "dir_a/sub/loop").await,
+            Err(DiskError::InvalidPath(_))
+        ));
+        // File overwriting directory must fail.
+        assert!(matches!(
+            disk.rename("file_x", "dir_a").await,
+            Err(DiskError::AlreadyExists(_))
+        ));
+        // Directory overwriting file must fail.
+        assert!(matches!(
+            disk.rename("dir_a/sub", "file_x").await,
+            Err(DiskError::InvalidPath(_))
+        ));
+        // Non-empty directory overwrite must fail.
+        disk.create_dir_all("dir_b").await.unwrap();
+        assert!(matches!(
+            disk.rename("dir_b", "dir_a").await,
+            Err(DiskError::AlreadyExists(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_only_fsync_eio_lse_and_lost_write_faults_behave_realistically() {
+        let disk = SimDiskIo::new("d1", SimRng::from_seed(33));
+        disk.write_file("b/f", Bytes::from_static(b"v1"))
+            .await
+            .unwrap();
+        disk.fsync_file("b/f").await.unwrap();
+        disk.fsync_dir("b").await.unwrap();
+
+        // Read-only mount rejects mutations while allowing reads.
+        disk.set_read_only(true);
+        assert!(matches!(
+            disk.write_file("b/f2", Bytes::from_static(b"x")).await,
+            Err(DiskError::ReadOnly(_))
+        ));
+        assert_eq!(
+            disk.read_file("b/f").await.unwrap(),
+            Bytes::from_static(b"v1")
+        );
+        disk.set_read_only(false);
+
+        // fsyncgate EIO on fsync_file leaves durable media at v1.
+        disk.set_faults(DiskFaultConfig {
+            fsync_error_prob: 1.0,
+            ..Default::default()
+        });
+        disk.write_file("b/f", Bytes::from_static(b"v2-unflushed"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            disk.fsync_file("b/f").await,
+            Err(DiskError::Io(_))
+        ));
+        disk.set_faults(DiskFaultConfig::default());
+        disk.crash_and_reboot();
+        assert_eq!(
+            disk.read_file("b/f").await.unwrap(),
+            Bytes::from_static(b"v1")
+        );
+
+        // Phantom / lost write: fsync_file returns Ok, yet durable layer retains v1.
+        disk.set_faults(DiskFaultConfig {
+            lost_write_prob: 1.0,
+            ..Default::default()
+        });
+        disk.write_file("b/f", Bytes::from_static(b"v3-phantom"))
+            .await
+            .unwrap();
+        disk.fsync_file("b/f").await.unwrap();
+        disk.set_faults(DiskFaultConfig::default());
+        disk.crash_and_reboot();
+        assert_eq!(
+            disk.read_file("b/f").await.unwrap(),
+            Bytes::from_static(b"v1")
+        );
+
+        // Latent sector error fails read deterministically until rewritten.
+        assert!(disk.inject_latent_sector_error("b/f"));
+        assert!(matches!(disk.read_file("b/f").await, Err(DiskError::Io(_))));
+        disk.write_file("b/f", Bytes::from_static(b"v4-healed"))
+            .await
+            .unwrap();
+        assert_eq!(
+            disk.read_file("b/f").await.unwrap(),
+            Bytes::from_static(b"v4-healed")
+        );
+    }
+
+    #[tokio::test]
+    async fn alice_reordered_writeback_can_expose_unfsynced_sector_tear() {
+        let mut saw_tear_or_partial = false;
+        let old_bytes = Bytes::from(vec![b'A'; 1024]);
+        let new_bytes = Bytes::from(vec![b'B'; 1024]);
+        for seed in 1..=30u64 {
+            let disk = SimDiskIo::new("alice", SimRng::from_seed(seed));
+            disk.write_file("b/k", old_bytes.clone()).await.unwrap();
+            disk.fsync_file("b/k").await.unwrap();
+            disk.fsync_dir("b").await.unwrap();
+            // Overwrite in place WITHOUT fsync_file, then crash with reordered writeback!
+            disk.write_file("b/k", new_bytes.clone()).await.unwrap();
+            disk.set_faults(DiskFaultConfig {
+                partial_flush_prob: 1.0,
+                ..Default::default()
+            });
+            disk.crash_and_reboot_with_reordered_writeback();
+            let after = disk.read_file("b/k").await.unwrap();
+            if after != old_bytes && after != new_bytes {
+                saw_tear_or_partial = true;
+                break;
+            }
+        }
+        assert!(
+            saw_tear_or_partial,
+            "ALICE reordered crash must expose silent un-fsynced sector tearing"
         );
     }
 

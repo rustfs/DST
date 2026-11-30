@@ -12,22 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! 6-Invariant Consistency & Durability Oracle for RustFS DST.
+//! Multi-Invariant Consistency, Durability, and Concurrent Linearizability Oracle
+//! for RustFS DST.
 //!
-//! Tracks every committed, indeterminate (reply-dropped), and deleted object
-//! state across the simulation and asserts:
-//! 1. **Sequential read-after-write consistency**: A GET or LIST observes a
-//!    valid current state after acknowledged or indeterminate mutations.
-//! 2. **Bit-Exact Integrity**: Every returned payload matches the exact SHA-256
-//!    of a committed or indeterminate write (no torn mixes, no silent bitrot).
-//! 3. **Crash Atomicity (Old-or-New-Never-Mixed)**: After hard power loss,
-//!    every readable object is either byte-for-byte the pre-crash committed
-//!    state or the full new version.
-//! 4. **Quorum Safety**: Operations never falsely succeed below quorum.
-//! 5. **Lock Mutual Exclusion & Monotonic Fencing**: Overlapping valid leases
-//!    never coexist on the same resource.
-//! 6. **Heal Convergence**: Post-heal, every drive in the erasure set agrees on
-//!    the identical generation and zero temporary staging artifacts leak.
+//! Includes:
+//! 1. [`ConsistencyOracle`] — tracks committed, indeterminate, and deleted object
+//!    states across the simulation and enforces read-after-write consistency,
+//!    bit-exact SHA-256 integrity, crash atomicity, quorum safety, lock mutual
+//!    exclusion + strictly monotonic fencing (even across releases), and heal
+//!    convergence.
+//! 2. [`LinearizabilityChecker`] — Wing-Gong / Porcupine-style exact concurrent
+//!    linearizability verifier over overlapping `[invoke_ns, finish_ns]` S3
+//!    register histories (`Put`, `Get`, `Delete`, `If-Match`, `If-None-Match`,
+//!    and `Indeterminate` outcomes).
 
 use crate::ecstore::{GetResult, ListedObject};
 use crate::erasure::sha256_hex;
@@ -45,7 +42,7 @@ pub struct CommittedState {
     pub payload_sha256: Option<String>,
 }
 
-/// Violation detected by [`ConsistencyOracle`].
+/// Violation detected by [`ConsistencyOracle`] or [`LinearizabilityChecker`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvariantViolation {
     pub invariant: String,
@@ -67,6 +64,8 @@ pub struct ConsistencyOracle {
     observed: BTreeMap<String, CommittedState>,
     /// Active lock holder tracking for mutual exclusion verification.
     active_locks: BTreeMap<String, (String, u64)>,
+    /// Highest fencing token ever granted per resource (persisted across releases!).
+    max_fence_by_resource: BTreeMap<String, u64>,
     /// Accumulated violations.
     violations: Vec<InvariantViolation>,
     /// Probe telemetry registry.
@@ -81,6 +80,7 @@ impl ConsistencyOracle {
             ever_written_hashes: BTreeMap::new(),
             observed: BTreeMap::new(),
             active_locks: BTreeMap::new(),
+            max_fence_by_resource: BTreeMap::new(),
             violations: Vec::new(),
             probes,
         }
@@ -102,6 +102,7 @@ impl ConsistencyOracle {
         version_id: String,
         payload_sha256: String,
     ) {
+        self.verify_acked_generation_monotonic(full_key, generation);
         self.ever_written_hashes
             .entry(full_key.to_string())
             .or_default()
@@ -117,6 +118,7 @@ impl ConsistencyOracle {
     }
 
     pub fn record_acked_delete(&mut self, full_key: &str, generation: u64, version_id: String) {
+        self.verify_acked_generation_monotonic(full_key, generation);
         let state = CommittedState {
             generation,
             version_id,
@@ -125,6 +127,31 @@ impl ConsistencyOracle {
         };
         self.acked.insert(full_key.to_string(), state);
         self.indeterminate.remove(full_key);
+    }
+
+    fn verify_acked_generation_monotonic(&mut self, full_key: &str, generation: u64) {
+        let prev_acked = self.acked.get(full_key).map(|s| s.generation).unwrap_or(0);
+        let prev_observed = self
+            .observed
+            .get(full_key)
+            .map(|s| s.generation)
+            .unwrap_or(0);
+        let floor = prev_acked.max(prev_observed);
+        let monotonic = generation > prev_acked && generation >= floor;
+        self.probes.always(
+            "invariant.acked_generation_monotonic",
+            monotonic,
+            json!({"key": full_key, "new_gen": generation, "prev_acked": prev_acked, "prev_observed": prev_observed}),
+        );
+        if !monotonic {
+            self.violations.push(InvariantViolation {
+                invariant: "generation_regression".to_string(),
+                key: full_key.to_string(),
+                detail: format!(
+                    "acknowledged generation {generation} regressed below prev_acked={prev_acked} / prev_observed={prev_observed}"
+                ),
+            });
+        }
     }
 
     pub fn record_indeterminate_delete(
@@ -324,7 +351,8 @@ impl ConsistencyOracle {
         }
     }
 
-    /// Record lock acquisition and verify mutual exclusion + monotonic fencing.
+    /// Record lock acquisition and verify BOTH mutual exclusion AND strictly
+    /// monotonic fencing across releases and re-acquisitions.
     pub fn check_lock_acquired(&mut self, resource: &str, owner: &str, fence_token: u64) {
         if let Some((existing_owner, existing_fence)) = self.active_locks.get(resource) {
             let exclusive = existing_owner == owner;
@@ -355,6 +383,38 @@ impl ConsistencyOracle {
                 json!({"resource": resource, "owner": owner, "fence": fence_token}),
             );
         }
+
+        // Verify strict monotonic fencing across the entire history of `resource`,
+        // including after previous owners released their locks!
+        let prev_max = self
+            .max_fence_by_resource
+            .get(resource)
+            .copied()
+            .unwrap_or(0);
+        let fence_strictly_monotonic = fence_token > prev_max;
+        self.probes.always(
+            "invariant.lock_monotonic_fencing",
+            fence_strictly_monotonic,
+            json!({
+                "resource": resource,
+                "owner": owner,
+                "prev_max_fence": prev_max,
+                "new_fence": fence_token,
+            }),
+        );
+        if !fence_strictly_monotonic {
+            self.violations.push(InvariantViolation {
+                invariant: "lock_monotonic_fencing".to_string(),
+                key: resource.to_string(),
+                detail: format!(
+                    "fence token regressed or duplicated for {owner}: new={fence_token} <= prev_max={prev_max}"
+                ),
+            });
+        } else {
+            self.max_fence_by_resource
+                .insert(resource.to_string(), fence_token);
+        }
+
         self.active_locks
             .insert(resource.to_string(), (owner.to_string(), fence_token));
     }
@@ -399,6 +459,301 @@ impl ConsistencyOracle {
 
     pub fn is_valid(&self) -> bool {
         self.violations.is_empty() && self.probes.violations().is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wing-Gong / Porcupine-Style Concurrent Linearizability Checker
+// ---------------------------------------------------------------------------
+
+/// Sequential register operation modeled by [`LinearizabilityChecker`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RegisterOp {
+    Put {
+        payload_sha256: String,
+    },
+    PutIfNoneMatch {
+        payload_sha256: String,
+    },
+    PutIfMatch {
+        expected_sha256: String,
+        payload_sha256: String,
+    },
+    Delete,
+    Get,
+}
+
+/// Observed outcome of a concurrent operation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RegisterOutcome {
+    /// Mutation succeeded cleanly.
+    WriteOk,
+    /// Conditional write failed precondition (`If-Match` / `If-None-Match`).
+    PreconditionFailed,
+    /// Mutation definitely failed without taking effect (e.g. lock unavailable / rollback).
+    Failed,
+    /// Mutation returned an indeterminate error (e.g. reply drop / timeout): it may
+    /// linearize at any instant `>= invoke_ns` OR never take effect.
+    Indeterminate,
+    /// Read returned a live payload digest.
+    ReadFound { payload_sha256: String },
+    /// Read observed absence / delete marker.
+    ReadNotFound,
+}
+
+/// Single recorded invocation/completion interval in a concurrent history.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryOp {
+    pub id: usize,
+    pub key: String,
+    pub client: String,
+    pub invoke_ns: u64,
+    pub finish_ns: u64,
+    pub op: RegisterOp,
+    pub outcome: RegisterOutcome,
+}
+
+/// Result returned by [`LinearizabilityChecker::check_all`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinearizabilityVerdict {
+    Linearizable {
+        /// Per-key valid linearization order (operation IDs).
+        witnesses: BTreeMap<String, Vec<usize>>,
+    },
+    Violation {
+        key: String,
+        detail: String,
+    },
+}
+
+/// Exact Wing-Gong / Porcupine-style concurrent linearizability verifier for S3
+/// single-key register semantics (`PUT`, `GET`, `DELETE`, `If-Match`, `If-None-Match`).
+#[derive(Clone, Debug, Default)]
+pub struct LinearizabilityChecker {
+    ops: Vec<HistoryOp>,
+}
+
+impl LinearizabilityChecker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(&mut self, op: HistoryOp) {
+        self.ops.push(op);
+    }
+
+    pub fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    /// Verify linearizability independently for every key present in the history.
+    pub fn check_all(&self) -> LinearizabilityVerdict {
+        let mut by_key: BTreeMap<String, Vec<HistoryOp>> = BTreeMap::new();
+        for op in &self.ops {
+            by_key.entry(op.key.clone()).or_default().push(op.clone());
+        }
+        let mut witnesses = BTreeMap::new();
+        for (key, mut key_ops) in by_key {
+            key_ops.sort_by_key(|o| (o.invoke_ns, o.finish_ns, o.id));
+            match check_key_linearizable(&key_ops) {
+                Ok(order) => {
+                    witnesses.insert(key, order);
+                }
+                Err(detail) => {
+                    return LinearizabilityVerdict::Violation { key, detail };
+                }
+            }
+        }
+        LinearizabilityVerdict::Linearizable { witnesses }
+    }
+}
+
+/// Apply one register op to current model state `Option<String>` (Some(sha256) or None).
+/// Returns `Some(next_state)` if the observed `outcome` is consistent with `state`.
+fn step_register_model(
+    state: &Option<String>,
+    op: &RegisterOp,
+    outcome: &RegisterOutcome,
+) -> Option<Option<String>> {
+    match (op, outcome) {
+        (RegisterOp::Put { payload_sha256 }, RegisterOutcome::WriteOk) => {
+            Some(Some(payload_sha256.clone()))
+        }
+        (RegisterOp::Put { payload_sha256 }, RegisterOutcome::Indeterminate) => {
+            Some(Some(payload_sha256.clone()))
+        }
+        (RegisterOp::Put { .. }, RegisterOutcome::Failed) => Some(state.clone()),
+
+        (RegisterOp::PutIfNoneMatch { payload_sha256 }, RegisterOutcome::WriteOk)
+        | (RegisterOp::PutIfNoneMatch { payload_sha256 }, RegisterOutcome::Indeterminate) => {
+            if state.is_none() {
+                Some(Some(payload_sha256.clone()))
+            } else {
+                None
+            }
+        }
+        (RegisterOp::PutIfNoneMatch { .. }, RegisterOutcome::PreconditionFailed) => {
+            if state.is_some() {
+                Some(state.clone())
+            } else {
+                None
+            }
+        }
+        (RegisterOp::PutIfNoneMatch { .. }, RegisterOutcome::Failed) => Some(state.clone()),
+
+        (
+            RegisterOp::PutIfMatch {
+                expected_sha256,
+                payload_sha256,
+            },
+            RegisterOutcome::WriteOk,
+        )
+        | (
+            RegisterOp::PutIfMatch {
+                expected_sha256,
+                payload_sha256,
+            },
+            RegisterOutcome::Indeterminate,
+        ) => {
+            if state.as_deref() == Some(expected_sha256.as_str()) {
+                Some(Some(payload_sha256.clone()))
+            } else {
+                None
+            }
+        }
+        (
+            RegisterOp::PutIfMatch {
+                expected_sha256, ..
+            },
+            RegisterOutcome::PreconditionFailed,
+        ) => {
+            if state.as_deref() != Some(expected_sha256.as_str()) {
+                Some(state.clone())
+            } else {
+                None
+            }
+        }
+        (RegisterOp::PutIfMatch { .. }, RegisterOutcome::Failed) => Some(state.clone()),
+
+        (RegisterOp::Delete, RegisterOutcome::WriteOk)
+        | (RegisterOp::Delete, RegisterOutcome::Indeterminate) => Some(None),
+        (RegisterOp::Delete, RegisterOutcome::Failed) => Some(state.clone()),
+
+        (RegisterOp::Get, RegisterOutcome::ReadFound { payload_sha256 }) => {
+            if state.as_deref() == Some(payload_sha256.as_str()) {
+                Some(state.clone())
+            } else {
+                None
+            }
+        }
+        (RegisterOp::Get, RegisterOutcome::ReadNotFound) => {
+            if state.is_none() {
+                Some(None)
+            } else {
+                None
+            }
+        }
+        (RegisterOp::Get, RegisterOutcome::Failed) => Some(state.clone()),
+
+        _ => None,
+    }
+}
+
+fn check_key_linearizable(ops: &[HistoryOp]) -> Result<Vec<usize>, String> {
+    if ops.len() > 128 {
+        return Err(format!(
+            "history length {} exceeds exact 128-op bitmask limit; partition into windows",
+            ops.len()
+        ));
+    }
+    let n = ops.len();
+    // Definite (non-indeterminate) operations MUST all be linearized.
+    // Indeterminate mutations MAY be linearized at any point >= invoke_ns or omitted.
+    let mut required_mask: u128 = 0;
+    for (idx, op) in ops.iter().enumerate() {
+        if op.outcome != RegisterOutcome::Indeterminate {
+            required_mask |= 1u128 << idx;
+        }
+    }
+
+    let mut visited: BTreeSet<(u128, Option<String>)> = BTreeSet::new();
+    let mut witness: Vec<usize> = Vec::with_capacity(n);
+
+    fn dfs(
+        ops: &[HistoryOp],
+        required_mask: u128,
+        done_mask: u128,
+        state: &Option<String>,
+        visited: &mut BTreeSet<(u128, Option<String>)>,
+        witness: &mut Vec<usize>,
+    ) -> bool {
+        if (done_mask & required_mask) == required_mask {
+            return true;
+        }
+        if !visited.insert((done_mask, state.clone())) {
+            return false;
+        }
+
+        // Earliest `finish_ns` among all remaining REQUIRED operations:
+        // by Wing-Gong's minimal-finish rule, any next linearized operation `j`
+        // must have `invoke_ns <= min_finish` of remaining required ops (no
+        // unlinearized required op can strictly precede `j` in real time).
+        let mut min_required_finish = u64::MAX;
+        for (i, op) in ops.iter().enumerate() {
+            if (required_mask & (1u128 << i)) != 0 && (done_mask & (1u128 << i)) == 0 {
+                min_required_finish = min_required_finish.min(op.finish_ns);
+            }
+        }
+
+        // Try definitely-failed non-mutating ops immediately if eligible (free pruning).
+        for (idx, op) in ops.iter().enumerate() {
+            let bit = 1u128 << idx;
+            if (done_mask & bit) != 0 {
+                continue;
+            }
+            if op.invoke_ns > min_required_finish {
+                continue;
+            }
+            // Also verify no earlier unlinearized required op strictly finished before `op.invoke_ns`.
+            let blocked = ops.iter().enumerate().any(|(other_idx, other)| {
+                let other_bit = 1u128 << other_idx;
+                (required_mask & other_bit) != 0
+                    && (done_mask & other_bit) == 0
+                    && other.finish_ns < op.invoke_ns
+            });
+            if blocked {
+                continue;
+            }
+
+            if let Some(next_state) = step_register_model(state, &op.op, &op.outcome) {
+                witness.push(op.id);
+                if dfs(
+                    ops,
+                    required_mask,
+                    done_mask | bit,
+                    &next_state,
+                    visited,
+                    witness,
+                ) {
+                    return true;
+                }
+                witness.pop();
+            }
+        }
+        false
+    }
+
+    if dfs(ops, required_mask, 0, &None, &mut visited, &mut witness) {
+        Ok(witness)
+    } else {
+        Err(format!(
+            "no valid linearization exists across {} concurrent operations",
+            ops.len()
+        ))
     }
 }
 
@@ -493,5 +848,203 @@ mod tests {
             }],
         );
         assert_eq!(oracle.violations()[0].invariant, "list_consistency");
+    }
+
+    #[test]
+    fn oracle_catches_monotonic_fencing_regression_across_release() {
+        let mut oracle = ConsistencyOracle::new(ProbeRegistry::new());
+        oracle.check_lock_acquired("res/1", "owner-a", 10);
+        oracle.record_lock_released("res/1", "owner-a");
+        assert!(oracle.is_valid());
+        // Fence regresses from 10 -> 9 after release: MUST be flagged!
+        oracle.check_lock_acquired("res/1", "owner-b", 9);
+        assert!(!oracle.is_valid());
+        assert_eq!(oracle.violations()[0].invariant, "lock_monotonic_fencing");
+    }
+
+    #[test]
+    fn linearizability_checker_accepts_valid_concurrent_cas_and_rejects_anomalies() {
+        // 1. Valid concurrent history: PUT(v1) overlaps with GET(NotFound) and GET(v1),
+        // followed by two concurrent If-Match(v1) where exactly ONE succeeds.
+        let mut ok_checker = LinearizabilityChecker::new();
+        ok_checker.record(HistoryOp {
+            id: 1,
+            key: "k".into(),
+            client: "c1".into(),
+            invoke_ns: 0,
+            finish_ns: 10,
+            op: RegisterOp::Put {
+                payload_sha256: "v1".into(),
+            },
+            outcome: RegisterOutcome::WriteOk,
+        });
+        ok_checker.record(HistoryOp {
+            id: 2,
+            key: "k".into(),
+            client: "c2".into(),
+            invoke_ns: 2,
+            finish_ns: 8,
+            op: RegisterOp::Get,
+            outcome: RegisterOutcome::ReadNotFound,
+        });
+        ok_checker.record(HistoryOp {
+            id: 3,
+            key: "k".into(),
+            client: "c3".into(),
+            invoke_ns: 5,
+            finish_ns: 15,
+            op: RegisterOp::Get,
+            outcome: RegisterOutcome::ReadFound {
+                payload_sha256: "v1".into(),
+            },
+        });
+        ok_checker.record(HistoryOp {
+            id: 4,
+            key: "k".into(),
+            client: "c1".into(),
+            invoke_ns: 20,
+            finish_ns: 30,
+            op: RegisterOp::PutIfMatch {
+                expected_sha256: "v1".into(),
+                payload_sha256: "v2a".into(),
+            },
+            outcome: RegisterOutcome::WriteOk,
+        });
+        ok_checker.record(HistoryOp {
+            id: 5,
+            key: "k".into(),
+            client: "c2".into(),
+            invoke_ns: 22,
+            finish_ns: 32,
+            op: RegisterOp::PutIfMatch {
+                expected_sha256: "v1".into(),
+                payload_sha256: "v2b".into(),
+            },
+            outcome: RegisterOutcome::PreconditionFailed,
+        });
+        assert!(matches!(
+            ok_checker.check_all(),
+            LinearizabilityVerdict::Linearizable { .. }
+        ));
+
+        // 2. Mutation test A: Split-brain CAS where BOTH concurrent If-Match(v1) succeed -> MUST FAIL!
+        let mut split_cas = LinearizabilityChecker::new();
+        split_cas.record(HistoryOp {
+            id: 1,
+            key: "k".into(),
+            client: "c1".into(),
+            invoke_ns: 0,
+            finish_ns: 5,
+            op: RegisterOp::Put {
+                payload_sha256: "v1".into(),
+            },
+            outcome: RegisterOutcome::WriteOk,
+        });
+        split_cas.record(HistoryOp {
+            id: 2,
+            key: "k".into(),
+            client: "c1".into(),
+            invoke_ns: 10,
+            finish_ns: 20,
+            op: RegisterOp::PutIfMatch {
+                expected_sha256: "v1".into(),
+                payload_sha256: "v2a".into(),
+            },
+            outcome: RegisterOutcome::WriteOk,
+        });
+        split_cas.record(HistoryOp {
+            id: 3,
+            key: "k".into(),
+            client: "c2".into(),
+            invoke_ns: 10,
+            finish_ns: 20,
+            op: RegisterOp::PutIfMatch {
+                expected_sha256: "v1".into(),
+                payload_sha256: "v2b".into(),
+            },
+            outcome: RegisterOutcome::WriteOk,
+        });
+        assert!(matches!(
+            split_cas.check_all(),
+            LinearizabilityVerdict::Violation { .. }
+        ));
+
+        // 3. Mutation test B: Non-linearizable concurrent read cycle (stale read after write completes)!
+        let mut stale = LinearizabilityChecker::new();
+        stale.record(HistoryOp {
+            id: 1,
+            key: "k".into(),
+            client: "c1".into(),
+            invoke_ns: 0,
+            finish_ns: 10,
+            op: RegisterOp::Put {
+                payload_sha256: "v1".into(),
+            },
+            outcome: RegisterOutcome::WriteOk,
+        });
+        stale.record(HistoryOp {
+            id: 2,
+            key: "k".into(),
+            client: "c1".into(),
+            invoke_ns: 15,
+            finish_ns: 25,
+            op: RegisterOp::Put {
+                payload_sha256: "v2".into(),
+            },
+            outcome: RegisterOutcome::WriteOk,
+        });
+        stale.record(HistoryOp {
+            id: 3,
+            key: "k".into(),
+            client: "c2".into(),
+            invoke_ns: 30,
+            finish_ns: 40,
+            op: RegisterOp::Get,
+            outcome: RegisterOutcome::ReadFound {
+                payload_sha256: "v1".into(),
+            },
+        });
+        assert!(matches!(
+            stale.check_all(),
+            LinearizabilityVerdict::Violation { .. }
+        ));
+
+        // 4. Mutation test C: Indeterminate write becomes visible and then regresses to NotFound!
+        let mut osc = LinearizabilityChecker::new();
+        osc.record(HistoryOp {
+            id: 1,
+            key: "k".into(),
+            client: "c1".into(),
+            invoke_ns: 0,
+            finish_ns: 10,
+            op: RegisterOp::Put {
+                payload_sha256: "v1".into(),
+            },
+            outcome: RegisterOutcome::Indeterminate,
+        });
+        osc.record(HistoryOp {
+            id: 2,
+            key: "k".into(),
+            client: "c2".into(),
+            invoke_ns: 15,
+            finish_ns: 20,
+            op: RegisterOp::Get,
+            outcome: RegisterOutcome::ReadFound {
+                payload_sha256: "v1".into(),
+            },
+        });
+        osc.record(HistoryOp {
+            id: 3,
+            key: "k".into(),
+            client: "c3".into(),
+            invoke_ns: 25,
+            finish_ns: 30,
+            op: RegisterOp::Get,
+            outcome: RegisterOutcome::ReadNotFound,
+        });
+        assert!(matches!(
+            osc.check_all(),
+            LinearizabilityVerdict::Violation { .. }
+        ));
     }
 }

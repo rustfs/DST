@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Simulation assertion probes (`CodeProbe`) with Antithesis-compatible
-//! structured JSONL telemetry.
+//! structured JSONL telemetry and upfront must-hit catalog registration.
 //!
 //! Mirrors Antithesis assertion semantics:
 //! - `always(id, cond, details)` — must be true every single time it is evaluated.
@@ -21,9 +21,9 @@
 //! - `reachable(id, details)` — marks that an important recovery/fault state was reached.
 //! - `unreachable(id, details)` — must never be reached.
 //!
-//! When the environment variable `ANTITHESIS_OUTPUT_DIR` is set, structured
-//! JSON lines are appended to `$ANTITHESIS_OUTPUT_DIR/sdk.jsonl` so the same
-//! RustFS DST binary integrates cleanly with the commercial Antithesis platform.
+//! Use [`ProbeRegistry::register_reachable`] / [`ProbeRegistry::register_sometimes`]
+//! before running a scenario so [`ProbeRegistry::unhit_must_hit`] detects dead or
+//! unexercised fault/recovery paths even when the probe was never hit at runtime.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -117,6 +117,69 @@ impl ProbeRegistry {
         self.append_jsonl(path, &payload);
     }
 
+    /// Pre-register an expected `Reachable` probe in the catalog (`pass_count = 0`)
+    /// so [`ProbeRegistry::unhit_must_hit`] catches dead fault/recovery branches.
+    pub fn register_reachable(&self, id: &str) {
+        self.register_catalog_entry(id, AssertionKind::Reachable);
+    }
+
+    /// Pre-register an expected `Sometimes` probe in the catalog (`pass_count = 0`).
+    pub fn register_sometimes(&self, id: &str) {
+        self.register_catalog_entry(id, AssertionKind::Sometimes);
+    }
+
+    /// Pre-register an expected `Always` probe in the catalog.
+    pub fn register_always(&self, id: &str) {
+        self.register_catalog_entry(id, AssertionKind::Always);
+    }
+
+    /// Bulk-register expected must-hit `Reachable` and `Sometimes` probes upfront.
+    pub fn register_catalog(&self, reachable_ids: &[&str], sometimes_ids: &[&str]) {
+        for &id in reachable_ids {
+            self.register_reachable(id);
+        }
+        for &id in sometimes_ids {
+            self.register_sometimes(id);
+        }
+    }
+
+    fn register_catalog_entry(&self, id: &str, kind: AssertionKind) {
+        let inserted = {
+            let mut map = self.stats.lock().expect("ProbeRegistry lock poisoned");
+            if map.contains_key(id) {
+                false
+            } else {
+                map.insert(
+                    id.to_string(),
+                    ProbeStats {
+                        id: id.to_string(),
+                        kind,
+                        pass_count: 0,
+                        fail_count: 0,
+                    },
+                );
+                true
+            }
+        };
+
+        if inserted && let Some(path) = &self.antithesis_file {
+            let (assert_type, must_hit) = Self::antithesis_meta(kind);
+            let empty = serde_json::json!({});
+            let event = AntithesisEvent {
+                antithesis_assert: AntithesisAssertBody {
+                    id,
+                    message: id,
+                    assert_type,
+                    must_hit,
+                    condition: false,
+                    hit: false,
+                    details: &empty,
+                },
+            };
+            self.append_jsonl(path, &event);
+        }
+    }
+
     /// Assert that `condition` is ALWAYS true at this point.
     pub fn always(&self, id: &str, condition: bool, details: Value) {
         self.record(id, AssertionKind::Always, condition, details);
@@ -137,6 +200,15 @@ impl ProbeRegistry {
         self.record(id, AssertionKind::Unreachable, false, details);
     }
 
+    fn antithesis_meta(kind: AssertionKind) -> (&'static str, bool) {
+        match kind {
+            AssertionKind::Always => ("always", true),
+            AssertionKind::Sometimes => ("sometimes", true),
+            AssertionKind::Reachable => ("reachability", true),
+            AssertionKind::Unreachable => ("always", false),
+        }
+    }
+
     fn record(&self, id: &str, kind: AssertionKind, condition: bool, details: Value) {
         {
             let mut map = self.stats.lock().expect("ProbeRegistry lock poisoned");
@@ -154,12 +226,7 @@ impl ProbeRegistry {
         }
 
         if let Some(path) = &self.antithesis_file {
-            let (assert_type, must_hit) = match kind {
-                AssertionKind::Always => ("always", true),
-                AssertionKind::Sometimes => ("sometimes", true),
-                AssertionKind::Reachable => ("reachability", true),
-                AssertionKind::Unreachable => ("always", false),
-            };
+            let (assert_type, must_hit) = Self::antithesis_meta(kind);
             let event = AntithesisEvent {
                 antithesis_assert: AntithesisAssertBody {
                     id,
@@ -255,5 +322,21 @@ mod tests {
         reg.always("linearizable_read", false, serde_json::json!({"key": "k2"}));
         assert_eq!(reg.violations().len(), 1);
         assert_eq!(reg.violations()[0].id, "linearizable_read");
+    }
+
+    #[test]
+    fn catalog_registered_reachable_probe_is_reported_unhit_until_exercised() {
+        let reg = ProbeRegistry::new();
+        reg.register_catalog(
+            &["fault.dead_branch", "fault.live_branch"],
+            &["live.sometimes"],
+        );
+        reg.reachable("fault.live_branch", serde_json::json!({}));
+        let unhit: Vec<String> = reg.unhit_must_hit().into_iter().map(|p| p.id).collect();
+        assert_eq!(unhit, vec!["fault.dead_branch", "live.sometimes"]);
+
+        reg.reachable("fault.dead_branch", serde_json::json!({}));
+        reg.sometimes("live.sometimes", true, serde_json::json!({}));
+        assert!(reg.unhit_must_hit().is_empty());
     }
 }

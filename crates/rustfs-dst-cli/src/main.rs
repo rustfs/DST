@@ -18,12 +18,14 @@
 use clap::{Parser, Subcommand};
 use rayon::prelude::*;
 use rustfs_dst_faults::probe::ProbeRegistry;
+use rustfs_dst_sim::advanced::run_oracle_mutation_self_tests;
 use rustfs_dst_sim::oracle::InvariantViolation;
 use rustfs_dst_sim::scenarios::{ScenarioKind, ScenarioReport, run_scenario};
 use rustfs_dst_sim::topology::TopologyKind;
 use std::ops::RangeInclusive;
 use std::panic::{UnwindSafe, catch_unwind};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -52,6 +54,9 @@ enum Command {
         /// Number of sequential seeds to execute per scenario.
         #[arg(long, default_value_t = 20)]
         seeds: u64,
+        /// Stop scheduling remaining runs as soon as a scenario fails.
+        #[arg(long)]
+        fail_fast: bool,
         /// Emit machine-readable JSON summary.
         #[arg(long)]
         json: bool,
@@ -71,6 +76,15 @@ enum Command {
         topology: TopologyKind,
         #[arg(long, default_value_t = 2026)]
         seed: u64,
+        /// Also verify that `seed` and `seed + 1` produce distinct execution traces.
+        #[arg(long)]
+        check_seed_diversity: bool,
+    },
+    /// Run negative mutation self-tests proving oracles, probes, ALICE disk, and ddmin catch real bugs.
+    SelfTest {
+        /// Emit machine-readable JSON summary.
+        #[arg(long)]
+        json: bool,
     },
     /// List all available DST scenarios.
     ListScenarios,
@@ -127,16 +141,23 @@ fn parse_scenario_token(token: &str) -> Result<Vec<ScenarioKind>, String> {
             ScenarioKind::S3Tables,
             ScenarioKind::CapacityQuota,
             ScenarioKind::OnDemandMigration,
+            ScenarioKind::S3VersioningConsistency,
         ]),
         single => single.parse::<ScenarioKind>().map(|sc| vec![sc]),
     }
 }
 
-fn parse_scenarios(raw: &str) -> Result<Vec<ScenarioKind>, String> {
+fn parse_scenarios(raw: &str, topology: TopologyKind) -> Result<Vec<ScenarioKind>, String> {
     let mut out = Vec::new();
     for token in raw.split(',') {
-        for sc in parse_scenario_token(token)? {
-            if !out.contains(&sc) {
+        let candidates = parse_scenario_token(token)?;
+        if !candidates.iter().any(|sc| sc.supports_topology(topology)) {
+            return Err(format!(
+                "{token} has no runnable scenarios on {topology}. Try --topology 4x4."
+            ));
+        }
+        for sc in candidates {
+            if sc.supports_topology(topology) && !out.contains(&sc) {
                 out.push(sc);
             }
         }
@@ -199,6 +220,10 @@ fn main() -> ExitCode {
             topology,
             seed,
         } => {
+            if !scenario.supports_topology(topology) {
+                eprintln!("{scenario} cannot run on {topology}. Try --topology 4x4.");
+                return ExitCode::FAILURE;
+            }
             let report = run_case(scenario, topology, seed, run_scenario);
             println!(
                 "{}",
@@ -210,11 +235,51 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
-        Command::VerifyDeterminism { topology, seed } => {
+        Command::SelfTest { json } => {
+            let results = run_oracle_mutation_self_tests();
+            let failed = results.iter().filter(|r| !r.passed).count();
+            if json {
+                let summary = serde_json::json!({
+                    "total": results.len(),
+                    "passed": results.len() - failed,
+                    "failed": failed,
+                    "results": results,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).expect("serialize self-test summary")
+                );
+            } else {
+                println!(
+                    "RustFS DST Tester Self-Test (Mutation Oracle Verification): {}/{} passed",
+                    results.len() - failed,
+                    results.len()
+                );
+                for r in &results {
+                    let status = if r.passed { "PASS" } else { "FAIL" };
+                    println!("  [{status}] {:<44} {}", r.name, r.detail);
+                }
+            }
+            if failed == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Command::VerifyDeterminism {
+            topology,
+            seed,
+            check_seed_diversity,
+        } => {
             let mut ok = true;
             for scenario in ScenarioKind::ALL {
+                if !scenario.supports_topology(topology) {
+                    println!("SKIP {scenario} topo={topology} (unsupported topology)");
+                    continue;
+                }
                 let r1 = run_case(scenario, topology, seed, run_scenario);
                 let r2 = run_case(scenario, topology, seed, run_scenario);
+                let trace_short = r1.trace_sha256.get(..16).unwrap_or(&r1.trace_sha256);
                 if !r1.passed || r1 != r2 {
                     eprintln!(
                         "FAIL replay: scenario={scenario} topo={topology} seed={seed} passed_1={} passed_2={} trace_1={} trace_2={}",
@@ -227,14 +292,26 @@ fn main() -> ExitCode {
                         );
                     }
                     ok = false;
-                } else {
-                    println!(
-                        "OK   {:<24} topo={topology} seed={seed} ops={:<4} trace={}",
-                        scenario.slug(),
-                        r1.operations,
-                        &r1.trace_sha256[..16]
-                    );
+                    continue;
                 }
+                if check_seed_diversity {
+                    let other_seed = seed.wrapping_add(1);
+                    let r_other = run_case(scenario, topology, other_seed, run_scenario);
+                    if !r_other.passed || r_other.trace_sha256 == r1.trace_sha256 {
+                        eprintln!(
+                            "FAIL seed-diversity: scenario={scenario} topo={topology} seed={seed} vs {other_seed} passed_other={} trace_same={}",
+                            r_other.passed,
+                            r_other.trace_sha256 == r1.trace_sha256
+                        );
+                        ok = false;
+                        continue;
+                    }
+                }
+                println!(
+                    "OK   {:<36} topo={topology} seed={seed} ops={:<4} trace={trace_short}",
+                    scenario.slug(),
+                    r1.operations,
+                );
             }
             if ok {
                 ExitCode::SUCCESS
@@ -247,9 +324,10 @@ fn main() -> ExitCode {
             topology,
             start_seed,
             seeds,
+            fail_fast,
             json,
         } => {
-            let scenarios = match parse_scenarios(&scenario) {
+            let scenarios = match parse_scenarios(&scenario, topology) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("error: {e}");
@@ -274,15 +352,24 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             };
 
+            let stop_flag = AtomicBool::new(false);
             let reports: Vec<_> = (0..total_runs)
                 .into_par_iter()
-                .map(|index| {
+                .filter_map(|index| {
+                    if fail_fast && stop_flag.load(Ordering::Relaxed) {
+                        return None;
+                    }
                     let scenario = scenarios[index / seeds_per_scenario];
                     let seed = range.start() + (index % seeds_per_scenario) as u64;
-                    run_case(scenario, topology, seed, run_scenario)
+                    let rep = run_case(scenario, topology, seed, run_scenario);
+                    if fail_fast && !rep.passed {
+                        stop_flag.store(true, Ordering::Relaxed);
+                    }
+                    Some(rep)
                 })
                 .collect();
 
+            let executed_runs = reports.len();
             let aggregate_probes = ProbeRegistry::new();
             let mut failures = Vec::new();
             let mut total_ops = 0u64;
@@ -294,7 +381,7 @@ fn main() -> ExitCode {
                 }
             }
 
-            let unhit = if seeds >= 5 {
+            let unhit = if seeds >= 5 && (!fail_fast || failures.is_empty()) {
                 aggregate_probes.unhit_must_hit()
             } else {
                 Vec::new()
@@ -307,8 +394,8 @@ fn main() -> ExitCode {
                     "start_seed": range.start(),
                     "end_seed": range.end(),
                     "seeds_per_scenario": seeds,
-                    "total_runs": total_runs,
-                    "passed_runs": total_runs - failures.len(),
+                    "total_runs": executed_runs,
+                    "passed_runs": executed_runs - failures.len(),
                     "failed_runs": failures.len(),
                     "total_operations": total_ops,
                     "probes": aggregate_probes.snapshot(),
@@ -322,8 +409,8 @@ fn main() -> ExitCode {
             } else {
                 println!(
                     "RustFS DST Summary: topology={topology} seeds={range:?} runs={} passed={} failed={} ops={total_ops}",
-                    total_runs,
-                    total_runs - failures.len(),
+                    executed_runs,
+                    executed_runs - failures.len(),
                     failures.len(),
                 );
                 let probes = aggregate_probes.snapshot();
@@ -400,8 +487,33 @@ mod tests {
     }
 
     #[test]
+    fn groups_use_supported_cases_and_explicit_requests_report_incompatible_topologies() {
+        assert_eq!(
+            parse_scenarios("all", TopologyKind::ThreeByOne).unwrap(),
+            ScenarioKind::GAPS
+        );
+        assert_eq!(
+            parse_scenarios("all", TopologyKind::OneByFour).unwrap(),
+            ScenarioKind::ALL
+        );
+        let single = TopologyKind::OneByOne;
+        assert_eq!(
+            parse_scenarios("hot-reload", single).unwrap(),
+            vec![ScenarioKind::PoolHotReloadExpansion]
+        );
+        let supported = parse_scenarios("scanner", single).unwrap();
+        assert!(supported.contains(&ScenarioKind::ScannerCheckpointFailover));
+        assert!(!supported.contains(&ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot));
+        assert!(
+            parse_scenarios("scanner-drive-replacement-and-unrecoverable-bitrot", single).is_err()
+        );
+        assert!(parse_scenarios("core,scanner-perf", single).is_err());
+    }
+
+    #[test]
     fn parses_scanner_scenario_group_aliases_without_duplicates() {
-        let concurrent = parse_scenarios("scanner-concurrent").expect("scanner-concurrent");
+        let concurrent = parse_scenarios("scanner-concurrent", TopologyKind::FourByFour)
+            .expect("scanner-concurrent");
         assert_eq!(
             concurrent,
             vec![
@@ -411,11 +523,14 @@ mod tests {
             ]
         );
 
-        let perf = parse_scenarios("scanner-perf").expect("scanner-perf");
+        let perf = parse_scenarios("scanner-perf", TopologyKind::FourByFour).expect("scanner-perf");
         assert_eq!(perf, vec![ScenarioKind::ScannerFgIoIsolationAndBudget]);
 
-        let combined =
-            parse_scenarios("scanner-concurrent,scanner-perf,scanner").expect("combined aliases");
+        let combined = parse_scenarios(
+            "scanner-concurrent,scanner-perf,scanner",
+            TopologyKind::FourByFour,
+        )
+        .expect("combined aliases");
         assert_eq!(combined.len(), ScenarioKind::SCANNER.len());
         for expected in ScenarioKind::SCANNER {
             assert!(combined.contains(&expected), "missing {expected:?}");

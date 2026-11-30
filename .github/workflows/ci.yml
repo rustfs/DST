@@ -33,10 +33,11 @@ jobs:
       - name: Run workspace test suite
         run: cargo test --workspace
 
-      - name: Verify bit-exact determinism (4x4 & 3x2)
+      - name: Verify bit-exact determinism (4x4, 3x2 & 4x2)
         run: |
           cargo run --release -p rustfs-dst-cli -- verify-determinism --topology 4x4 --seed 2026
           cargo run --release -p rustfs-dst-cli -- verify-determinism --topology 3x2 --seed 2026
+          cargo run --release -p rustfs-dst-cli -- verify-determinism --topology 4x2 --seed 2026
 
       - name: Run 50-seed multi-topology DST campaign
         run: |

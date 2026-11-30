@@ -344,7 +344,10 @@ pub async fn run_oidc_sts_scenario(
         );
     }
 
-    trace.push("oidc_sts:jwks_rotation_outage_clock_revocation_verified".to_string());
+    trace.push(format!(
+        "oidc_sts:drop={drop_prob:.2}:seed={seed}:revoked={}",
+        revoked_subs.len()
+    ));
     ops + 8
 }
 
@@ -416,7 +419,7 @@ pub async fn run_post_object_sts_scenario(
     oracle: &mut ConsistencyOracle,
     trace: &mut Vec<String>,
 ) -> u64 {
-    let _rng = SimRng::from_seed(seed).fork("post-object-sts");
+    let rng = SimRng::from_seed(seed).fork("post-object-sts");
     let token = "sts-session-token-form";
     let mut headers = BTreeMap::new();
     let mut query = BTreeMap::new();
@@ -446,11 +449,23 @@ pub async fn run_post_object_sts_scenario(
     let wrong = authorize_post_object(&headers, &query, &form, token);
     query.clear();
     let missing = authorize_post_object(&headers, &query, &form, token);
-    let ok = form_only
-        == PostObjectDecision {
-            status: 204,
-            location: None,
-        }
+    // Exercise the status override across valid and unsupported form values.
+    let mut statuses = Vec::new();
+    let mut status_overrides_ok = true;
+    form.insert("x-amz-security-token".to_string(), token.to_string());
+    for _ in 0..16 {
+        let requested = [200, 201, 204, 403][rng.gen_range_usize(4)];
+        form.insert("success_action_status".to_string(), requested.to_string());
+        let decision = authorize_post_object(&headers, &query, &form, token);
+        status_overrides_ok &= decision.status == if requested == 403 { 204 } else { requested };
+        statuses.push(decision.status);
+    }
+    let ok = status_overrides_ok
+        && form_only
+            == PostObjectDecision {
+                status: 204,
+                location: None,
+            }
         && form_201.status == 201
         && form_only.status != 400
         && header_redirect
@@ -478,10 +493,10 @@ pub async fn run_post_object_sts_scenario(
         );
     }
     trace.push(format!(
-        "post_object:form={} wrong={} missing={}",
+        "post_object:form={} wrong={} missing={} overrides={statuses:?}",
         form_only.status, wrong.status, missing.status
     ));
-    6
+    6 + statuses.len() as u64
 }
 
 // ---------------------------------------------------------------------------
@@ -546,19 +561,24 @@ pub async fn run_bucket_notification_scenario(
     let mut expected_matching_ids: BTreeSet<u64> = BTreeSet::new();
     let mut ops = 0u64;
 
-    let keys = [
-        "uploads/a.json",
-        "uploads/b.json",
-        "uploads/ignore.txt",
-        "other/c.json",
-        "uploads/d.json",
+    let mut keys: Vec<String> = vec![
+        "uploads/a.json".into(),
+        "uploads/b.json".into(),
+        "uploads/ignore.txt".into(),
+        "other/c.json".into(),
+        "uploads/d.json".into(),
     ];
-    for (idx, &k) in keys.iter().enumerate() {
+    let extra_events = 1 + rng.gen_range_usize(5);
+    let event_nonce = rng.next_u64() & 0xffff_ffff;
+    for i in 0..extra_events {
+        keys.push(format!("uploads/extra-{i}-{event_nonce:08x}.json"));
+    }
+    for (idx, k) in keys.iter().enumerate() {
         let ev = BucketEvent {
             event_id: idx as u64 + 1,
             event_name: "s3:ObjectCreated:Put".to_string(),
             bucket: "events-bkt".to_string(),
-            key: k.to_string(),
+            key: k.clone(),
         };
         ops += 1;
         if !matches_filter(k) {
@@ -635,7 +655,11 @@ pub async fn run_bucket_notification_scenario(
         );
     }
 
-    trace.push(format!("notification:delivered={}", wh_ids.len()));
+    trace.push(format!(
+        "notification:delivered={}:disk={}",
+        wh_ids.len(),
+        &sha256_hex(&spill_disk.durable_state_hash())[..12]
+    ));
     ops
 }
 
@@ -704,10 +728,11 @@ pub async fn run_audit_logging_scenario(
 
     let mut prev_hash = "0".repeat(64);
     let mut acked_seqs = Vec::new();
-    let secret_canary = "SUPER-SECRET-AWS-KEY-DO-NOT-LEAK";
+    let secret_canary = format!("SUPER-SECRET-AWS-KEY-{seed}-DO-NOT-LEAK");
+    let entry_count = 6 + rng.gen_range_usize(8) as u64;
 
-    for seq in 1..=8u64 {
-        clock.advance(Duration::from_millis(50));
+    for seq in 1..=entry_count {
+        clock.advance(Duration::from_millis(25 + rng.gen_range_usize(75) as u64));
         let mut headers = BTreeMap::new();
         headers.insert(
             "Authorization".to_string(),
@@ -763,7 +788,7 @@ pub async fn run_audit_logging_scenario(
     for file in files {
         let raw = wal_disk.read_file(&format!("audit/{file}")).await.unwrap();
         let text = String::from_utf8_lossy(&raw);
-        if text.contains(secret_canary) {
+        if text.contains(&secret_canary) {
             secret_leaked = true;
         }
         let entry: AuditEntry = serde_json::from_slice(&raw).unwrap();
@@ -794,6 +819,10 @@ pub async fn run_audit_logging_scenario(
         );
     }
 
-    trace.push(format!("audit:verified_entries={}", loaded_seqs.len()));
+    trace.push(format!(
+        "audit:entries={}:head={}",
+        loaded_seqs.len(),
+        &expected_prev[..12]
+    ));
     acked_seqs.len() as u64
 }

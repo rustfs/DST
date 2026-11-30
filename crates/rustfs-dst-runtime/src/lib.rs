@@ -104,7 +104,7 @@ impl SimNodeEnv {
                         clock.clone(),
                         perf.clone(),
                     ),
-                    None => SimDiskIo::new(disk_id.clone(), disk_rng),
+                    None => SimDiskIo::with_clock(disk_id.clone(), disk_rng, clock.clone()),
                 };
                 Arc::new(disk)
             })

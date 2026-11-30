@@ -213,6 +213,11 @@ pub async fn run_s3_tables_scenario(
         );
     }
 
+    trace.push(format!(
+        "s3_tables:snapshots={}:head={}",
+        expected_lineage.len(),
+        &tables[&key].version_token[..12]
+    ));
     // G12: empty overwrite/merge is malformed (#9631). A delete with a real
     // changed-file list commits (#9632) and survives crash (#9665).
     let token_before = tables[&key].version_token.clone();
@@ -536,26 +541,49 @@ pub async fn run_capacity_quota_scenario(
     }
     ops += 6;
 
-    // Randomized fuzz loop over HARD quota ensuring limit is never breached.
+    // Randomized fuzz loop over HARD & FIFO quotas ensuring limits and accounting are never breached.
+    let mut fuzz_hard = QuotaBucket::new(QuotaMode::Hard, 1000);
+    let mut fuzz_accepted = 0u64;
+    let mut fuzz_rejected = 0u64;
+    let mut fuzz_sizes = Vec::with_capacity(20);
     for i in 0..20 {
         let size = (50 + rng.gen_range_usize(300)) as u64;
         let k = format!("fuzz-{}", i % 5);
         if rng.gen_bool(0.7) {
-            let _ = hard.try_put(&k, size, false);
+            if fuzz_hard.try_put(&k, size, false) {
+                fuzz_accepted += 1;
+            } else {
+                fuzz_rejected += 1;
+            }
+            let _ = fifo.try_put(&format!("fifo-fuzz-{}", i % 6), size, false);
         } else {
-            hard.delete(&k);
+            fuzz_hard.delete(&k);
         }
+        fuzz_sizes.push(size);
+        let hard_exact =
+            fuzz_hard.used_bytes == fuzz_hard.objects.values().map(|o| o.size).sum::<u64>();
+        let fifo_worm_still_present = fifo.objects.contains_key("worm-oldest");
         probes.always(
             "quota.hard_invariant_under_fuzz",
-            hard.used_bytes <= hard.limit_bytes,
-            json!({"used": hard.used_bytes}),
+            fuzz_hard.used_bytes <= fuzz_hard.limit_bytes && hard_exact,
+            json!({"used": fuzz_hard.used_bytes}),
+        );
+        probes.always(
+            "quota.fifo_worm_immune_under_fuzz",
+            fifo.used_bytes <= fifo.limit_bytes && fifo_worm_still_present,
+            json!({"fifo_used": fifo.used_bytes}),
         );
         ops += 1;
     }
 
     trace.push(format!(
-        "capacity_quota:hard_used={} fifo_used={} overlapped={overlapped} reclaimed={reclaimed}",
-        hard.used_bytes, fifo.used_bytes
+        "capacity_quota:hard_used={} fuzz_used={} acc={} rej={} fifo_used={} sizes={:?} overlapped={overlapped} reclaimed={reclaimed}",
+        hard.used_bytes,
+        fuzz_hard.used_bytes,
+        fuzz_accepted,
+        fuzz_rejected,
+        fifo.used_bytes,
+        &fuzz_sizes[..5]
     ));
     ops + 4
 }
@@ -588,9 +616,11 @@ pub async fn run_on_demand_migration_scenario(
     let local_disk = SimDiskIo::new("rustfs-target", rng.fork("disk"));
 
     // Legacy MinIO/S3 source cluster populated with 5 objects.
+    let mut a_bytes = vec![0u8; 64 + rng.gen_range_usize(64)];
+    rng.fill_bytes(&mut a_bytes);
     let legacy_data: Arc<Mutex<BTreeMap<String, Vec<u8>>>> =
         Arc::new(Mutex::new(BTreeMap::from([
-            ("legacy/a.bin".to_string(), b"legacy-a-bytes".to_vec()),
+            ("legacy/a.bin".to_string(), a_bytes.clone()),
             (
                 "legacy/overwrite.bin".to_string(),
                 b"legacy-stale-overwrite".to_vec(),
@@ -661,6 +691,9 @@ pub async fn run_on_demand_migration_scenario(
             .fsync_file(key)
             .await
             .map_err(|e| e.to_string())?;
+        if let Some((parent, _)) = key.rsplit_once('/') {
+            let _ = local_disk.fsync_dir(parent).await;
+        }
         local_index.insert(
             key.to_string(),
             LocalMigrationEntry::Present {
@@ -672,13 +705,18 @@ pub async fn run_on_demand_migration_scenario(
         Ok(bytes)
     }
 
-    // 1. Lazy read-through pulls `legacy/a.bin` bit-for-bit on first GET and caches durably.
+    // 1. Lazy read-through pulls `legacy/a.bin` bit-for-bit on first GET and caches durably across crash!
     let pulled = get_through("legacy/a.bin", &mut local_index, &local_disk, &net)
         .await
         .unwrap();
+    local_disk.crash_and_reboot();
+    let durable_after_crash = local_disk
+        .read_file("legacy/a.bin")
+        .await
+        .is_ok_and(|b| b.as_ref() == a_bytes.as_slice());
     probes.always(
         "migration.lazy_pull_through_bit_exact",
-        pulled == b"legacy-a-bytes",
+        pulled == a_bytes && durable_after_crash,
         json!({}),
     );
     ops += 1;
@@ -760,8 +798,9 @@ pub async fn run_on_demand_migration_scenario(
 
     clock.advance(Duration::from_secs(1));
     trace.push(format!(
-        "on_demand_migration:tracked_entries={}",
-        local_index.len()
+        "on_demand_migration:entries={}:a_sha={}",
+        local_index.len(),
+        &sha256_hex(&a_bytes)[..12]
     ));
     ops + 5
 }

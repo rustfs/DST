@@ -14,10 +14,11 @@
 
 //! Deterministic simulation scenarios for:
 //! - Domain #1: **Site Replication** (active-active multi-site IAM, policies, buckets, objects)
-//! - Domain #2: **Bucket Replication** (async cross-cluster version & delete-marker replication)
+//! - Domain #2: **Bucket Replication** (async cross-cluster multi-version & delete-marker replication)
 
 use crate::erasure::sha256_hex;
 use crate::oracle::ConsistencyOracle;
+use bytes::Bytes;
 use rustfs_dst_faults::probe::ProbeRegistry;
 use rustfs_dst_runtime::clock::{Clock, SimClock};
 use rustfs_dst_runtime::disk::{DiskIo, SimDiskIo};
@@ -37,8 +38,8 @@ use std::time::Duration;
 
 const METHOD_SITE_SYNC: &str = "rustfs.site_repl.ApplyEntity";
 
-/// Hybrid Logical Clock (HLC) causal stamp so wall-clock skew on one site can
-/// never let a causally-older write overwrite a causally-newer write ([S-04]).
+/// Causal stamp ordering by Lamport `logical` counter first so wall-clock skew
+/// on one site can never let a causally-older write overwrite a causally-newer write.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct CausalStamp {
     logical: u64,
@@ -48,7 +49,7 @@ struct CausalStamp {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct SiteEntity {
-    entity_key: String, // e.g. "iam:user:alice", "policy:readonly", "bucket:app", "obj:app/k1"
+    entity_key: String,
     value: String,
     deleted: bool,
     stamp: CausalStamp,
@@ -109,8 +110,6 @@ impl SiteNode {
         entity
     }
 
-    /// Apply a local or replicated entity using deterministic causal LWW rules.
-    /// Returns `true` if the state changed (new winning version), `false` if duplicate/stale.
     async fn apply_entity(&self, mut entity: SiteEntity, from_remote: bool) -> bool {
         if from_remote && entity.stamp.origin_site == self.site_id && entity.hops > 0 {
             *self.loop_detected.lock().unwrap() = true;
@@ -128,7 +127,6 @@ impl SiteNode {
             }
         }
 
-        // Advance local Lamport & HLC clocks past incoming causal stamp.
         {
             let mut c = self.logical_counter.lock().unwrap();
             if entity.stamp.logical > *c {
@@ -164,7 +162,12 @@ impl SiteNode {
             };
             let _ = self
                 .disk
-                .write_file("site-repl/state.json", bytes::Bytes::from(snap))
+                .write_file("site-repl/state.json.tmp", Bytes::from(snap))
+                .await;
+            let _ = self.disk.fsync_file("site-repl/state.json.tmp").await;
+            let _ = self
+                .disk
+                .rename("site-repl/state.json.tmp", "site-repl/state.json")
                 .await;
             let _ = self.disk.fsync_file("site-repl/state.json").await;
             let _ = self.disk.fsync_dir("site-repl").await;
@@ -172,15 +175,27 @@ impl SiteNode {
         changed
     }
 
+    /// Realistic crash recovery: wipes ALL volatile RAM (`state`, `logical_counter`,
+    /// `max_hlc_ms`, `applied_events`) and reconstructs counters strictly from the
+    /// durable disk image!
     async fn crash_and_recover(&self) {
         self.disk.crash_and_reboot();
-        if let Ok(bytes) = self.disk.read_file("site-repl/state.json").await
-            && let Ok(restored) = serde_json::from_slice::<BTreeMap<String, SiteEntity>>(&bytes)
+        let restored = if let Ok(bytes) = self.disk.read_file("site-repl/state.json").await
+            && let Ok(map) = serde_json::from_slice::<BTreeMap<String, SiteEntity>>(&bytes)
         {
-            *self.state.lock().unwrap() = restored;
+            map
         } else {
-            self.state.lock().unwrap().clear();
-        }
+            BTreeMap::new()
+        };
+        let recovered_logical = restored
+            .values()
+            .map(|e| e.stamp.logical)
+            .max()
+            .unwrap_or(0);
+        let recovered_hlc = restored.values().map(|e| e.stamp.hlc_ms).max().unwrap_or(0);
+        *self.state.lock().unwrap() = restored;
+        *self.logical_counter.lock().unwrap() = recovered_logical;
+        *self.max_hlc_ms.lock().unwrap() = recovered_hlc;
         self.applied_events.lock().unwrap().clear();
     }
 
@@ -244,7 +259,6 @@ pub async fn run_site_replication_scenario(
     let mut backlog: Vec<(String, SiteEntity)> = Vec::new();
     let mut ops = 0u64;
 
-    // Helper: push an entity from origin to all peers, queuing failed deliveries for anti-entropy retry.
     async fn broadcast(
         net: &SimNetwork,
         from: &str,
@@ -267,9 +281,9 @@ pub async fn run_site_replication_scenario(
         }
     }
 
-    // 1. Healthy baseline IAM user, policy, bucket, and object replication.
+    // 1. Healthy baseline IAM user & bucket replication.
     let e_user = sites["site-a"]
-        .local_mutate("iam:user:alice", "enabled:readwrite", false)
+        .local_mutate("iam:user:alice", &format!("enabled:rw:s{seed}"), false)
         .await;
     broadcast(&net, "site-a", &site_ids, &e_user, &mut backlog).await;
     let e_bucket = sites["site-b"]
@@ -278,45 +292,84 @@ pub async fn run_site_replication_scenario(
     broadcast(&net, "site-b", &site_ids, &e_bucket, &mut backlog).await;
     ops += 2;
 
-    // 2. Inject clock skew (+/- 30s) + partition site-a from {site-b, site-c} + asymmetric cut b->c.
-    clock.set_node_skew_ms("site-a", 30_000);
-    clock.set_node_skew_ms("site-c", -25_000);
+    // 2. Seed-driven clock skews, isolated site selection, and asymmetric cut!
+    let iso_idx = rng.gen_range_usize(site_ids.len());
+    let iso_site = site_ids[iso_idx];
+    let other_sites: Vec<&str> = site_ids
+        .iter()
+        .copied()
+        .filter(|&s| s != iso_site)
+        .collect();
+    let skew_a = (15_000 + rng.gen_range_usize(45_000)) as i64;
+    let skew_b = -((15_000 + rng.gen_range_usize(45_000)) as i64);
+    clock.set_node_skew_ms(iso_site, skew_a);
+    clock.set_node_skew_ms(other_sites[1], skew_b);
     net.partition_groups(
-        &["site-a".to_string()],
-        &["site-b".to_string(), "site-c".to_string()],
+        &[iso_site.to_string()],
+        &other_sites
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect::<Vec<_>>(),
     );
-    net.partition_one_way("site-b", "site-c");
-    trace.push("site_repl:partition_and_skew".to_string());
+    net.partition_one_way(other_sites[0], other_sites[1]);
+    trace.push(format!("site_repl:iso={iso_site}:skew=({skew_a},{skew_b})"));
 
-    // 3. Split-brain conflicting policy updates + disjoint user/object creations across partitions.
-    let conflict_a = sites["site-a"]
-        .local_mutate("policy:analytics", "allow:s3:GetObject", false)
+    // 3. Seed-driven conflicting updates & disjoint entities across partitioned sites!
+    let conflict_1 = sites[iso_site]
+        .local_mutate("policy:analytics", &format!("allow:read:{iso_site}"), false)
         .await;
-    broadcast(&net, "site-a", &site_ids, &conflict_a, &mut backlog).await;
-    let conflict_b = sites["site-b"]
-        .local_mutate("policy:analytics", "allow:s3:GetObject,PutObject", false)
+    broadcast(&net, iso_site, &site_ids, &conflict_1, &mut backlog).await;
+    let conflict_2 = sites[other_sites[0]]
+        .local_mutate(
+            "policy:analytics",
+            &format!("allow:rw:{}", other_sites[0]),
+            false,
+        )
         .await;
-    broadcast(&net, "site-b", &site_ids, &conflict_b, &mut backlog).await;
+    broadcast(&net, other_sites[0], &site_ids, &conflict_2, &mut backlog).await;
 
-    let user_c = sites["site-c"]
+    let extra_users = 1 + rng.gen_range_usize(3);
+    let mut expected_keys = vec![
+        "iam:user:alice".to_string(),
+        "iam:user:charlie".to_string(),
+        "bucket:finance".to_string(),
+        "policy:analytics".to_string(),
+    ];
+    let user_c = sites[other_sites[1]]
         .local_mutate("iam:user:charlie", "enabled:admin", false)
         .await;
-    broadcast(&net, "site-c", &site_ids, &user_c, &mut backlog).await;
+    broadcast(&net, other_sites[1], &site_ids, &user_c, &mut backlog).await;
 
-    // 4. Crash & reboot site-c mid-partition.
-    net.set_node_down("site-c", true);
-    sites["site-c"].crash_and_recover().await;
+    for i in 0..extra_users {
+        let origin = site_ids[rng.gen_range_usize(site_ids.len())];
+        let ek = format!("iam:user:dyn-{i}");
+        let ev = sites[origin]
+            .local_mutate(&ek, &format!("role-{i}-seed-{seed}"), false)
+            .await;
+        broadcast(&net, origin, &site_ids, &ev, &mut backlog).await;
+        expected_keys.push(ek);
+        ops += 1;
+    }
+
+    // 4. Crash & reboot a partitioned site (wiping RAM & recovering counters strictly from disk).
+    let crash_site = other_sites[1];
+    net.set_node_down(crash_site, true);
+    sites[crash_site].crash_and_recover().await;
     probes.reachable(
         "site_replication.site_crash_during_partition",
-        json!({"seed": seed}),
+        json!({"seed": seed, "crashed_site": crash_site}),
     );
     ops += 4;
 
-    // 5. Heal network, bring site-c back up, replay backlog + full anti-entropy gossip twice (idempotency!).
+    // 5. Heal network, bring crashed site back up, replay backlog in shuffled order + anti-entropy!
     net.heal_all();
-    net.set_node_down("site-c", false);
+    net.set_node_down(crash_site, false);
     clock.clear_faults();
 
+    for i in (1..backlog.len()).rev() {
+        let j = rng.gen_range_usize(i + 1);
+        backlog.swap(i, j);
+    }
     for (target, entity) in backlog.drain(..) {
         let payload = serde_json::to_vec(&entity).expect("serialize SiteEntity");
         let _ = net
@@ -329,7 +382,13 @@ pub async fn run_site_replication_scenario(
         ops += 1;
     }
 
-    // Two full anti-entropy mesh sync rounds (also proves idempotent replay & zero replication loops).
+    // Post-crash local mutation on recovered site proves recovered Lamport counter does not regress.
+    let post_crash = sites[crash_site]
+        .local_mutate("iam:user:post-crash", "recovered-ok", false)
+        .await;
+    broadcast(&net, crash_site, &site_ids, &post_crash, &mut backlog).await;
+    expected_keys.push("iam:user:post-crash".to_string());
+
     for _round in 0..2 {
         for &src in &site_ids {
             let entities: Vec<SiteEntity> =
@@ -368,13 +427,7 @@ pub async fn run_site_replication_scenario(
         );
     }
 
-    let required_keys = [
-        "iam:user:alice",
-        "iam:user:charlie",
-        "bucket:finance",
-        "policy:analytics",
-    ];
-    let all_present = required_keys.iter().all(|k| snap_a.contains_key(*k));
+    let all_present = expected_keys.iter().all(|k| snap_a.contains_key(k));
     probes.always(
         "site_replication.zero_lost_entities",
         all_present,
@@ -399,12 +452,16 @@ pub async fn run_site_replication_scenario(
     }
 
     clock.advance(Duration::from_secs(1));
-    trace.push(format!("site_repl:converged_entities={}", snap_a.len()));
+    trace.push(format!(
+        "site_repl:converged={}:policy_win={}",
+        snap_a.len(),
+        snap_a["policy:analytics"].0
+    ));
     ops
 }
 
 // ---------------------------------------------------------------------------
-// Domain #2: Bucket Replication (Cross-Cluster Async Object & Delete-Marker)
+// Domain #2: Bucket Replication (Multi-Version + Crash + Real Loop Guard)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -444,16 +501,19 @@ pub async fn run_bucket_replication_scenario(
     let clock = SimClock::new().with_auto_advance(true);
     let rng = SimRng::from_seed(seed).fork("bucket-replication");
     let net = SimNetwork::new(clock.clone(), rng.fork("net"));
+    let target_disk = SimDiskIo::new("repl-target-disk", rng.fork("target-disk"));
 
-    let target_store: Arc<Mutex<BTreeMap<String, ReplObject>>> =
+    let target_latest: Arc<Mutex<BTreeMap<String, ReplObject>>> =
         Arc::new(Mutex::new(BTreeMap::new()));
-    let target_ref = Arc::clone(&target_store);
-    let target_loop_triggered = Arc::new(Mutex::new(false));
-    let loop_ref = Arc::clone(&target_loop_triggered);
+    let target_versions: Arc<Mutex<BTreeMap<(String, String), ReplObject>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+    let loop_rejected_count = Arc::new(Mutex::new(0u32));
 
     struct TargetReplHandler {
-        store: Arc<Mutex<BTreeMap<String, ReplObject>>>,
-        loop_flag: Arc<Mutex<bool>>,
+        disk: SimDiskIo,
+        latest: Arc<Mutex<BTreeMap<String, ReplObject>>>,
+        versions: Arc<Mutex<BTreeMap<(String, String), ReplObject>>>,
+        loop_rejected: Arc<Mutex<u32>>,
     }
 
     #[async_trait::async_trait]
@@ -468,17 +528,36 @@ pub async fn run_bucket_replication_scenario(
             }
             if obj.status == ReplStatus::Replica {
                 // Replicating a REPLICA back must be rejected to prevent ping-pong loops!
-                *self.loop_flag.lock().unwrap() = true;
+                *self.loop_rejected.lock().unwrap() += 1;
                 return Err(NetError::Io("rejected loop of REPLICA object".to_string()));
             }
             obj.status = ReplStatus::Replica;
-            let mut map = self.store.lock().unwrap();
-            // Reject stale out-of-order delayed replication packets!
-            let accept = match map.get(&obj.key) {
+
+            // Persist every version durably on target disk.
+            let ver_path = format!("repl/{}/{}.json", obj.key.replace('/', "_"), obj.version_id);
+            let encoded = Bytes::from(serde_json::to_vec(&obj).unwrap());
+            self.disk
+                .write_file(&ver_path, encoded)
+                .await
+                .map_err(|e| NetError::Io(e.to_string()))?;
+            self.disk
+                .fsync_file(&ver_path)
+                .await
+                .map_err(|e| NetError::Io(e.to_string()))?;
+            let dir = format!("repl/{}", obj.key.replace('/', "_"));
+            let _ = self.disk.fsync_dir(&dir).await;
+
+            self.versions
+                .lock()
+                .unwrap()
+                .insert((obj.key.clone(), obj.version_id.clone()), obj.clone());
+            let mut map = self.latest.lock().unwrap();
+            // Reject stale out-of-order delayed packets from clobbering latest pointer!
+            let accept_latest = match map.get(&obj.key) {
                 None => true,
                 Some(existing) => obj.generation > existing.generation,
             };
-            if accept {
+            if accept_latest {
                 map.insert(obj.key.clone(), obj);
             }
             Ok(RpcFrame::new("repl.ack", b"ok".as_slice()))
@@ -488,8 +567,10 @@ pub async fn run_bucket_replication_scenario(
     net.register(
         "target",
         Arc::new(TargetReplHandler {
-            store: target_ref,
-            loop_flag: loop_ref,
+            disk: target_disk.clone(),
+            latest: Arc::clone(&target_latest),
+            versions: Arc::clone(&target_versions),
+            loop_rejected: Arc::clone(&loop_rejected_count),
         }),
     );
 
@@ -533,10 +614,12 @@ pub async fn run_bucket_replication_scenario(
         obj
     };
 
-    // 1. Write matching objects, a non-matching object, and an overwrite on same key.
-    let v1_bytes = b"prod-order-v1-payload".to_vec();
-    let v2_bytes = b"prod-order-v2-latest-payload".to_vec();
-    let obj_v1 = put_source("prod/orders/1", 1, false, v1_bytes, true);
+    // 1. Seed-varying payloads + overwrite + excluded prefix + delete marker!
+    let mut v1_bytes = vec![0u8; 128 + rng.gen_range_usize(128)];
+    rng.fill_bytes(&mut v1_bytes);
+    let mut v2_bytes = vec![0u8; 128 + rng.gen_range_usize(256)];
+    rng.fill_bytes(&mut v2_bytes);
+    let obj_v1 = put_source("prod/orders/1", 1, false, v1_bytes.clone(), true);
     let obj_v2 = put_source("prod/orders/1", 2, false, v2_bytes.clone(), true);
     let _excluded = put_source(
         "scratch/temp.bin",
@@ -558,21 +641,19 @@ pub async fn run_bucket_replication_scenario(
     let _keep_dm = put_source("prod/orders/keep", 2, true, Vec::new(), false);
     ops += 7;
 
-    // 2. Simulate target outage + packet loss during first replication attempt.
+    // 2. Target outage during first replication attempt.
     net.set_node_down("target", true);
     let mut retry_queue = Vec::new();
     for item in pending_queue.drain(..) {
         let body = serde_json::to_vec(&item).unwrap();
-        match net
+        if net
             .call("source", "target", RpcFrame::new("repl.put", body))
             .await
+            .is_err()
         {
-            Ok(_) => {}
-            Err(_) => {
-                let mut failed = item;
-                failed.status = ReplStatus::Failed;
-                retry_queue.push(failed);
-            }
+            let mut failed = item;
+            failed.status = ReplStatus::Failed;
+            retry_queue.push(failed);
         }
         ops += 1;
     }
@@ -581,7 +662,7 @@ pub async fn run_bucket_replication_scenario(
         json!({"queued": retry_queue.len()}),
     );
 
-    // 3. Bring target back online with flaky link, deliver v2 BEFORE delayed v1 (out-of-order test!).
+    // 3. Target recovers with flaky link; deliver v2 BEFORE delayed v1 (out-of-order test!).
     net.set_node_down("target", false);
     net.set_link_profile(
         "source",
@@ -592,10 +673,10 @@ pub async fn run_bucket_replication_scenario(
             post_apply_reply_drop_prob: 0.15,
             min_delay_ms: 1,
             max_delay_ms: 10,
+            ..Default::default()
         },
     );
 
-    // Deliver obj_v2 first, then stale obj_v1 afterwards!
     let mut ordered_retries = vec![obj_v2.clone(), obj_v1.clone()];
     for item in retry_queue {
         if item.key != "prod/orders/1" {
@@ -603,9 +684,8 @@ pub async fn run_bucket_replication_scenario(
         }
     }
 
-    for item in ordered_retries {
+    for (idx, item) in ordered_retries.into_iter().enumerate() {
         let body = serde_json::to_vec(&item).unwrap();
-        // Retry until acknowledged (or heal link after 5 retries).
         for attempt in 0..8 {
             if attempt == 4 {
                 net.heal_all();
@@ -624,24 +704,35 @@ pub async fn run_bucket_replication_scenario(
             }
             ops += 1;
         }
+        // Crash & reboot target mid-replication to verify durable disk persistence!
+        if idx == 1 {
+            target_disk.crash_and_reboot();
+        }
     }
 
-    // 4. Verify bi-directional loop guard: REPLICA objects must never re-enqueue.
-    let target_snap = target_store.lock().unwrap().clone();
+    // 4. Verify multi-version preservation, out-of-order latest safety, delete marker, prefix filter.
+    let target_snap = target_latest.lock().unwrap().clone();
+    let vers_snap = target_versions.lock().unwrap().clone();
+    let both_versions_durable = vers_snap
+        .contains_key(&("prod/orders/1".into(), obj_v1.version_id.clone()))
+        && vers_snap.contains_key(&("prod/orders/1".into(), obj_v2.version_id.clone()));
     let orders1 = target_snap.get("prod/orders/1");
-    let no_stale_clobber = orders1.is_some_and(|o| {
-        o.generation == 2 && o.sha256 == sha256_hex(&v2_bytes) && o.status == ReplStatus::Replica
-    });
+    let no_stale_clobber = both_versions_durable
+        && orders1.is_some_and(|o| {
+            o.generation == 2
+                && o.sha256 == sha256_hex(&v2_bytes)
+                && o.status == ReplStatus::Replica
+        });
     probes.always(
         "bucket_replication.no_stale_out_of_order_clobber",
         no_stale_clobber,
-        json!({"target_gen": orders1.map(|o| o.generation)}),
+        json!({"target_gen": orders1.map(|o| o.generation), "both_versions": both_versions_durable}),
     );
     if !no_stale_clobber {
         oracle.record_violation(
             "bucket_replication_order",
             "prod/orders/1",
-            "target regressed to stale generation or corrupted SHA-256",
+            "target regressed to stale generation or lost version history",
         );
     }
 
@@ -675,14 +766,24 @@ pub async fn run_bucket_replication_scenario(
         );
     }
 
-    // Explicitly verify a REPLICA object is NOT re-replicated in bi-directional configs.
-    let replica_requeue_blocked = target_snap
+    // 5. ACTUALLY exercise the bi-directional REPLICA loop guard!
+    net.heal_all();
+    let replica_obj = target_snap["prod/orders/1"].clone();
+    let loop_attempt = net
+        .call(
+            "source",
+            "target",
+            RpcFrame::new("repl.put", serde_json::to_vec(&replica_obj).unwrap()),
+        )
+        .await;
+    let guard_rejected = loop_attempt.is_err() && *loop_rejected_count.lock().unwrap() == 1;
+    let replica_marked = target_snap
         .values()
         .all(|o| o.status == ReplStatus::Replica);
     probes.always(
         "bucket_replication.replica_marked_no_loop",
-        replica_requeue_blocked && !*target_loop_triggered.lock().unwrap(),
-        json!({}),
+        replica_marked && guard_rejected,
+        json!({"guard_rejected": guard_rejected}),
     );
     let tokens_kept = target_snap
         .values()
@@ -707,6 +808,11 @@ pub async fn run_bucket_replication_scenario(
         );
     }
 
-    trace.push(format!("bucket_repl:replicated_keys={}", target_snap.len()));
-    ops
+    trace.push(format!(
+        "bucket_repl:keys={}:vers={}:v2={}",
+        target_snap.len(),
+        vers_snap.len(),
+        &sha256_hex(&v2_bytes)[..12]
+    ));
+    ops + 1
 }

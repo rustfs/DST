@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Official RustFS distributed erasure-coding topologies and quorum formulas.
+//! Official RustFS deployment topologies and quorum formulas.
 //!
 //! Matches `rustfs/rustfs` `crates/ecstore` `default_parity_count` and
 //! `default_write_quorum`:
@@ -23,10 +23,9 @@
 //! - `3x2`: 3 nodes × 2 drives = 6 drives, parity = 3, data = 3, R = 3, W = 4
 //! - `4x2`: 4 nodes × 2 drives = 8 drives, parity = 4, data = 4, R = 4, W = 5
 //!
-//! `1x1` / `1x4` match the topology names on the unmerged
-//! `feat/full-audit-hardening-and-advanced-dst` branch. Historical scenarios are
-//! still campaign-tested on `4x4` / `3x2` / `4x2`. Gap scenarios exercise `1x1`
-//! and `3x1` directly.
+//! The full campaign runs on `4x4`, `3x2`, and `4x2`. The EC:1 `3x1`
+//! campaign runs the gap suite. Single-node campaigns select workloads
+//! whose fixtures support that layout via `ScenarioKind::supports_topology`.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;

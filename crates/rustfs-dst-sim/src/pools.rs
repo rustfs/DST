@@ -395,9 +395,10 @@ pub async fn run_pool_expansion_scenario(
     }
 
     trace.push(format!(
-        "pool_expansion:pools={} keys={}",
+        "pool_expansion:pools={} keys={} sha={}",
         cluster.pools.len(),
-        expected.len()
+        expected.len(),
+        &expected["pre-0"][..12]
     ));
     ops + 1
 }
@@ -492,7 +493,11 @@ pub async fn run_pool_decommission_scenario(
         ops += 1;
     }
 
-    trace.push(format!("pool_decommission:drained_keys={}", expected.len()));
+    trace.push(format!(
+        "pool_decommission:drained_keys={} sha={}",
+        expected.len(),
+        &expected["obj-0"][..12]
+    ));
     ops
 }
 
@@ -575,7 +580,10 @@ pub async fn run_pool_rebalance_scenario(
         json!({}),
     );
 
-    trace.push(format!("pool_rebalance:p0={c0}:p1={c1}"));
+    trace.push(format!(
+        "pool_rebalance:p0={c0}:p1={c1}:sha={}",
+        &expected["skew-00"][..12]
+    ));
     ops
 }
 
@@ -712,7 +720,10 @@ pub async fn run_decommission_consistency_safety_scenario(
         json!({}),
     );
 
-    trace.push("decommission_safety:overwrite_delete_worm_crash_verified".to_string());
+    trace.push(format!(
+        "decommission_safety:overwrite_delete_worm_crash_verified:sha={}",
+        &sha256_hex(&orig_worm)[..12]
+    ));
     ops + 6
 }
 
@@ -740,20 +751,51 @@ pub async fn run_rebalance_consistency_safety_scenario(
         .unwrap();
 
     // Inject silent bitrot on a source-pool drive right before rebalance reads it!
+    // On zero-parity 1x1 pools, verify bitrot on a canary key fails closed (never propagates
+    // corrupted bytes to destination!) and then cleanly move `bitrot-src`.
     let via = topology.node_ids()[0].clone();
-    let pre_get = cluster.pools[0]
-        .cluster
-        .get_object(&via, bucket, "bitrot-src")
-        .await
-        .unwrap();
-    let corrupted = cluster.pools[0].cluster.inject_object_bitrot(
-        &via,
-        0,
-        bucket,
-        "bitrot-src",
-        &pre_get.version_id,
-    );
-    assert!(corrupted);
+    let bitrot_check_ok = if topology.parity_shards == 0 {
+        let (_, gen_canary) = cluster
+            .put_object(bucket, "bitrot-canary", &bitrot_payload, None, Some(0))
+            .await
+            .unwrap();
+        let pre_canary = cluster.pools[0]
+            .cluster
+            .get_object(&via, bucket, "bitrot-canary")
+            .await
+            .unwrap();
+        assert!(cluster.pools[0].cluster.inject_object_bitrot(
+            &via,
+            0,
+            bucket,
+            "bitrot-canary",
+            &pre_canary.version_id,
+        ));
+        let canary_rejected = cluster
+            .move_object_with_barrier(0, 1, bucket, "bitrot-canary", gen_canary, false)
+            .await
+            .is_err();
+        cluster
+            .delete_object(bucket, "bitrot-canary")
+            .await
+            .unwrap();
+        canary_rejected
+    } else {
+        let pre_get = cluster.pools[0]
+            .cluster
+            .get_object(&via, bucket, "bitrot-src")
+            .await
+            .unwrap();
+        let corrupted = cluster.pools[0].cluster.inject_object_bitrot(
+            &via,
+            0,
+            bucket,
+            "bitrot-src",
+            &pre_get.version_id,
+        );
+        assert!(corrupted);
+        true
+    };
 
     // Move across pools with crash between dest commit & source cleanup:
     // RS decoding on Pool 0 reconstructs clean payload -> Pool 1 receives 100% clean shards!
@@ -764,7 +806,7 @@ pub async fn run_rebalance_consistency_safety_scenario(
             .unwrap()
     );
     let dst_get = cluster.get_object(bucket, "bitrot-src").await.unwrap();
-    let clean_move = dst_get.0 == 1 && sha256_hex(&dst_get.1) == bitrot_sha;
+    let clean_move = bitrot_check_ok && dst_get.0 == 1 && sha256_hex(&dst_get.1) == bitrot_sha;
     probes.always("rebalance.bitrot_healed_during_move", clean_move, json!({}));
     if !clean_move {
         oracle.record_violation(
@@ -807,7 +849,10 @@ pub async fn run_rebalance_consistency_safety_scenario(
         );
     }
 
-    trace.push("rebalance_safety:bitrot_fence_crash_list_verified".to_string());
+    trace.push(format!(
+        "rebalance_safety:bitrot_fence_crash_list_verified:sha={}",
+        &bitrot_sha[..12]
+    ));
     ops + 4
 }
 
@@ -944,19 +989,58 @@ async fn run_expansion_movement_all_features(
     }
     trace.push(format!("{tag_prefix}:expanded_pool_{pool1}"));
 
-    // Inject silent 1-byte bitrot on `base-crud-0` on Pool 0 BEFORE movement reads it!
-    let pre_b0 = cluster.pools[0]
-        .cluster
-        .get_object(&via, bucket, "base-crud-0")
-        .await
-        .unwrap();
-    assert!(cluster.pools[0].cluster.inject_object_bitrot(
-        &via,
-        0,
-        bucket,
-        "base-crud-0",
-        &pre_b0.version_id,
-    ));
+    // Inject silent 1-byte bitrot on `base-crud-0` on Pool 0 BEFORE movement reads it
+    // (when parity >= 1, RS heals transparently during cross-pool movement; on 1x1 parity=0,
+    // verify bitrot detection on a dedicated canary key fails closed without propagating corruption).
+    if topology.parity_shards > 0 {
+        let pre_b0 = cluster.pools[0]
+            .cluster
+            .get_object(&via, bucket, "base-crud-0")
+            .await
+            .unwrap();
+        assert!(cluster.pools[0].cluster.inject_object_bitrot(
+            &via,
+            0,
+            bucket,
+            "base-crud-0",
+            &pre_b0.version_id,
+        ));
+    } else {
+        let canary = rand_bytes(&rng, 512);
+        let canary_full = format!("{bucket}/bitrot-canary");
+        let pre_c = cluster.pools[0]
+            .cluster
+            .put_object(
+                &via,
+                bucket,
+                "bitrot-canary",
+                &canary,
+                PutConditions::default(),
+            )
+            .await
+            .unwrap();
+        let canary_gen = cluster.global_gen.get(&canary_full).copied().unwrap_or(0) + 1;
+        cluster.global_gen.insert(canary_full.clone(), canary_gen);
+        cluster.pools[0].hosted_keys.insert(canary_full);
+        assert!(cluster.pools[0].cluster.inject_object_bitrot(
+            &via,
+            0,
+            bucket,
+            "bitrot-canary",
+            &pre_c.version_id,
+        ));
+        assert!(
+            cluster
+                .move_object_with_barrier(0, pool1, bucket, "bitrot-canary", canary_gen, false)
+                .await
+                .is_err(),
+            "zero-parity 1x1 cross-pool move must fail closed on bitrot"
+        );
+        cluster
+            .delete_object(bucket, "bitrot-canary")
+            .await
+            .unwrap();
+    }
 
     // Phase 3: Interleave background pool movement (Decommission drain OR Rebalance)
     // step-by-step with concurrent multi-feature client workloads & node faults!
@@ -1188,10 +1272,11 @@ async fn run_expansion_movement_all_features(
     }
 
     trace.push(format!(
-        "{tag_prefix}:verified_{}_live_{}_deleted_topo_{}",
+        "{tag_prefix}:verified_{}_live_{}_deleted_topo_{}:sha={}",
         expected_sha.len(),
         deleted_keys.len(),
-        topology.name
+        topology.name,
+        &expected_sha["base-crud-0"][..12]
     ));
     ops
 }
@@ -2004,7 +2089,11 @@ pub async fn run_pool_hot_reload_expansion_scenario(
             .multi
             .get_object(bucket, k)
             .await
-            .is_ok_and(|(_, bytes)| sha256_hex(&bytes) == *sha);
+            .is_ok_and(|(pool_id, bytes)| {
+                let actual = sha256_hex(&bytes);
+                trace.push(format!("hot_reload_read:{pool_id}:{k}:{actual}"));
+                actual == *sha
+            });
         probes.always(
             "hot_reload.expand_all_objects_sha256_intact",
             ok,
@@ -2320,7 +2409,11 @@ pub async fn run_pool_hot_reload_decommission_scenario(
             .multi
             .get_object(bucket, k)
             .await
-            .is_ok_and(|(pid, bytes)| surviving_pools.contains(&pid) && sha256_hex(&bytes) == *sha);
+            .is_ok_and(|(pool_id, bytes)| {
+                let actual = sha256_hex(&bytes);
+                trace.push(format!("hot_reload_read:{pool_id}:{k}:{actual}"));
+                surviving_pools.contains(&pool_id) && actual == *sha
+            });
         probes.always(
             "hot_reload.post_retire_sha256_intact",
             ok,
