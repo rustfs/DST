@@ -16,7 +16,7 @@
 //!
 //! Each scenario takes `(topology, seed)` and returns a [`ScenarioReport`]
 //! containing all invariant checks, CodeProbe coverage statistics, and a
-//! deterministic SHA-256 execution trace digest proving bit-for-bit replay.
+//! deterministic SHA-256 digest of recorded execution evidence.
 //!
 //! Issue numbers cited by a scenario are the upstream `rustfs/rustfs` behavior
 //! the model is intended to pin. A green run is not a product pass.
@@ -73,7 +73,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
-/// All supported deterministic simulation scenarios (7 core + 19 enterprise + 7 scanner + 4 composite + 7 gap = 44).
+/// All scenarios supported by the simulator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ScenarioKind {
     // --- Core Storage & Consensus Scenarios (7) ---
@@ -145,7 +145,7 @@ pub enum ScenarioKind {
     ScannerDeleteRecoveryEnospc,
     /// [S6] Scanner-hosted ILM rule deletion persistence, already-deleted expiry safety, replication backfill/HEAD-405, restore copy-back atomicity, and tier free-version recovery (#8620, #8454, #8768, #7959, #8834, #8758, #9434).
     ScannerIlmReplTierCoupling,
-    /// [S7] Bounded scanner cache memory, dynamic concurrency recovery, transient drive fault recovery, >64 part probe, and pool/migration pause-backlog fencing (#8456, #8477, #9469, #7967, #8667, #7968, #8564).
+    /// [S7] Bounded scanner cache memory, dynamic concurrency recovery, transient drive fault recovery, >64 part probe, and pool cleanup retry under lock contention (#8456, #8477, #9469, #7967, #8667, #7968, #8564).
     ScannerPacingMemoryPoolFence,
     /// [S8] Unified 6-duty concurrent Data Scanner (Usage, SiteRepl, ILM, BucketRepl, Bitrot, Heal/MRF) on real SimClusters verifying INV-1..INV-6.
     ScannerAllDutiesConcurrent,
@@ -452,7 +452,7 @@ impl ScenarioKind {
                 "[S6] Scanner-driven deleted ILM persistence, already-deleted expiry safety, replication backfill/HEAD-405, restore atomicity, and tier recovery"
             }
             Self::ScannerPacingMemoryPoolFence => {
-                "[S7] Bounded scanner cache memory, dynamic concurrency recovery, drive fault recovery, >64 part probe, and pool/migration pause-backlog fencing"
+                "[S7] Bounded scanner cache memory, dynamic concurrency recovery, drive fault recovery, >64 part probe, and pool cleanup retry under lock contention"
             }
             Self::ScannerAllDutiesConcurrent => {
                 "[S8] Unified 6-duty concurrent Data Scanner (Usage, SiteRepl, ILM, BucketRepl, Bitrot, Heal/MRF) on real SimClusters verifying INV-1..INV-6"
@@ -584,22 +584,21 @@ fn run_turmoil_scenario(topology: TopologySpec, seed: u64) -> ScenarioReport {
     }
 }
 
-fn hash_trace(cluster: &SimCluster, extra_events: &[String]) -> String {
+pub(crate) fn hash_trace(cluster: &SimCluster, extra_events: &[String]) -> String {
     let mut hasher = Sha256::new();
     for ev in extra_events {
         hasher.update(b"E:");
+        hasher.update((ev.len() as u64).to_le_bytes());
         hasher.update(ev.as_bytes());
-        hasher.update(b"\n");
     }
     for net_ev in cluster.network.trace_snapshot() {
         hasher.update(b"N:");
         hasher.update(net_ev.seq.to_le_bytes());
         hasher.update(net_ev.at_ms.to_le_bytes());
-        hasher.update(net_ev.from.as_bytes());
-        hasher.update(b"->");
-        hasher.update(net_ev.to.as_bytes());
-        hasher.update(net_ev.method.as_bytes());
-        hasher.update(net_ev.outcome.as_bytes());
+        for field in [&net_ev.from, &net_ev.to, &net_ev.method, &net_ev.outcome] {
+            hasher.update((field.len() as u64).to_le_bytes());
+            hasher.update(field.as_bytes());
+        }
     }
     for (node_id, env) in &cluster.nodes {
         for (idx, disk) in env.disks.iter().enumerate() {
@@ -1028,6 +1027,7 @@ async fn run_scenario_async(
     let trace_sha256 = hash_trace(&cluster, &trace);
     let probes = cluster.probes.snapshot();
     let mut violations = oracle.violations().to_vec();
+    violations.extend(missing_crash_probes(scenario, &probes));
     for probe in probes.values().filter(|probe| probe.is_violated()) {
         let invariant = probe.id.strip_prefix("invariant.").unwrap_or(&probe.id);
         if !violations
@@ -1269,6 +1269,65 @@ async fn scenario_erasure_quorum(
     ops
 }
 
+fn crash_probe_id(point: CrashPoint) -> String {
+    format!("fault.crash_triggered.{point:?}")
+}
+
+fn required_crash_points(scenario: ScenarioKind) -> &'static [CrashPoint] {
+    match scenario {
+        ScenarioKind::CrashConsistency => &[
+            CrashPoint::MetaWriteAfterTmpBeforeRename,
+            CrashPoint::RenameAfterDataRename,
+            CrashPoint::RenameAfterBackupBeforeMetaCommit,
+            CrashPoint::RenameAfterMetaCommit,
+        ],
+        ScenarioKind::MultipartCommit => &[
+            CrashPoint::MultipartBeforeCommitRename,
+            CrashPoint::MultipartAfterCommitBeforeCleanup,
+        ],
+        _ => &[],
+    }
+}
+
+fn missing_crash_probes(
+    scenario: ScenarioKind,
+    probes: &BTreeMap<String, ProbeStats>,
+) -> Vec<InvariantViolation> {
+    required_crash_points(scenario)
+        .iter()
+        .filter_map(|point| {
+            let id = crash_probe_id(*point);
+            if probes.contains_key(&id) {
+                return None;
+            }
+            Some(InvariantViolation {
+                invariant: id,
+                key: "scenario".to_string(),
+                detail: "required crash point was not exercised".to_string(),
+            })
+        })
+        .collect()
+}
+
+fn check_crash_triggered(
+    cluster: &SimCluster,
+    oracle: &mut ConsistencyOracle,
+    point: CrashPoint,
+    key: &str,
+) {
+    let triggered = !cluster.crashes.is_armed(point, key);
+    cluster
+        .probes
+        .always(&crash_probe_id(point), triggered, json!({"key": key}));
+    if !triggered {
+        oracle.record_violation(
+            "armed_crash_not_triggered",
+            key,
+            format!("{point:?} remained armed after the operation"),
+        );
+    }
+}
+
 async fn scenario_crash_consistency(
     cluster: &SimCluster,
     oracle: &mut ConsistencyOracle,
@@ -1280,14 +1339,9 @@ async fn scenario_crash_consistency(
     let mut ops = 0u64;
     let mut keys = Vec::new();
 
-    for (idx, cp) in [
-        CrashPoint::MetaWriteAfterTmpBeforeRename,
-        CrashPoint::RenameAfterDataRename,
-        CrashPoint::RenameAfterBackupBeforeMetaCommit,
-        CrashPoint::RenameAfterMetaCommit,
-    ]
-    .iter()
-    .enumerate()
+    for (idx, &cp) in required_crash_points(ScenarioKind::CrashConsistency)
+        .iter()
+        .enumerate()
     {
         let key = format!("crash-obj-{idx}");
         let full = format!("{bucket}/{key}");
@@ -1304,12 +1358,13 @@ async fn scenario_crash_consistency(
         ops += 1;
 
         // Arm the crash point on this key and attempt overwrite v2.
-        cluster.crashes.arm(*cp, &full);
+        cluster.crashes.arm(cp, &full);
         let v2 = deterministic_payload(rng, 512, 1536);
         let v2_hash = oracle.record_submitted_payload(&full, &v2);
         let r2 = cluster
             .put_object(&nodes[0], bucket, &key, &v2, PutConditions::default())
             .await;
+        check_crash_triggered(cluster, oracle, cp, &full);
         trace.push(format!("crash_window:{cp:?}:{full}:res={}", r2.is_ok()));
         ops += 1;
 
@@ -1440,50 +1495,52 @@ async fn scenario_multipart_commit(
         .expect("baseline v1");
     oracle.record_acked_put(&full, base.generation, base.version_id, v1_hash);
 
-    // Create multipart upload with 3 parts.
-    let upload_id = cluster.create_multipart(bucket, key);
-    let mut full_mp_payload = Vec::new();
-    for part_no in 1..=3u32 {
-        let part_data = deterministic_payload(rng, 512, 1536);
-        full_mp_payload.extend_from_slice(&part_data);
-        cluster
-            .upload_part(
-                &nodes[part_no as usize % nodes.len()],
-                &upload_id,
-                part_no,
-                &part_data,
-            )
+    for &point in required_crash_points(ScenarioKind::MultipartCommit) {
+        let upload_id = cluster.create_multipart(bucket, key);
+        let mut full_mp_payload = Vec::new();
+        let mut manifest = Vec::new();
+        for part_no in 1..=3u32 {
+            let part_data = deterministic_payload(rng, 512, 1536);
+            full_mp_payload.extend_from_slice(&part_data);
+            manifest.push(
+                cluster
+                    .upload_part_with_etag(
+                        &nodes[part_no as usize % nodes.len()],
+                        &upload_id,
+                        part_no,
+                        &part_data,
+                    )
+                    .await
+                    .expect("upload_part"),
+            );
+        }
+        let mp_hash = oracle.record_submitted_payload(&full, &full_mp_payload);
+
+        // UploadPart never changes the current object before completion.
+        let pre = cluster
+            .get_object(&nodes[0], bucket, key)
             .await
-            .expect("upload_part");
+            .expect("pre-complete read");
+        oracle.check_get_result(&full, &pre);
+
+        cluster.crashes.arm(point, &full);
+        let completed = cluster
+            .complete_multipart_with_parts(&nodes[0], &upload_id, &manifest)
+            .await
+            .expect("multipart completion must tolerate one crashed drive");
+        check_crash_triggered(cluster, oracle, point, &full);
+        trace.push(format!(
+            "multipart_complete:{point:?}:{full}:g{}",
+            completed.generation
+        ));
+        oracle.record_acked_put(&full, completed.generation, completed.version_id, mp_hash);
+
+        let post = cluster
+            .get_object(&nodes[1], bucket, key)
+            .await
+            .expect("post-complete read");
+        oracle.check_get_result(&full, &post);
     }
-    let mp_hash = oracle.record_submitted_payload(&full, &full_mp_payload);
-
-    // Before CompleteMultipartUpload, GetObject MUST still observe only v1 (no partial data)!
-    let pre = cluster
-        .get_object(&nodes[0], bucket, key)
-        .await
-        .expect("pre-complete read");
-    oracle.check_get_result(&full, &pre);
-
-    // Arm crash window during multipart commit, then complete!
-    cluster
-        .crashes
-        .arm(CrashPoint::MultipartBeforeCommitRename, &full);
-    let completed = cluster
-        .complete_multipart(&nodes[0], &upload_id)
-        .await
-        .expect("complete_multipart must tolerate 1 crashed drive within write quorum");
-    oracle.record_acked_put(&full, completed.generation, completed.version_id, mp_hash);
-    trace.push(format!(
-        "multipart_complete:{full}:g{}",
-        completed.generation
-    ));
-
-    let post = cluster
-        .get_object(&nodes[1 % nodes.len()], bucket, key)
-        .await
-        .expect("post-complete read");
-    oracle.check_get_result(&full, &post);
 
     // Also test AbortMultipartUpload leaves live object untouched.
     let aborted_id = cluster.create_multipart(bucket, key);
@@ -1507,7 +1564,7 @@ async fn scenario_multipart_commit(
     {
         oracle.record_violation("multipart_convergence", &full, err);
     }
-    8
+    16
 }
 
 async fn scenario_distributed_lock_skew(
@@ -1556,7 +1613,7 @@ async fn scenario_distributed_lock_skew(
 
     // Release lease1, advance monotonic clock past lease, verify owner-2 acquires with higher fence token!
     c1.release(&lease1).await;
-    oracle.record_lock_released(resource, "owner-1");
+    oracle.record_lock_released(resource, "owner-1", lease1.fence_token);
     cluster.clock.advance(Duration::from_secs(4));
 
     let lease2 = c2
@@ -1580,7 +1637,7 @@ async fn scenario_distributed_lock_skew(
         );
     }
     c2.release(&lease2).await;
-    oracle.record_lock_released(resource, "owner-2");
+    oracle.record_lock_released(resource, "owner-2", lease2.fence_token);
     ops += 2;
 
     // Negative control: a wall-clock lease MUST expire when skew jumps past
@@ -1738,7 +1795,7 @@ fn apply_fault(cluster: &SimCluster, action: &FaultAction) {
             reply_drop_pct,
             max_delay_ms,
         } => {
-            cluster.network.set_link_profile(
+            cluster.network.clog_link(
                 from,
                 to,
                 LinkFaultProfile {
@@ -1786,5 +1843,71 @@ fn apply_fault(cluster: &SimCluster, action: &FaultAction) {
         FaultAction::HealAll => {
             cluster.heal_infrastructure();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_commit_crash_hook_is_required_once() {
+        let declared: Vec<_> = [
+            ScenarioKind::CrashConsistency,
+            ScenarioKind::MultipartCommit,
+        ]
+        .into_iter()
+        .flat_map(required_crash_points)
+        .copied()
+        .collect();
+        for point in CrashPoint::ALL {
+            assert_eq!(
+                declared
+                    .iter()
+                    .filter(|&&declared| declared == point)
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn missing_crash_probes_fail_the_required_scenarios() {
+        assert_eq!(
+            missing_crash_probes(ScenarioKind::CrashConsistency, &BTreeMap::new()).len(),
+            4
+        );
+        assert_eq!(
+            missing_crash_probes(ScenarioKind::MultipartCommit, &BTreeMap::new()).len(),
+            2
+        );
+        assert!(missing_crash_probes(ScenarioKind::BitrotHeal, &BTreeMap::new()).is_empty());
+        let mut probes = BTreeMap::new();
+        let id = crash_probe_id(CrashPoint::MultipartBeforeCommitRename);
+        probes.insert(
+            id.clone(),
+            ProbeStats {
+                id,
+                kind: rustfs_dst_faults::probe::AssertionKind::Always,
+                pass_count: 1,
+                fail_count: 0,
+            },
+        );
+        let missing = missing_crash_probes(ScenarioKind::MultipartCommit, &probes);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(
+            missing[0].invariant,
+            crash_probe_id(CrashPoint::MultipartAfterCommitBeforeCleanup)
+        );
+    }
+
+    #[test]
+    fn s3_tables_replay_fingerprints_include_writer_order_and_committed_lineage() {
+        let run = |seed| run_scenario(ScenarioKind::S3Tables, TopologyKind::ThreeByTwo, seed);
+        let first = run(1);
+        let second = run(2);
+        assert!(first.passed && second.passed);
+        assert_eq!(first, run(1));
+        assert_ne!(first.trace_sha256, second.trace_sha256);
     }
 }

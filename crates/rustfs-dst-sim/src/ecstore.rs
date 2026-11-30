@@ -25,7 +25,10 @@
 //! - Commit crash points ([`CrashPoint`]) and two-stage [`Buggify`] injection
 
 use crate::erasure::{encode, reconstruct, sha256_hex};
-use crate::lock::{METHOD_LOCK_ACQUIRE, METHOD_LOCK_RELEASE, NodeLockService, QuorumLockClient};
+use crate::lock::{
+    METHOD_LOCK_ACQUIRE, METHOD_LOCK_CANCEL_GRANT, METHOD_LOCK_CONFIRM_FENCE, METHOD_LOCK_RELEASE,
+    NodeLockService, QuorumLockClient,
+};
 use crate::topology::TopologySpec;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -88,6 +91,16 @@ pub enum StoreError {
     LockUnavailable(String),
     #[error("multipart upload not found: {0}")]
     UploadNotFound(String),
+    #[error("multipart completion requires at least one part")]
+    EmptyMultipartManifest,
+    #[error("multipart part {0} is missing, invalid, or has the wrong ETag")]
+    InvalidMultipartPart(u32),
+    #[error("multipart parts must be listed in strictly ascending part number order")]
+    InvalidMultipartPartOrder,
+    #[error("object is protected by retention or legal hold")]
+    RetentionProtected,
+    #[error("bucket quota exceeded")]
+    QuotaExceeded,
     #[error("internal storage error: {0}")]
     Internal(String),
 }
@@ -143,6 +156,13 @@ pub struct ListedObject {
     pub generation: u64,
     pub version_id: String,
     pub payload_sha256: String,
+}
+
+/// Client receipt for a staged part, used in the completion manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletedPart {
+    pub part_number: u32,
+    pub etag: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -742,7 +762,10 @@ impl NodeRpcServer {
 impl RpcHandler for NodeRpcServer {
     async fn handle(&self, from: &str, request: RpcFrame) -> Result<RpcFrame, NetError> {
         match request.method.as_str() {
-            METHOD_LOCK_ACQUIRE | METHOD_LOCK_RELEASE => self.locks.handle(from, request).await,
+            METHOD_LOCK_ACQUIRE
+            | METHOD_LOCK_CONFIRM_FENCE
+            | METHOD_LOCK_CANCEL_GRANT
+            | METHOD_LOCK_RELEASE => self.locks.handle(from, request).await,
             METHOD_DISK_STAGE => {
                 let req: CommitShardReq = serde_json::from_slice(&request.payload)
                     .map_err(|e| NetError::Io(e.to_string()))?;
@@ -1947,6 +1970,22 @@ impl SimCluster {
         part_number: u32,
         data: &[u8],
     ) -> Result<(), StoreError> {
+        self.upload_part_with_etag(via_node, upload_id, part_number, data)
+            .await
+            .map(|_| ())
+    }
+
+    /// Return the ETag for the version of the part that reached write quorum.
+    pub async fn upload_part_with_etag(
+        &mut self,
+        via_node: &str,
+        upload_id: &str,
+        part_number: u32,
+        data: &[u8],
+    ) -> Result<CompletedPart, StoreError> {
+        if !(1..=10_000).contains(&part_number) {
+            return Err(StoreError::InvalidMultipartPart(part_number));
+        }
         if !self.multipart_sessions.contains_key(upload_id) {
             return Err(StoreError::UploadNotFound(upload_id.to_string()));
         }
@@ -1994,6 +2033,10 @@ impl SimCluster {
             });
         }
 
+        let receipt = CompletedPart {
+            part_number,
+            etag: part.etag.clone(),
+        };
         let previous = self
             .multipart_sessions
             .get_mut(upload_id)
@@ -2004,7 +2047,7 @@ impl SimCluster {
             self.cleanup_multipart_part(via_node, upload_id, part_number, &previous.attempt_id)
                 .await;
         }
-        Ok(())
+        Ok(receipt)
     }
 
     async fn cleanup_multipart_part(
@@ -2033,20 +2076,60 @@ impl SimCluster {
         }
     }
 
-    /// Atomically assemble staged multipart parts and commit the final object.
+    /// Convenience for modeled callers completing every acknowledged part.
     pub async fn complete_multipart(
         &mut self,
         via_node: &str,
         upload_id: &str,
     ) -> Result<PutResult, StoreError> {
+        let parts: Vec<_> = self
+            .multipart_sessions
+            .get(upload_id)
+            .ok_or_else(|| StoreError::UploadNotFound(upload_id.to_string()))?
+            .parts
+            .iter()
+            .map(|(&part_number, part)| CompletedPart {
+                part_number,
+                etag: part.etag.clone(),
+            })
+            .collect();
+        self.complete_multipart_with_parts(via_node, upload_id, &parts)
+            .await
+    }
+
+    /// Complete an upload with the client-selected ordered part/ETag manifest.
+    pub async fn complete_multipart_with_parts(
+        &mut self,
+        via_node: &str,
+        upload_id: &str,
+        manifest: &[CompletedPart],
+    ) -> Result<PutResult, StoreError> {
         let sess = self
             .multipart_sessions
             .get(upload_id)
-            .cloned()
             .ok_or_else(|| StoreError::UploadNotFound(upload_id.to_string()))?;
+        if manifest.is_empty() {
+            return Err(StoreError::EmptyMultipartManifest);
+        }
+        if manifest
+            .windows(2)
+            .any(|pair| pair[0].part_number >= pair[1].part_number)
+        {
+            return Err(StoreError::InvalidMultipartPartOrder);
+        }
+        let selected_parts = manifest
+            .iter()
+            .map(|receipt| {
+                sess.parts
+                    .get(&receipt.part_number)
+                    .filter(|part| part.etag == receipt.etag)
+                    .map(|part| (receipt.part_number, part))
+                    .ok_or(StoreError::InvalidMultipartPart(receipt.part_number))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         let mut assembled = Vec::new();
-        for (&part_number, part) in &sess.parts {
+        for (part_number, part) in selected_parts {
             let mut shards = Vec::new();
             for (node_id, drive_idx, global_idx) in self.drive_slots() {
                 let req = ReadPartReq {
@@ -2601,6 +2684,86 @@ mod tests {
             }
         }
     }
+    #[tokio::test]
+    async fn multipart_completion_validates_client_manifest_before_mutating() {
+        let mut cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 28);
+        let upload = cluster.create_multipart("bucket", "key");
+        assert!(matches!(
+            cluster.complete_multipart("n1", &upload).await,
+            Err(StoreError::EmptyMultipartManifest)
+        ));
+        for part_number in [0, 10_001] {
+            assert_eq!(
+                cluster
+                    .upload_part("n1", &upload, part_number, b"invalid")
+                    .await,
+                Err(StoreError::InvalidMultipartPart(part_number))
+            );
+        }
+        let old = cluster
+            .upload_part_with_etag("n1", &upload, 1, b"previous")
+            .await
+            .unwrap();
+        let first = cluster
+            .upload_part_with_etag("n1", &upload, 1, b"current")
+            .await
+            .unwrap();
+        let extra = cluster
+            .upload_part_with_etag("n1", &upload, 3, b"omitted")
+            .await
+            .unwrap();
+        let last = cluster
+            .upload_part_with_etag("n1", &upload, 9, b"last")
+            .await
+            .unwrap();
+        for (parts, expected) in [
+            (vec![old], StoreError::InvalidMultipartPart(1)),
+            (
+                vec![CompletedPart {
+                    part_number: 2,
+                    etag: extra.etag,
+                }],
+                StoreError::InvalidMultipartPart(2),
+            ),
+            (
+                vec![first.clone(), first.clone()],
+                StoreError::InvalidMultipartPartOrder,
+            ),
+            (
+                vec![last.clone(), first.clone()],
+                StoreError::InvalidMultipartPartOrder,
+            ),
+        ] {
+            assert_eq!(
+                cluster
+                    .complete_multipart_with_parts("n1", &upload, &parts)
+                    .await
+                    .err(),
+                Some(expected)
+            );
+        }
+        assert!(matches!(
+            cluster.get_object("n2", "bucket", "key").await,
+            Err(StoreError::NotFound(_))
+        ));
+        cluster
+            .complete_multipart_with_parts("n1", &upload, &[first, last])
+            .await
+            .unwrap();
+        assert_eq!(
+            cluster
+                .get_object("n2", "bucket", "key")
+                .await
+                .unwrap()
+                .payload,
+            b"currentlast"
+        );
+        assert!(matches!(
+            cluster.complete_multipart("n1", &upload).await,
+            Err(StoreError::UploadNotFound(_))
+        ));
+    }
+
     #[tokio::test]
     async fn failed_replacement_preserves_the_acknowledged_part() {
         let original = b"acknowledged-part";

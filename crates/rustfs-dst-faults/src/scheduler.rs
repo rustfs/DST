@@ -16,7 +16,7 @@
 //!
 //! Produces reproducible sequences of network partitions, asymmetric link cuts,
 //! link clogging (latency + packet drops + post-apply reply drops), node crashes,
-//! drive offline/bitrot faults, and clock skew jumps from a single [`SimRng`].
+//! drive offline faults, and clock skew jumps from a single [`SimRng`].
 
 use rustfs_dst_runtime::rng::{RngSource, SimRng};
 use serde::{Deserialize, Serialize};

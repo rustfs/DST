@@ -28,6 +28,8 @@ use std::time::Duration;
 use thiserror::Error;
 
 pub const METHOD_LOCK_ACQUIRE: &str = "rustfs.lock.Acquire";
+pub const METHOD_LOCK_CONFIRM_FENCE: &str = "rustfs.lock.ConfirmFence";
+pub(crate) const METHOD_LOCK_CANCEL_GRANT: &str = "rustfs.lock.CancelGrant";
 pub const METHOD_LOCK_RELEASE: &str = "rustfs.lock.Release";
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -38,6 +40,8 @@ pub enum LockError {
         granted: usize,
         quorum: usize,
     },
+    #[error("lease validity window elapsed while acquiring {resource}")]
+    LeaseExpired { resource: String },
     #[error("lock contention on {resource}")]
     Contended { resource: String },
 }
@@ -58,6 +62,14 @@ pub struct LockAcquireResp {
     pub fence_token: u64,
 }
 
+#[derive(Serialize, Deserialize)]
+struct LockConfirmFenceReq {
+    resource: String,
+    owner: String,
+    grant_token: u64,
+    fence_token: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LockReleaseReq {
     pub resource: String,
@@ -68,9 +80,11 @@ pub struct LockReleaseReq {
 #[derive(Clone, Debug)]
 struct LeaseEntry {
     owner: String,
-    fence_token: u64,
+    grant_token: u64,
+    fence_token: Option<u64>,
     expires_monotonic: SimInstant,
     expires_wall_ms: i64,
+    use_wall_clock: bool,
 }
 
 /// Per-node lock table participating in distributed quorum locking.
@@ -109,7 +123,7 @@ impl NodeLockService {
             None => true,
             Some(existing) if existing.owner == req.owner => true,
             Some(existing) => {
-                if req.use_wall_clock {
+                if existing.use_wall_clock {
                     now_wall >= existing.expires_wall_ms
                 } else {
                     now_mono >= existing.expires_monotonic
@@ -125,15 +139,24 @@ impl NodeLockService {
 
         let mut fence = self.next_fence.lock().expect("fence counter poisoned");
         let token = *fence;
-        *fence += 1;
+        let Some(next) = token.checked_add(1) else {
+            return LockAcquireResp {
+                granted: false,
+                fence_token: 0,
+            };
+        };
+        *fence = next;
 
         table.insert(
             req.resource.clone(),
             LeaseEntry {
                 owner: req.owner.clone(),
-                fence_token: token,
+                grant_token: token,
+                fence_token: None,
                 expires_monotonic: now_mono.saturating_add(Duration::from_millis(req.lease_ms)),
-                expires_wall_ms: now_wall.saturating_add(i64::try_from(req.lease_ms).unwrap_or(0)),
+                expires_wall_ms: now_wall
+                    .saturating_add(i64::try_from(req.lease_ms).unwrap_or(i64::MAX)),
+                use_wall_clock: req.use_wall_clock,
             },
         );
         LockAcquireResp {
@@ -142,11 +165,50 @@ impl NodeLockService {
         }
     }
 
+    fn confirm_fence(&self, req: &LockConfirmFenceReq) -> bool {
+        let Some(next) = req.fence_token.checked_add(1) else {
+            return false;
+        };
+        let mut table = self.leases.lock().expect("NodeLockService lock poisoned");
+        let Some(lease) = table.get_mut(&req.resource) else {
+            return false;
+        };
+        let expired = if lease.use_wall_clock {
+            self.clock.now_unix_ms() >= lease.expires_wall_ms
+        } else {
+            self.clock.now_instant() >= lease.expires_monotonic
+        };
+        if expired
+            || lease.owner != req.owner
+            || lease.grant_token != req.grant_token
+            || lease
+                .fence_token
+                .is_some_and(|token| token != req.fence_token)
+            || req.fence_token < req.grant_token
+        {
+            return false;
+        }
+        let mut fence = self.next_fence.lock().expect("fence counter poisoned");
+        *fence = (*fence).max(next);
+        lease.fence_token = Some(req.fence_token);
+        true
+    }
+
     pub fn release(&self, req: &LockReleaseReq) {
         let mut table = self.leases.lock().expect("NodeLockService lock poisoned");
         if let Some(existing) = table.get(&req.resource)
             && existing.owner == req.owner
-            && existing.fence_token <= req.fence_token
+            && existing.fence_token == Some(req.fence_token)
+        {
+            table.remove(&req.resource);
+        }
+    }
+
+    fn cancel_grant(&self, req: &LockReleaseReq) {
+        let mut table = self.leases.lock().expect("NodeLockService lock poisoned");
+        if let Some(existing) = table.get(&req.resource)
+            && existing.owner == req.owner
+            && existing.grant_token == req.fence_token
         {
             table.remove(&req.resource);
         }
@@ -188,11 +250,22 @@ impl RpcHandler for NodeLockService {
                 let payload = serde_json::to_vec(&resp).map_err(|e| NetError::Io(e.to_string()))?;
                 Ok(RpcFrame::new(METHOD_LOCK_ACQUIRE, payload))
             }
-            METHOD_LOCK_RELEASE => {
+            METHOD_LOCK_CONFIRM_FENCE => {
+                let req: LockConfirmFenceReq = serde_json::from_slice(&request.payload)
+                    .map_err(|e| NetError::Io(e.to_string()))?;
+                let payload = serde_json::to_vec(&self.confirm_fence(&req))
+                    .map_err(|e| NetError::Io(e.to_string()))?;
+                Ok(RpcFrame::new(METHOD_LOCK_CONFIRM_FENCE, payload))
+            }
+            METHOD_LOCK_RELEASE | METHOD_LOCK_CANCEL_GRANT => {
                 let req: LockReleaseReq = serde_json::from_slice(&request.payload)
                     .map_err(|e| NetError::Io(e.to_string()))?;
-                self.release(&req);
-                Ok(RpcFrame::new(METHOD_LOCK_RELEASE, Vec::new()))
+                if request.method == METHOD_LOCK_CANCEL_GRANT {
+                    self.cancel_grant(&req);
+                } else {
+                    self.release(&req);
+                }
+                Ok(RpcFrame::new(request.method, Vec::new()))
             }
             other => Err(NetError::Io(format!("unknown lock RPC method: {other}"))),
         }
@@ -239,6 +312,10 @@ impl QuorumLockClient {
         lease_ms: u64,
         use_wall_clock: bool,
     ) -> Result<DistributedLease, LockError> {
+        // Any grant starts after the first request. Budget the exchange against
+        // the fastest possible voter, including time spent on replies and cleanup.
+        let clock = self.network.clock();
+        let valid_until = clock.earliest_monotonic_expiry(Duration::from_millis(lease_ms));
         let req = LockAcquireReq {
             resource: resource.to_string(),
             owner: owner.to_string(),
@@ -246,8 +323,7 @@ impl QuorumLockClient {
             use_wall_clock,
         };
         let payload = serde_json::to_vec(&req).expect("serialize LockAcquireReq");
-        let mut granted_on = Vec::new();
-        let mut max_fence = 0u64;
+        let mut grants = Vec::new();
 
         let mut join_set = tokio::task::JoinSet::new();
         for (idx, peer) in self.lock_peers.iter().cloned().enumerate() {
@@ -267,60 +343,124 @@ impl QuorumLockClient {
                 && let Ok(resp) = serde_json::from_slice::<LockAcquireResp>(&resp_frame.payload)
                 && resp.granted
             {
-                granted_on.push(peer);
-                max_fence = max_fence.max(resp.fence_token);
+                grants.push((peer, resp.fence_token));
             }
         }
 
-        if granted_on.len() >= self.quorum {
-            Ok(DistributedLease {
-                resource: resource.to_string(),
-                owner: owner.to_string(),
-                fence_token: max_fence,
-                granted_on,
-            })
-        } else {
-            // Roll back partial grants so we don't leak stale leases on minority partitions.
-            for peer in &granted_on {
-                let rel = LockReleaseReq {
+        let fence_token = grants
+            .iter()
+            .map(|(_, token)| *token)
+            .max()
+            .unwrap_or_default();
+        let mut confirmed = Vec::new();
+        if grants.len() >= self.quorum {
+            // Record the chosen token on a quorum. Any future quorum intersects
+            // at least one voter that will issue a strictly greater grant token.
+            for (peer, grant_token) in &grants {
+                let confirm = LockConfirmFenceReq {
                     resource: resource.to_string(),
                     owner: owner.to_string(),
-                    fence_token: max_fence,
+                    grant_token: *grant_token,
+                    fence_token,
                 };
-                let rel_payload = serde_json::to_vec(&rel).expect("serialize LockReleaseReq");
-                let _ = self
+                let payload = serde_json::to_vec(&confirm).expect("serialize LockConfirmFenceReq");
+                if let Ok(response) = self
                     .network
                     .call(
                         &self.caller_node,
                         peer,
-                        RpcFrame::new(METHOD_LOCK_RELEASE, rel_payload),
+                        RpcFrame::new(METHOD_LOCK_CONFIRM_FENCE, payload),
                     )
-                    .await;
+                    .await
+                    && serde_json::from_slice::<bool>(&response.payload)
+                        .is_ok_and(|accepted| accepted)
+                {
+                    confirmed.push(peer.clone());
+                }
             }
-            Err(LockError::QuorumNotReached {
-                resource: resource.to_string(),
-                granted: granted_on.len(),
-                quorum: self.quorum,
-            })
         }
+
+        let succeeded = confirmed.len() >= self.quorum;
+        // The voter-local grant token identifies this attempt even when its
+        // confirmation was applied remotely and the acknowledgement was lost.
+        for (peer, grant_token) in &grants {
+            if !succeeded || !confirmed.contains(peer) {
+                self.end_lease(
+                    peer,
+                    resource,
+                    owner,
+                    *grant_token,
+                    METHOD_LOCK_CANCEL_GRANT,
+                )
+                .await;
+            }
+        }
+        if succeeded {
+            if clock.global_instant() >= valid_until {
+                for (peer, grant_token) in &grants {
+                    if confirmed.contains(peer) {
+                        self.end_lease(
+                            peer,
+                            resource,
+                            owner,
+                            *grant_token,
+                            METHOD_LOCK_CANCEL_GRANT,
+                        )
+                        .await;
+                    }
+                }
+                return Err(LockError::LeaseExpired {
+                    resource: resource.to_string(),
+                });
+            }
+            return Ok(DistributedLease {
+                resource: resource.to_string(),
+                owner: owner.to_string(),
+                fence_token,
+                granted_on: confirmed,
+            });
+        }
+        Err(LockError::QuorumNotReached {
+            resource: resource.to_string(),
+            granted: if grants.len() < self.quorum {
+                grants.len()
+            } else {
+                confirmed.len()
+            },
+            quorum: self.quorum,
+        })
+    }
+
+    async fn end_lease(
+        &self,
+        peer: &str,
+        resource: &str,
+        owner: &str,
+        fence_token: u64,
+        method: &str,
+    ) {
+        let release = LockReleaseReq {
+            resource: resource.to_string(),
+            owner: owner.to_string(),
+            fence_token,
+        };
+        let payload = serde_json::to_vec(&release).expect("serialize LockReleaseReq");
+        let _ = self
+            .network
+            .call(&self.caller_node, peer, RpcFrame::new(method, payload))
+            .await;
     }
 
     pub async fn release(&self, lease: &DistributedLease) {
-        let rel = LockReleaseReq {
-            resource: lease.resource.clone(),
-            owner: lease.owner.clone(),
-            fence_token: lease.fence_token,
-        };
-        let rel_payload = serde_json::to_vec(&rel).expect("serialize LockReleaseReq");
         for peer in &lease.granted_on {
-            let _ = self
-                .network
-                .call(
-                    &self.caller_node,
-                    peer,
-                    RpcFrame::new(METHOD_LOCK_RELEASE, rel_payload.clone()),
-                )
-                .await;
+            self.end_lease(
+                peer,
+                &lease.resource,
+                &lease.owner,
+                lease.fence_token,
+                METHOD_LOCK_RELEASE,
+            )
+            .await;
         }
     }
 }
@@ -329,6 +469,127 @@ impl QuorumLockClient {
 mod tests {
     use super::*;
     use rustfs_dst_runtime::rng::SimRng;
+
+    #[tokio::test]
+    async fn confirmations_delayed_past_the_lease_cannot_grant_ownership() {
+        use crate::ecstore::SimCluster;
+        use crate::topology::TopologyKind;
+        use rustfs_dst_runtime::network::LinkFaultProfile;
+
+        let cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 2026);
+        cluster.network.set_link_profile(
+            "n3",
+            "n1",
+            LinkFaultProfile {
+                min_delay_ms: 6,
+                max_delay_ms: 6,
+                ..Default::default()
+            },
+        );
+        let client = cluster.lock_client("n1");
+        let expired = client.acquire("key", "slow", 10, false).await;
+        assert!(
+            matches!(expired, Err(LockError::LeaseExpired { .. })),
+            "expected the delayed confirmation to exhaust the lease: {expired:?}"
+        );
+
+        cluster.network.heal_all();
+        assert!(client.acquire("key", "next", 10, false).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn failed_quorum_acquisition_cancels_the_tentative_grant() {
+        use crate::ecstore::SimCluster;
+        use crate::topology::TopologyKind;
+
+        let cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 2026);
+        cluster.network.isolate_node("n1");
+        let client = cluster.lock_client("n1");
+        assert!(
+            client
+                .acquire("bucket/key", "failed", 5_000, false)
+                .await
+                .is_err()
+        );
+
+        cluster.network.heal_all();
+        cluster.network.isolate_node("n3");
+        let lease = client
+            .acquire("bucket/key", "next", 5_000, false)
+            .await
+            .unwrap();
+        assert_eq!(lease.granted_on, ["n1", "n2"]);
+    }
+
+    #[tokio::test]
+    async fn fencing_token_increases_when_the_node_with_the_highest_counter_leaves() {
+        use crate::ecstore::SimCluster;
+        use crate::topology::TopologyKind;
+
+        let cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 2026);
+        cluster.crash_node("n1");
+        cluster.restart_node("n1");
+        cluster.network.isolate_node("n3");
+        let first = cluster.lock_client("n1");
+        let lease1 = first
+            .acquire("bucket/key", "first", 5_000, false)
+            .await
+            .unwrap();
+        assert_eq!(lease1.granted_on, ["n1", "n2"]);
+        first.release(&lease1).await;
+
+        cluster.network.heal_all();
+        cluster.network.isolate_node("n1");
+        let second = cluster.lock_client("n2");
+        let lease2 = second
+            .acquire("bucket/key", "second", 5_000, false)
+            .await
+            .unwrap();
+        assert_eq!(lease2.granted_on, ["n2", "n3"]);
+        assert!(lease2.fence_token > lease1.fence_token);
+    }
+
+    #[tokio::test]
+    async fn releasing_an_old_lease_does_not_release_its_owner_replacement() {
+        use crate::ecstore::SimCluster;
+        use crate::topology::TopologyKind;
+
+        let cluster = SimCluster::new(TopologyKind::FourByTwo.spec(), 2027);
+        cluster.crash_node("n1");
+        cluster.restart_node("n1");
+        cluster.network.isolate_node("n4");
+        let first_client = cluster.lock_client("n1");
+        let first = first_client
+            .acquire("bucket/key", "owner", 5_000, false)
+            .await
+            .unwrap();
+        assert_eq!(first.granted_on, ["n1", "n2", "n3"]);
+
+        cluster.network.heal_all();
+        cluster.network.isolate_node("n1");
+        let second_client = cluster.lock_client("n2");
+        let second = second_client
+            .acquire("bucket/key", "owner", 5_000, false)
+            .await
+            .unwrap();
+        assert_eq!(second.granted_on, ["n2", "n3", "n4"]);
+
+        cluster.network.heal_all();
+        first_client.release(&first).await;
+        assert!(
+            second_client
+                .acquire("bucket/key", "contender", 5_000, false)
+                .await
+                .is_err()
+        );
+        second_client.release(&second).await;
+        assert!(
+            second_client
+                .acquire("bucket/key", "contender", 5_000, false)
+                .await
+                .is_ok()
+        );
+    }
 
     #[tokio::test]
     async fn single_node_crash_and_reboot_cannot_cause_quorum_lock_split_brain() {

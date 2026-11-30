@@ -34,7 +34,7 @@ Inspired by FoundationDB's Flow simulator, Tokio [`turmoil`](https://github.com/
 | [`rustfs-dst-runtime`](crates/rustfs-dst-runtime) | Unified traits (`Clock`, `RngSource`, `Network`, `DiskIo`, `RuntimeEnv`) with production, in-memory deterministic simulator, Tokio `turmoil` virtual TCP adapter, and `madsim` compatibility layer. |
 | [`rustfs-dst-faults`](crates/rustfs-dst-faults) | Two-stage deterministic `Buggify` injector, `CodeProbe` coverage tracker with Antithesis-compatible JSONL assertion emission, RustFS commit `CrashPoint` registry, and `SwizzleClogScheduler`. |
 | [`rustfs-dst-sim`](crates/rustfs-dst-sim) | Simulated RustFS distributed erasure-coded storage engine (`SimECStore`) with GF(2^8) Cauchy Reed-Solomon, `xl.meta` atomic two-phase commit, quorum locking, online healing, real `turmoil` TCP cluster tests, and a 6-invariant `ConsistencyOracle`. |
-| [`rustfs-dst-cli`](crates/rustfs-dst-cli) | Joshua-style parallel multi-seed runner (`rustfs-dst run`), single-seed bit-exact reproducer (`rustfs-dst repro`), and determinism prover (`rustfs-dst verify-determinism`). |
+| [`rustfs-dst-cli`](crates/rustfs-dst-cli) | Joshua-style parallel multi-seed runner (`rustfs-dst run`), single-seed reproducer (`rustfs-dst repro`), and determinism prover (`rustfs-dst verify-determinism`). |
 
 ## Verified Invariants
 
@@ -62,6 +62,13 @@ cargo run --release -p rustfs-dst-cli -- run --scenario all --topology 3x2 --see
 cargo run --release -p rustfs-dst-cli -- repro --scenario swizzle-clog-chaos --topology 4x4 --seed 42
 ```
 
+Deterministic replay compares two passing reports for the same scenario, topology,
+and seed. Reports include a SHA-256 fingerprint of recorded execution evidence.
+The in-process simulator fingerprints RPC events and durable disk state, and
+individual models append their own evidence. JSON campaign summaries provide both
+overall and per-scenario probe counts. The crash consistency and multipart
+scenarios require every declared commit crash hook to fire on each run.
+
 ## Supported Topologies
 
 | Topology | Nodes × Drives | Total Drives | Parity (`m`) | Data (`k`) | Read Quorum (`R`) | Write Quorum (`W`) |
@@ -77,7 +84,7 @@ cargo run --release -p rustfs-dst-cli -- repro --scenario swizzle-clog-chaos --t
 
 ## Documentation
 
-- [Coverage Matrix (7 Core + 19 Enterprise + 7 Scanner + 4 Composite + 7 Gap)](docs/coverage-matrix.md)
+- [Coverage Matrix (7 Core + 19 Enterprise + 11 Scanner + 4 Composite + 7 Gap)](docs/coverage-matrix.md)
 - [Architecture & Upstream Trait Adoption Blueprint (`rustfs/rustfs`)](docs/architecture.md)
 - [Simulation Backends: In-Process, Turmoil, Madsim & Antithesis](docs/antithesis.md)
 - [Jepsen Distributed Verification Companion (`rustfs/Jepsen`)](https://github.com/rustfs/Jepsen)

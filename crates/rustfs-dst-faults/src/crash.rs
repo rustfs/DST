@@ -95,6 +95,12 @@ impl CrashRegistry {
         guard.remove(&(point, key.to_string()))
     }
 
+    /// Check whether an injected crash is still waiting for its commit hook.
+    pub fn is_armed(&self, point: CrashPoint, key: &str) -> bool {
+        let guard = self.armed.lock().expect("CrashRegistry lock poisoned");
+        guard.contains(&(point, key.to_owned()))
+    }
+
     /// Disarm all crash points.
     pub fn clear(&self) {
         let mut guard = self.armed.lock().expect("CrashRegistry lock poisoned");

@@ -67,6 +67,7 @@ pub struct ConsistencyOracle {
     observed: BTreeMap<String, CommittedState>,
     /// Active lock holder tracking for mutual exclusion verification.
     active_locks: BTreeMap<String, (String, u64)>,
+    last_fences: BTreeMap<String, u64>,
     /// Accumulated violations.
     violations: Vec<InvariantViolation>,
     /// Probe telemetry registry.
@@ -81,6 +82,7 @@ impl ConsistencyOracle {
             ever_written_hashes: BTreeMap::new(),
             observed: BTreeMap::new(),
             active_locks: BTreeMap::new(),
+            last_fences: BTreeMap::new(),
             violations: Vec::new(),
             probes,
         }
@@ -112,8 +114,7 @@ impl ConsistencyOracle {
             is_deleted: false,
             payload_sha256: Some(payload_sha256),
         };
-        self.acked.insert(full_key.to_string(), state);
-        self.indeterminate.remove(full_key);
+        self.record_ack(full_key, state);
     }
 
     pub fn record_acked_delete(&mut self, full_key: &str, generation: u64, version_id: String) {
@@ -123,6 +124,33 @@ impl ConsistencyOracle {
             is_deleted: true,
             payload_sha256: None,
         };
+        self.record_ack(full_key, state);
+    }
+
+    fn record_ack(&mut self, full_key: &str, state: CommittedState) {
+        let previous_generation = self
+            .acked
+            .get(full_key)
+            .map(|previous| previous.generation)
+            .into_iter()
+            .chain(
+                self.observed
+                    .get(full_key)
+                    .map(|previous| previous.generation),
+            )
+            .max()
+            .unwrap_or_default();
+        if state.generation <= previous_generation {
+            self.record_violation(
+                "acknowledged_generation_regressed",
+                full_key,
+                format!(
+                    "acknowledged generation {} after generation {previous_generation}",
+                    state.generation
+                ),
+            );
+            return;
+        }
         self.acked.insert(full_key.to_string(), state);
         self.indeterminate.remove(full_key);
     }
@@ -326,6 +354,17 @@ impl ConsistencyOracle {
 
     /// Record lock acquisition and verify mutual exclusion + monotonic fencing.
     pub fn check_lock_acquired(&mut self, resource: &str, owner: &str, fence_token: u64) {
+        if let Some(&last) = self.last_fences.get(resource)
+            && fence_token <= last
+        {
+            self.record_violation(
+                "lock_fence_monotonic",
+                resource,
+                format!("fencing token {fence_token} did not advance beyond {last}"),
+            );
+        } else {
+            self.last_fences.insert(resource.to_string(), fence_token);
+        }
         if let Some((existing_owner, existing_fence)) = self.active_locks.get(resource) {
             let exclusive = existing_owner == owner;
             self.probes.always(
@@ -359,9 +398,10 @@ impl ConsistencyOracle {
             .insert(resource.to_string(), (owner.to_string(), fence_token));
     }
 
-    pub fn record_lock_released(&mut self, resource: &str, owner: &str) {
-        if let Some((existing, _)) = self.active_locks.get(resource)
+    pub fn record_lock_released(&mut self, resource: &str, owner: &str, fence_token: u64) {
+        if let Some((existing, active_fence)) = self.active_locks.get(resource)
             && existing == owner
+            && *active_fence == fence_token
         {
             self.active_locks.remove(resource);
         }
@@ -415,6 +455,44 @@ mod tests {
             payload: payload.to_vec(),
             payload_sha256: sha256_hex(payload),
         }
+    }
+
+    #[test]
+    fn stale_same_owner_release_preserves_mutual_exclusion_tracking() {
+        let mut oracle = ConsistencyOracle::new(ProbeRegistry::new());
+        oracle.check_lock_acquired("key", "owner", 1);
+        oracle.check_lock_acquired("key", "owner", 2);
+        oracle.record_lock_released("key", "owner", 1);
+        oracle.check_lock_acquired("key", "contender", 3);
+        assert_eq!(oracle.violations()[0].invariant, "lock_mutual_exclusion");
+    }
+
+    #[test]
+    fn fencing_oracle_keeps_its_high_water_mark_after_release() {
+        let mut oracle = ConsistencyOracle::new(ProbeRegistry::new());
+        oracle.check_lock_acquired("key", "first", 1001);
+        oracle.record_lock_released("key", "first", 1001);
+        oracle.check_lock_acquired("key", "second", 2);
+        assert_eq!(oracle.violations().len(), 1);
+        assert_eq!(oracle.violations()[0].invariant, "lock_fence_monotonic");
+    }
+
+    #[test]
+    fn acknowledged_generation_cannot_regress_without_an_intervening_read() {
+        let mut oracle = ConsistencyOracle::new(ProbeRegistry::new());
+        oracle.record_acked_put(KEY, 2, "new".into(), sha256_hex(b"new"));
+        oracle.record_acked_delete(KEY, 2, "same-generation".into());
+        oracle.record_acked_put(KEY, 1, "old".into(), sha256_hex(b"old"));
+        assert_eq!(oracle.acked_keys()[KEY].generation, 2);
+        assert!(
+            oracle
+                .violations()
+                .iter()
+                .all(|violation| { violation.invariant == "acknowledged_generation_regressed" })
+        );
+        assert_eq!(oracle.violations().len(), 2);
+        oracle.check_read_present(KEY, 1, b"old");
+        assert_eq!(oracle.violations()[2].invariant, "linearizable_read");
     }
 
     #[test]

@@ -21,6 +21,7 @@ use rustfs_dst_faults::probe::ProbeRegistry;
 use rustfs_dst_sim::oracle::InvariantViolation;
 use rustfs_dst_sim::scenarios::{ScenarioKind, ScenarioReport, run_scenario};
 use rustfs_dst_sim::topology::TopologyKind;
+use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::panic::{UnwindSafe, catch_unwind};
 use std::process::ExitCode;
@@ -284,11 +285,16 @@ fn main() -> ExitCode {
                 .collect();
 
             let aggregate_probes = ProbeRegistry::new();
+            let mut scenario_probes: BTreeMap<&str, ProbeRegistry> = BTreeMap::new();
             let mut failures = Vec::new();
             let mut total_ops = 0u64;
             for report in reports {
                 total_ops += report.operations;
                 aggregate_probes.merge_from(&report.probes);
+                scenario_probes
+                    .entry(report.scenario.slug())
+                    .or_default()
+                    .merge_from(&report.probes);
                 if !report.passed {
                     failures.push(report);
                 }
@@ -312,6 +318,9 @@ fn main() -> ExitCode {
                     "failed_runs": failures.len(),
                     "total_operations": total_ops,
                     "probes": aggregate_probes.snapshot(),
+                    "probes_by_scenario": scenario_probes.iter().map(|(slug, probes)| {
+                        (*slug, probes.snapshot())
+                    }).collect::<BTreeMap<_, _>>(),
                     "unhit_must_hit_probes": unhit,
                     "failures": failures,
                 });

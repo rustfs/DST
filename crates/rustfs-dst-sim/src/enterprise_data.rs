@@ -150,6 +150,7 @@ pub async fn run_s3_tables_scenario(
             writers.swap(i, j);
         }
 
+        trace.push(format!("s3_tables:round={round}:writers={writers:?}"));
         for w in writers {
             let snap_id = format!("r{round}-w{w}");
             let rec = tables.get_mut(&key).unwrap();
@@ -282,6 +283,14 @@ pub async fn run_s3_tables_scenario(
     trace.push(format!(
         "s3_tables:snapshots={} delete_survived={delete_survived}",
         tables[&key].snapshot_lineage.len()
+    ));
+    trace.push(format!(
+        "s3_tables:committed_catalog={}",
+        sha256_hex(&serde_json::to_vec(&tables[&key]).unwrap())
+    ));
+    trace.push(format!(
+        "s3_tables:durable_catalog={:02x?}",
+        disk.durable_state_hash()
     ));
     ops
 }

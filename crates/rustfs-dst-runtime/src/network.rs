@@ -184,6 +184,11 @@ impl SimNetwork {
             .clone()
     }
 
+    /// Clock driving transport delays and their shared simulation timeline.
+    pub fn clock(&self) -> &SimClock {
+        &self.clock
+    }
+
     /// Register an RPC handler for `node_id`.
     pub fn register(&self, node_id: impl Into<NodeId>, handler: Arc<dyn RpcHandler>) {
         let mut inner = self.inner.lock().expect("SimNetwork lock poisoned");
@@ -205,6 +210,20 @@ impl SimNetwork {
     ) {
         let mut inner = self.inner.lock().expect("SimNetwork lock poisoned");
         inner.links.insert((from.into(), to.into()), profile);
+    }
+
+    /// Add directed link latency and drop faults while preserving any active cut.
+    pub fn clog_link(
+        &self,
+        from: impl Into<NodeId>,
+        to: impl Into<NodeId>,
+        mut profile: LinkFaultProfile,
+    ) {
+        let mut inner = self.inner.lock().expect("SimNetwork lock poisoned");
+        let key = (from.into(), to.into());
+        let current = inner.links.get(&key).unwrap_or(&inner.default_profile);
+        profile.partitioned |= current.partitioned;
+        inner.links.insert(key, profile);
     }
 
     /// Symmetrically partition two groups of nodes (`group_a` cannot talk to `group_b`).
@@ -452,6 +471,26 @@ mod tests {
         async fn handle(&self, _from: &str, _req: RpcFrame) -> Result<RpcFrame, NetError> {
             Err(NetError::Io("disk offline".to_string()))
         }
+    }
+
+    #[tokio::test]
+    async fn adding_a_clog_preserves_the_active_partition() {
+        let clock = SimClock::new().with_auto_advance(true);
+        let net = SimNetwork::new(clock, SimRng::from_seed(7));
+        net.register("n2", Arc::new(FailingHandler));
+        net.partition_one_way("n1", "n2");
+        net.clog_link(
+            "n1",
+            "n2",
+            LinkFaultProfile {
+                min_delay_ms: 1,
+                ..Default::default()
+            },
+        );
+        let result = net
+            .call("n1", "n2", RpcFrame::new("test", Vec::new()))
+            .await;
+        assert!(matches!(result, Err(NetError::Partitioned { .. })));
     }
 
     #[tokio::test]
