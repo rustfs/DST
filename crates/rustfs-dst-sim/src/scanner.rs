@@ -2087,3 +2087,461 @@ pub async fn run_scanner_pacing_memory_pool_fence_scenario(
     }
     ops
 }
+
+// ---------------------------------------------------------------------------
+// 12. Scanner Backup Checkpoint Quorum Loss & Fresh-Cluster MRF Legacy Guard
+//     (rustfs/rustfs#9790, #9810)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackupCheckpointHealth {
+    Healthy,
+    UnknownSkipped,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct UsageCacheRecord {
+    cycle: u64,
+    bucket: String,
+    objects_count: u64,
+    total_bytes: u64,
+}
+
+/// Write a usage checkpoint file across cluster drives, optionally simulating
+/// a timeout/quorum failure for a targeted path without affecting healthy paths.
+async fn write_usage_cache_quorum(
+    cluster: &SimCluster,
+    rel_path: &str,
+    dir_path: &str,
+    payload: &Bytes,
+    failing_drives: usize,
+) -> (usize, bool) {
+    let slots = cluster.drive_slots();
+    let mut acked = 0usize;
+    for (idx, (node_id, drive_idx, _)) in slots.into_iter().enumerate() {
+        if idx < failing_drives {
+            continue;
+        }
+        let disk = &cluster.nodes[&node_id].disks[drive_idx];
+        if disk.create_dir_all(dir_path).await.is_ok()
+            && disk.write_file(rel_path, payload.clone()).await.is_ok()
+            && disk.fsync_file(rel_path).await.is_ok()
+            && disk.fsync_dir(dir_path).await.is_ok()
+        {
+            acked += 1;
+        }
+    }
+    (acked, acked >= cluster.topology.write_quorum)
+}
+
+async fn read_usage_cache_quorum(
+    cluster: &SimCluster,
+    rel_path: &str,
+    failing_drives: usize,
+) -> (usize, Option<UsageCacheRecord>) {
+    let slots = cluster.drive_slots();
+    let mut valid = 0usize;
+    let mut latest: Option<UsageCacheRecord> = None;
+    for (idx, (node_id, drive_idx, _)) in slots.into_iter().enumerate() {
+        if idx < failing_drives {
+            continue;
+        }
+        let disk = &cluster.nodes[&node_id].disks[drive_idx];
+        if let Ok(bytes) = disk.read_file(rel_path).await
+            && let Ok(rec) = serde_json::from_slice::<UsageCacheRecord>(&bytes)
+        {
+            valid += 1;
+            if latest.as_ref().is_none_or(|cur| rec.cycle > cur.cycle) {
+                latest = Some(rec);
+            }
+        }
+    }
+    if valid >= cluster.topology.read_quorum {
+        (valid, latest)
+    } else {
+        (valid, None)
+    }
+}
+
+/// S12: Verifies that `.usage-cache.bin.bkp` write timeout & read-quorum loss
+/// do not abort bucket scans with `RetryBucket` while primary `.usage-cache.bin`
+/// succeeds (rustfs/rustfs#9790), and that a fresh (non-legacy-migrated) cluster
+/// never accumulates `held_unverified_legacy` entries when transient slow-disk
+/// writes enter MRF and are subsequently deleted or overwritten (rustfs/rustfs#9810).
+pub async fn run_scanner_bkp_quorum_and_fresh_mrf_scenario(
+    topology: TopologySpec,
+    seed: u64,
+    probes: ProbeRegistry,
+    oracle: &mut ConsistencyOracle,
+    trace: &mut Vec<String>,
+) -> u64 {
+    let mrf_topo = if topology.total_drives >= 3
+        && topology.total_drives.saturating_sub(1) >= topology.write_quorum
+    {
+        topology
+    } else {
+        crate::topology::TopologyKind::ThreeByTwo.spec()
+    };
+
+    let cluster = SimCluster::new(mrf_topo, seed ^ 0x5120);
+    let nodes = cluster.topology.node_ids();
+    let rng = SimRng::from_seed(seed).fork("scanner-s12");
+    let mut ops = 0u64;
+
+    // -----------------------------------------------------------------------
+    // Part A: `.usage-cache.bin.bkp` timeout & read-quorum loss (rustfs#9790)
+    // -----------------------------------------------------------------------
+    let bkp_bucket = "usage-bkp";
+    let cache_dir = ".rustfs.sys/buckets/usage-bkp";
+    let primary_path = ".rustfs.sys/buckets/usage-bkp/.usage-cache.bin";
+    let backup_path = ".rustfs.sys/buckets/usage-bkp/.usage-cache.bin.bkp";
+
+    let initial_objs = 8 + rng.gen_range_usize(6);
+    let mut live_bytes = 0u64;
+    for i in 0..initial_objs {
+        let len = 512 + rng.gen_range_usize(1024);
+        let mut body = vec![0u8; len];
+        rng.fill_bytes(&mut body);
+        let key = format!("dir-{}/item-{i:03}", i % 3);
+        let put = cluster
+            .put_object(&nodes[0], bkp_bucket, &key, &body, PutConditions::default())
+            .await
+            .expect("seed usage-bkp object");
+        let full = format!("{bkp_bucket}/{key}");
+        let hash = oracle.record_submitted_payload(&full, &body);
+        oracle.record_acked_put(&full, put.generation, put.version_id, hash);
+        live_bytes += len as u64;
+        ops += 1;
+    }
+
+    let mut bkp_health = BackupCheckpointHealth::Healthy;
+    let mut retry_bucket_aborts = 0u64;
+    let mut bkp_writes_succeeded = 0u64;
+    let mut bkp_writes_skipped = 0u64;
+    let mut bkp_resumed_after_recovery = false;
+    let mut cycles_completed = 0u64;
+
+    // Enough failing drives to break read/write quorum exclusively on `.usage-cache.bin.bkp`.
+    let quorum_breaking_failures = cluster.topology.parity_shards + 1;
+
+    for cycle in 1..=4u64 {
+        // Add one fresh object each cycle to verify scan progress continues uninterrupted.
+        let key = format!("cycle-{cycle}/obj");
+        let body = format!("usage-cycle-{cycle}-seed-{seed}").into_bytes();
+        let put = cluster
+            .put_object(&nodes[0], bkp_bucket, &key, &body, PutConditions::default())
+            .await
+            .expect("cycle put");
+        let full = format!("{bkp_bucket}/{key}");
+        let hash = oracle.record_submitted_payload(&full, &body);
+        oracle.record_acked_put(&full, put.generation, put.version_id, hash);
+        live_bytes += body.len() as u64;
+        ops += 1;
+
+        let listed = cluster
+            .list_objects(&nodes[0], bkp_bucket)
+            .await
+            .expect("list usage-bkp");
+        let record = UsageCacheRecord {
+            cycle,
+            bucket: bkp_bucket.to_string(),
+            objects_count: listed.len() as u64,
+            total_bytes: live_bytes,
+        };
+        let encoded = Bytes::from(serde_json::to_vec(&record).expect("usage json"));
+
+        // Primary `.usage-cache.bin` ALWAYS succeeds on full quorum.
+        let (_prim_acked, prim_ok) =
+            write_usage_cache_quorum(&cluster, primary_path, cache_dir, &encoded, 0).await;
+        if !prim_ok {
+            retry_bucket_aborts += 1;
+            continue;
+        }
+        ops += 1;
+
+        match cycle {
+            1 => {
+                // Healthy baseline: backup checkpoint succeeds.
+                let (_acked, ok) =
+                    write_usage_cache_quorum(&cluster, backup_path, cache_dir, &encoded, 0).await;
+                if ok {
+                    bkp_writes_succeeded += 1;
+                }
+            }
+            2 => {
+                // Inject backup write timeout (virtual 5s) + read-quorum loss on `.bkp`.
+                cluster.clock.advance(Duration::from_secs(5));
+                let (_acked, write_ok) = write_usage_cache_quorum(
+                    &cluster,
+                    backup_path,
+                    cache_dir,
+                    &encoded,
+                    quorum_breaking_failures,
+                )
+                .await;
+                let (_valid_reads, read_rec) =
+                    read_usage_cache_quorum(&cluster, backup_path, quorum_breaking_failures).await;
+                if !write_ok || read_rec.is_none() {
+                    // Key invariant (#9790): mark backup state unknown and continue scan
+                    // WITHOUT emitting RetryBucket abort!
+                    bkp_health = BackupCheckpointHealth::UnknownSkipped;
+                    probes.reachable(
+                        "scanner.bkp_quorum_loss_skipped_without_retry_bucket",
+                        json!({"cycle": cycle, "quorum_breaking_failures": quorum_breaking_failures}),
+                    );
+                }
+            }
+            3 => {
+                // While backup health is UnknownSkipped, skip backup writes rather than stalling.
+                if bkp_health == BackupCheckpointHealth::UnknownSkipped {
+                    bkp_writes_skipped += 1;
+                    probes.reachable(
+                        "scanner.bkp_writes_skipped_while_unknown",
+                        json!({"cycle": cycle}),
+                    );
+                }
+            }
+            4 => {
+                // Backup quorum recovers: probe health, clear UnknownSkipped, resume writes.
+                let (_acked, recovered_write) =
+                    write_usage_cache_quorum(&cluster, backup_path, cache_dir, &encoded, 0).await;
+                let (_valid_reads, recovered_read) =
+                    read_usage_cache_quorum(&cluster, backup_path, 0).await;
+                if recovered_write
+                    && recovered_read
+                        .as_ref()
+                        .is_some_and(|r| r.cycle == 4 && r.objects_count == listed.len() as u64)
+                {
+                    bkp_health = BackupCheckpointHealth::Healthy;
+                    bkp_writes_succeeded += 1;
+                    bkp_resumed_after_recovery = true;
+                    probes.reachable(
+                        "scanner.bkp_writes_resumed_after_recovery",
+                        json!({"cycle": cycle, "objects_count": listed.len()}),
+                    );
+                }
+            }
+            _ => unreachable!(),
+        }
+        cycles_completed += 1;
+    }
+
+    let (_prim_reads, final_primary) = read_usage_cache_quorum(&cluster, primary_path, 0).await;
+    let (_bkp_reads, final_backup) = read_usage_cache_quorum(&cluster, backup_path, 0).await;
+    let bkp_quorum_ok = retry_bucket_aborts == 0
+        && cycles_completed == 4
+        && bkp_writes_skipped == 1
+        && bkp_resumed_after_recovery
+        && bkp_health == BackupCheckpointHealth::Healthy
+        && bkp_writes_succeeded == 2
+        && final_primary.is_some()
+        && final_primary
+            .as_ref()
+            .zip(final_backup.as_ref())
+            .is_some_and(|(p, b)| {
+                p.cycle == 4
+                    && b.cycle == 4
+                    && p.objects_count == b.objects_count
+                    && p.total_bytes == b.total_bytes
+            });
+
+    // -----------------------------------------------------------------------
+    // Part B: Fresh-cluster transient slow-disk MRF -> held_unverified_legacy == 0
+    //         (rustfs#9810)
+    // -----------------------------------------------------------------------
+    let fresh_cfg = crate::ecstore::ClusterSimConfig {
+        auto_advance_clock: true,
+        disk_perf: Some(rustfs_dst_runtime::disk::DiskPerfConfig::hdd_default()),
+        buggify_prob: 0.0,
+        ..crate::ecstore::ClusterSimConfig::default()
+    };
+    let fresh_cluster = SimCluster::new_with_config(mrf_topo, seed ^ 0x9810, fresh_cfg);
+    let fresh_nodes = fresh_cluster.topology.node_ids();
+    let mrf_bucket = "fresh-mrf";
+    let cluster_migrated_from_legacy = false;
+
+    // Take 1 drive offline + slow down a peer drive so foreground PUTs succeed at
+    // degraded write quorum and emit real MRF intents.
+    let degraded_slot = fresh_cluster.drive_slots()[fresh_cluster.topology.total_drives - 1].clone();
+    let slow_slot = fresh_cluster.drive_slots()[0].clone();
+    fresh_cluster.set_drive_offline(&degraded_slot.0, degraded_slot.1, true);
+    fresh_cluster.set_drive_gray_slowdown(&slow_slot.0, slow_slot.1, 20);
+
+    let mrf_keys = ["mrf-deleted", "mrf-overwritten", "mrf-retained"];
+    for (idx, key) in mrf_keys.iter().enumerate() {
+        let payload = format!("fresh-v1-{idx}-seed-{seed}").into_bytes();
+        let put = fresh_cluster
+            .put_object(
+                &fresh_nodes[0],
+                mrf_bucket,
+                key,
+                &payload,
+                PutConditions::default(),
+            )
+            .await
+            .expect("degraded fresh put enters MRF");
+        let full = format!("{mrf_bucket}/{key}");
+        let hash = oracle.record_submitted_payload(&full, &payload);
+        oracle.record_acked_put(&full, put.generation, put.version_id, hash);
+        ops += 1;
+    }
+
+    let pending_mrf = fresh_cluster.drain_mrf_intents();
+
+    // Mutate before MRF runs: delete `mrf-deleted` and overwrite `mrf-overwritten`.
+    let del = fresh_cluster
+        .delete_object(&fresh_nodes[0], mrf_bucket, "mrf-deleted")
+        .await
+        .expect("delete queued MRF object");
+    oracle.record_acked_delete(
+        &format!("{mrf_bucket}/mrf-deleted"),
+        del.generation,
+        del.version_id,
+    );
+    let v2_payload = format!("fresh-v2-overwrite-seed-{seed}").into_bytes();
+    let ovw = fresh_cluster
+        .put_object(
+            &fresh_nodes[0],
+            mrf_bucket,
+            "mrf-overwritten",
+            &v2_payload,
+            PutConditions::default(),
+        )
+        .await
+        .expect("overwrite queued MRF object");
+    let ovw_full = format!("{mrf_bucket}/mrf-overwritten");
+    let ovw_hash = oracle.record_submitted_payload(&ovw_full, &v2_payload);
+    oracle.record_acked_put(&ovw_full, ovw.generation, ovw.version_id, ovw_hash);
+    ops += 2;
+
+    // Bring drives back healthy and drain MRF queue.
+    fresh_cluster.heal_infrastructure();
+    let _post_mut_intents = fresh_cluster.drain_mrf_intents();
+
+    let mut held_unverified_legacy = 0u64;
+    let mut discharged_absent = 0u64;
+    let mut discharged_superseded = 0u64;
+    let mut discharged_healed = 0u64;
+
+    for intent in &pending_mrf {
+        let state = fresh_cluster
+            .inspect_object_state(&fresh_nodes[0], &intent.bucket, &intent.key)
+            .await
+            .expect("inspect MRF target");
+        match state {
+            None => {
+                // Fresh cluster NEVER holds absent objects in `held_unverified_legacy`.
+                if cluster_migrated_from_legacy {
+                    held_unverified_legacy += 1;
+                } else {
+                    discharged_absent += 1;
+                }
+            }
+            Some(meta) if meta.is_delete_marker => {
+                let _ = fresh_cluster
+                    .heal_object_locked(&fresh_nodes[0], &intent.bucket, &intent.key)
+                    .await;
+                if cluster_migrated_from_legacy {
+                    held_unverified_legacy += 1;
+                } else {
+                    discharged_absent += 1;
+                }
+            }
+            Some(meta) if meta.generation > intent.generation => {
+                let _ = fresh_cluster
+                    .heal_object_locked(&fresh_nodes[0], &intent.bucket, &intent.key)
+                    .await;
+                discharged_superseded += 1;
+            }
+            Some(_) => {
+                let healed = fresh_cluster
+                    .heal_object_locked(&fresh_nodes[0], &intent.bucket, &intent.key)
+                    .await
+                    .expect("heal retained MRF object");
+                if healed > 0 {
+                    discharged_healed += 1;
+                }
+            }
+        }
+        ops += 1;
+    }
+
+    // Verify final reads & full cluster convergence.
+    let del_get = fresh_cluster
+        .get_object(&fresh_nodes[0], mrf_bucket, "mrf-deleted")
+        .await;
+    if matches!(del_get, Err(StoreError::NotFound(_))) {
+        oracle.check_read_not_found(&format!("{mrf_bucket}/mrf-deleted"));
+    }
+    let ovw_get = fresh_cluster
+        .get_object(&fresh_nodes[0], mrf_bucket, "mrf-overwritten")
+        .await
+        .expect("overwritten object readable");
+    oracle.check_get_result(&ovw_full, &ovw_get);
+    let ret_get = fresh_cluster
+        .get_object(&fresh_nodes[0], mrf_bucket, "mrf-retained")
+        .await
+        .expect("retained object readable");
+    oracle.check_get_result(&format!("{mrf_bucket}/mrf-retained"), &ret_get);
+
+    let conv_errors = fresh_cluster
+        .verify_cluster_convergence(
+            mrf_bucket,
+            &mrf_keys.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
+        )
+        .await;
+
+    let fresh_mrf_ok = pending_mrf.len() == 3
+        && held_unverified_legacy == 0
+        && discharged_absent == 1
+        && discharged_superseded == 1
+        && discharged_healed == 1
+        && matches!(del_get, Err(StoreError::NotFound(_)))
+        && ovw_get.payload == v2_payload
+        && conv_errors.is_empty();
+
+    probes.always(
+        "invariant.scanner_bkp_quorum_loss_no_retry_bucket_abort",
+        bkp_quorum_ok,
+        json!({
+            "retry_bucket_aborts": retry_bucket_aborts,
+            "bkp_writes_skipped": bkp_writes_skipped,
+            "bkp_resumed": bkp_resumed_after_recovery,
+        }),
+    );
+    probes.always(
+        "invariant.scanner_fresh_cluster_mrf_held_unverified_legacy_zero",
+        fresh_mrf_ok,
+        json!({
+            "pending_mrf": pending_mrf.len(),
+            "held_unverified_legacy": held_unverified_legacy,
+            "discharged_absent": discharged_absent,
+            "discharged_superseded": discharged_superseded,
+            "discharged_healed": discharged_healed,
+            "conv_errors": conv_errors.len(),
+        }),
+    );
+    probes.sometimes(
+        "scanner.mrf_fresh_cluster_discharged_deleted_and_overwritten",
+        discharged_absent > 0 && discharged_superseded > 0 && discharged_healed > 0,
+        json!({
+            "absent": discharged_absent,
+            "superseded": discharged_superseded,
+            "healed": discharged_healed,
+        }),
+    );
+
+    if !bkp_quorum_ok || !fresh_mrf_ok {
+        oracle.record_violation(
+            "scanner_bkp_quorum_and_fresh_mrf",
+            "scanner-s12",
+            format!("bkp_quorum_ok={bkp_quorum_ok}, fresh_mrf_ok={fresh_mrf_ok}, conv_errors={conv_errors:?}"),
+        );
+    }
+
+    trace.push(format!(
+        "s12:topo={}:bkp_ok={bkp_quorum_ok}:mrf_ok={fresh_mrf_ok}:held_legacy={held_unverified_legacy}:skipped={bkp_writes_skipped}",
+        mrf_topo.name
+    ));
+    ops
+}

@@ -13,21 +13,23 @@
 // limitations under the License.
 
 //! Integration test suite proving determinism and invariant preservation across
-//! all RustFS DST scenarios (7 core + 19 enterprise + 7 scanner chaos + 4 composite/hot-reload + 7 gap)
-//! and official topologies (`4x4`, `3x2`, `4x2`). Gap scenarios are also run on
-//! `1x1`, `1x4`, and `3x1`. Historical scenarios are not campaign-tested on those
-//! topologies; several of them index a second node.
+//! all RustFS DST scenarios (7 core + 19 enterprise + 12 scanner chaos + 4 composite/hot-reload + 7 gap + 12 gap-v2 = 61)
+//! and official topologies (`4x4`, `3x2`, `4x2`). Gap and gap-v2 scenarios are
+//! additionally exercised across `1x1`, `1x2`, `1x4`, `3x1`, and `4x1`. Historical
+//! scenarios are not campaign-tested on single-node topologies; several of them
+//! index a second node.
 
 use rustfs_dst_sim::scenarios::{ScenarioKind, run_scenario};
 use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 48);
+    assert_eq!(ScenarioKind::ALL.len(), 61);
     assert_eq!(ScenarioKind::GAPS.len(), 7);
+    assert_eq!(ScenarioKind::GAPS_V2.len(), 12);
     assert_eq!(ScenarioKind::CORE.len(), 7);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
-    assert_eq!(ScenarioKind::SCANNER.len(), 11);
+    assert_eq!(ScenarioKind::SCANNER.len(), 12);
     assert_eq!(ScenarioKind::COMPOSITE.len(), 4);
 
     for topo in [
@@ -48,11 +50,13 @@ fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
 }
 
 #[test]
-fn gap_scenarios_pass_on_1x1_1x4_and_3x1() {
+fn gap_scenarios_pass_on_1x1_1x2_1x4_3x1_and_4x1() {
     for topo in [
         TopologyKind::OneByOne,
+        TopologyKind::OneByTwo,
         TopologyKind::OneByFour,
         TopologyKind::ThreeByOne,
+        TopologyKind::FourByOne,
     ] {
         for scenario in ScenarioKind::GAPS {
             let report = run_scenario(scenario, topo, 2026);
@@ -60,6 +64,58 @@ fn gap_scenarios_pass_on_1x1_1x4_and_3x1() {
                 report.passed,
                 "gap scenario {scenario} on {topo} failed: {:?}",
                 report.violations
+            );
+        }
+        for scenario in ScenarioKind::GAPS_V2 {
+            let report = run_scenario(scenario, topo, 2026);
+            assert!(
+                report.passed,
+                "gap-v2 scenario {scenario} on {topo} failed: {:?}",
+                report.violations
+            );
+            assert!(!report.trace_sha256.is_empty());
+        }
+    }
+}
+
+#[test]
+fn gap_v2_and_s12_multi_seed_determinism_and_invariants() {
+    for topo in [
+        TopologyKind::FourByFour,
+        TopologyKind::FourByOne,
+        TopologyKind::ThreeByOne,
+        TopologyKind::OneByTwo,
+    ] {
+        for scenario in ScenarioKind::GAPS_V2 {
+            for seed in 1..=5u64 {
+                let r1 = run_scenario(scenario, topo, seed);
+                assert!(
+                    r1.passed,
+                    "gap-v2 {scenario} on {topo} seed={seed} failed: {:?}",
+                    r1.violations
+                );
+                if seed == 1 {
+                    let r2 = run_scenario(scenario, topo, seed);
+                    assert_eq!(
+                        r1, r2,
+                        "non-determinism in {scenario} on {topo} seed={seed}"
+                    );
+                }
+            }
+        }
+    }
+    for topo in [
+        TopologyKind::FourByFour,
+        TopologyKind::ThreeByTwo,
+        TopologyKind::ThreeByOne,
+        TopologyKind::OneByTwo,
+    ] {
+        for seed in 1..=5u64 {
+            let rep = run_scenario(ScenarioKind::ScannerBkpQuorumAndFreshMrf, topo, seed);
+            assert!(
+                rep.passed,
+                "S12 failed on {topo} seed={seed}: {:?}",
+                rep.violations
             );
         }
     }

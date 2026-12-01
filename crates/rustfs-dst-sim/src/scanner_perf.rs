@@ -131,11 +131,13 @@ async fn execute_perf_run_with_perf_disks(
         auto_advance_clock: false,
         disk_perf: Some(perf.clone()),
         buggify_prob: 0.0,
+        ..ClusterSimConfig::default()
     };
     let cfg_peer = ClusterSimConfig {
         auto_advance_clock: false,
         disk_perf: None,
         buggify_prob: 0.0,
+        ..ClusterSimConfig::default()
     };
     let site_a = Arc::new(SimCluster::new_with_shared_clock(
         topology,

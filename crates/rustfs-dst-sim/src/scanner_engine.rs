@@ -2382,6 +2382,7 @@ pub async fn run_scanner_all_duties_concurrent_scenario(
         auto_advance_clock: true,
         disk_perf: None,
         buggify_prob: 0.35,
+        ..ClusterSimConfig::default()
     };
     let site_a = Arc::new(SimCluster::new_with_shared_clock(
         topology,
@@ -2715,11 +2716,13 @@ pub async fn run_scanner_cross_duty_ordering_chaos_scenario(
         auto_advance_clock: true,
         disk_perf: Some(DiskPerfConfig::flash_default()),
         buggify_prob: 0.45,
+        ..ClusterSimConfig::default()
     };
     let cfg_peer = ClusterSimConfig {
         auto_advance_clock: true,
         disk_perf: None,
         buggify_prob: 0.45,
+        ..ClusterSimConfig::default()
     };
     let site_a = Arc::new(SimCluster::new_with_shared_clock(
         topology,
@@ -3099,6 +3102,7 @@ pub async fn run_scanner_drive_replacement_and_unrecoverable_bitrot_scenario(
         auto_advance_clock: true,
         disk_perf: None,
         buggify_prob: 0.25,
+        ..ClusterSimConfig::default()
     };
     let site_a = Arc::new(SimCluster::new_with_shared_clock(
         topology,
@@ -3316,6 +3320,7 @@ mod tests {
             auto_advance_clock: true,
             disk_perf: None,
             buggify_prob: 0.0,
+            ..ClusterSimConfig::default()
         };
         let site_a = Arc::new(SimCluster::new_with_shared_clock(
             topo,

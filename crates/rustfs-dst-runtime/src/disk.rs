@@ -182,6 +182,8 @@ pub enum DiskError {
     InvalidPath(String),
     #[error("already exists: {0}")]
     AlreadyExists(String),
+    #[error("stale generation rejected by conditional rename fence: {0}")]
+    StaleGeneration(String),
 }
 
 /// Basic file metadata returned by [`DiskIo::stat`].
@@ -1131,6 +1133,109 @@ impl SimDiskIo {
             .expect("SimDiskIo lock poisoned")
             .crash_count
     }
+
+    /// Atomically rename `from` to `to` only when `to` does not exist or
+    /// `accept_existing(existing_bytes)` approves replacing the existing file.
+    ///
+    /// Models a disk-side generation-fenced conditional commit rename: if a
+    /// newer generation or conflicting overwrite already resides at `to`, this
+    /// returns `Err(DiskError::StaleGeneration)` without mutating `to`.
+    pub async fn rename_conditional<F>(
+        &self,
+        from: &str,
+        to: &str,
+        accept_existing: F,
+    ) -> Result<(), DiskError>
+    where
+        F: FnOnce(&[u8]) -> bool + Send,
+    {
+        let src = normalize_path(from)?;
+        let dst = normalize_path(to)?;
+        if src.is_empty() || dst.is_empty() {
+            return Err(DiskError::InvalidPath(from.to_string()));
+        }
+        {
+            let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+            inner.ensure_online()?;
+            if self.rng.gen_bool(inner.faults.write_error_prob) {
+                return Err(DiskError::Io("injected rename failure".to_string()));
+            }
+            let (src_parent, src_name) = split_parent(&src);
+            let src_parent_id = inner
+                .lookup(src_parent, false)
+                .ok_or_else(|| DiskError::NotFound(from.to_string()))?;
+            let _ = inner
+                .inodes
+                .get(&src_parent_id)
+                .and_then(|inode| inode.volatile_children.get(src_name))
+                .ok_or_else(|| DiskError::NotFound(from.to_string()))?;
+            let (dst_parent, _) = split_parent(&dst);
+            inner.check_can_ensure_dir(dst_parent)?;
+        }
+        self.simulate_io(DiskOpKind::Meta, 0).await;
+        let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        inner.ensure_online()?;
+        if let Some(dst_id) = inner.lookup(&dst, false)
+            && let Some(dst_inode) = inner.inodes.get(&dst_id)
+            && !dst_inode.is_dir
+            && !accept_existing(&dst_inode.volatile_data)
+        {
+            return Err(DiskError::StaleGeneration(to.to_string()));
+        }
+        let (src_parent, src_name) = split_parent(&src);
+        let src_parent_id = inner
+            .lookup(src_parent, false)
+            .ok_or_else(|| DiskError::NotFound(from.to_string()))?;
+        let src_id = inner
+            .inodes
+            .get(&src_parent_id)
+            .and_then(|inode| inode.volatile_children.get(src_name))
+            .copied()
+            .ok_or_else(|| DiskError::NotFound(from.to_string()))?;
+        let (dst_parent, dst_name) = split_parent(&dst);
+        let dst_parent_id = inner.ensure_volatile_dir(dst_parent)?;
+        inner
+            .inodes
+            .get_mut(&src_parent_id)
+            .expect("src parent")
+            .volatile_children
+            .remove(src_name);
+        inner
+            .inodes
+            .get_mut(&dst_parent_id)
+            .expect("dst parent")
+            .volatile_children
+            .insert(dst_name.to_string(), src_id);
+        Ok(())
+    }
+
+    /// Replace an existing file's bytes on both volatile and durable media
+    /// layers (used to simulate physical cross-object shard swaps). Returns the
+    /// number of bytes written.
+    pub fn replace_file_bytes_durable(
+        &self,
+        path: &str,
+        replacement: Bytes,
+    ) -> Result<usize, DiskError> {
+        let norm = normalize_path(path)?;
+        let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        let id = inner
+            .lookup(&norm, false)
+            .ok_or_else(|| DiskError::NotFound(path.to_string()))?;
+        let inode = inner
+            .inodes
+            .get_mut(&id)
+            .ok_or_else(|| DiskError::NotFound(path.to_string()))?;
+        if inode.is_dir {
+            return Err(DiskError::InvalidPath(path.to_string()));
+        }
+        let len = replacement.len();
+        inode.volatile_data = replacement.clone();
+        if inode.durable_data.is_some() {
+            inode.durable_data = Some(replacement);
+        }
+        Ok(len)
+    }
 }
 
 fn normalize_path(raw: &str) -> Result<String, DiskError> {
@@ -1843,6 +1948,65 @@ mod tests {
         assert!(
             (1_000_000..1_100_000).contains(&dt_slow),
             "expected 5x slowdown (~1ms), got {dt_slow}ns"
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_conditional_fences_stale_overwrite_and_leaves_target_intact() {
+        let disk = SimDiskIo::new("d-fence", SimRng::from_seed(17));
+        disk.create_dir_all("b/k").await.unwrap();
+        disk.write_file("b/k/xl.meta", Bytes::from_static(b"gen=2"))
+            .await
+            .unwrap();
+        disk.fsync_file("b/k/xl.meta").await.unwrap();
+        disk.fsync_dir("b/k").await.unwrap();
+
+        disk.write_file("tmp/stale.meta", Bytes::from_static(b"gen=1"))
+            .await
+            .unwrap();
+        let err = disk
+            .rename_conditional("tmp/stale.meta", "b/k/xl.meta", |existing| {
+                existing == b"gen=0"
+            })
+            .await;
+        assert_eq!(err, Err(DiskError::StaleGeneration("b/k/xl.meta".into())));
+        assert_eq!(
+            disk.read_file("b/k/xl.meta").await.unwrap(),
+            Bytes::from_static(b"gen=2")
+        );
+
+        disk.write_file("tmp/new.meta", Bytes::from_static(b"gen=3"))
+            .await
+            .unwrap();
+        disk.rename_conditional("tmp/new.meta", "b/k/xl.meta", |existing| {
+            existing == b"gen=2"
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            disk.read_file("b/k/xl.meta").await.unwrap(),
+            Bytes::from_static(b"gen=3")
+        );
+    }
+
+    #[tokio::test]
+    async fn replace_file_bytes_durable_survives_crash_and_reboot() {
+        let disk = SimDiskIo::new("d-swap", SimRng::from_seed(19));
+        disk.create_dir_all("b/k/v1").await.unwrap();
+        disk.write_file("b/k/v1/part.1", Bytes::from_static(b"target-shard"))
+            .await
+            .unwrap();
+        disk.fsync_file("b/k/v1/part.1").await.unwrap();
+        disk.fsync_dir("b/k/v1").await.unwrap();
+
+        let n = disk
+            .replace_file_bytes_durable("b/k/v1/part.1", Bytes::from_static(b"donor!-shard"))
+            .unwrap();
+        assert_eq!(n, 12);
+        disk.crash_and_reboot();
+        assert_eq!(
+            disk.read_file("b/k/v1/part.1").await.unwrap(),
+            Bytes::from_static(b"donor!-shard")
         );
     }
 }

@@ -40,10 +40,10 @@ struct Cli {
 enum Command {
     /// Run a multi-seed deterministic simulation campaign in parallel.
     Run {
-        /// Scenario slug or "all" to run every scenario.
+        /// Scenario slug, group alias ("all", "core", "enterprise", "scanner", "composite", "gaps", "gaps-v2"), or comma-separated list.
         #[arg(long, default_value = "all")]
         scenario: String,
-        /// RustFS cluster topology: 1x1, 1x4, 3x1, 4x4, 3x2, or 4x2.
+        /// RustFS cluster topology: 1x1, 1x2, 1x4, 3x1, 4x1, 4x4, 3x2, or 4x2.
         #[arg(long, default_value = "4x4")]
         topology: TopologyKind,
         /// Starting seed (inclusive).
@@ -90,6 +90,12 @@ fn parse_scenario_token(token: &str) -> Result<Vec<ScenarioKind>, String> {
         "scanner-perf" => Ok(vec![ScenarioKind::ScannerFgIoIsolationAndBudget]),
         "composite" => Ok(ScenarioKind::COMPOSITE.to_vec()),
         "gaps" => Ok(ScenarioKind::GAPS.to_vec()),
+        "gaps-v2" => Ok(ScenarioKind::GAPS_V2.to_vec()),
+        "gaps-all" => {
+            let mut v = ScenarioKind::GAPS.to_vec();
+            v.extend(ScenarioKind::GAPS_V2);
+            Ok(v)
+        }
         "replication" => Ok(vec![
             ScenarioKind::SiteReplication,
             ScenarioKind::BucketReplication,
@@ -188,9 +194,12 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Command::ListScenarios => {
-            println!("Available RustFS DST scenarios:");
+            println!(
+                "Available RustFS DST scenarios ({} total; groups: all, core, enterprise, scanner, composite, gaps, gaps-v2, gaps-all):",
+                ScenarioKind::ALL.len()
+            );
             for sc in ScenarioKind::ALL {
-                println!("  {:<24} {}", sc.slug(), sc.description());
+                println!("  {:<40} {}", sc.slug(), sc.description());
             }
             ExitCode::SUCCESS
         }
@@ -420,5 +429,13 @@ mod tests {
         for expected in ScenarioKind::SCANNER {
             assert!(combined.contains(&expected), "missing {expected:?}");
         }
+
+        let gaps_v2 = parse_scenarios("gaps-v2").expect("gaps-v2");
+        assert_eq!(gaps_v2, ScenarioKind::GAPS_V2.to_vec());
+        let gaps_all = parse_scenarios("gaps-all").expect("gaps-all");
+        assert_eq!(
+            gaps_all.len(),
+            ScenarioKind::GAPS.len() + ScenarioKind::GAPS_V2.len()
+        );
     }
 }

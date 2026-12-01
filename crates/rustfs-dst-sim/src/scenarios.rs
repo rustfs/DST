@@ -29,6 +29,15 @@ use crate::gaps::{
     run_conditional_etag_scenario, run_ec0_fail_closed_scenario, run_ec1_heal_scenario,
     run_format_bootstrap_scenario, run_lock_congestion_scenario, run_suspended_versioning_scenario,
 };
+use crate::gaps_v2::{
+    run_compressed_raw_movement_and_xlmeta_16m_scenario,
+    run_cross_pool_ifmatch_and_worm_rebalance_scenario, run_donor_shard_swap_integrity_scenario,
+    run_ec1_stale_poolbin_rejoin_scenario, run_mixed_version_rolling_upgrade_sim_scenario,
+    run_notify_recreate_and_target_quarantine_scenario, run_parity_upgrade_offline_write_scenario,
+    run_quota_v2_sharded_reclaim_scenario, run_s3_tables_rename_crash_recovery_scenario,
+    run_slow_lock_peer_backoff_and_epoch_scenario, run_stale_disk_commit_fence_scenario,
+    run_worm_adversarial_bypass_matrix_scenario,
+};
 use crate::governance::{
     run_lifecycle_expiration_scenario, run_lifecycle_tag_scenario,
     run_lifecycle_transition_scenario, run_tiered_restore_scenario,
@@ -44,10 +53,10 @@ use crate::pools::{
 };
 use crate::replication::{run_bucket_replication_scenario, run_site_replication_scenario};
 use crate::scanner::{
-    run_scanner_checkpoint_failover_scenario, run_scanner_deep_bitrot_heal_scenario,
-    run_scanner_delete_recovery_enospc_scenario, run_scanner_ilm_repl_tier_coupling_scenario,
-    run_scanner_mrf_heal_starvation_scenario, run_scanner_pacing_memory_pool_fence_scenario,
-    run_scanner_usage_census_durability_scenario,
+    run_scanner_bkp_quorum_and_fresh_mrf_scenario, run_scanner_checkpoint_failover_scenario,
+    run_scanner_deep_bitrot_heal_scenario, run_scanner_delete_recovery_enospc_scenario,
+    run_scanner_ilm_repl_tier_coupling_scenario, run_scanner_mrf_heal_starvation_scenario,
+    run_scanner_pacing_memory_pool_fence_scenario, run_scanner_usage_census_durability_scenario,
 };
 use crate::scanner_engine::{
     run_scanner_all_duties_concurrent_scenario, run_scanner_cross_duty_ordering_chaos_scenario,
@@ -73,7 +82,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
-/// All supported deterministic simulation scenarios (7 core + 19 enterprise + 7 scanner + 4 composite + 7 gap = 44).
+/// All supported deterministic simulation scenarios (7 core + 19 enterprise + 12 scanner + 4 composite + 7 gap + 12 gap-v2 = 61).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ScenarioKind {
     // --- Core Storage & Consensus Scenarios (7) ---
@@ -132,7 +141,7 @@ pub enum ScenarioKind {
     /// #19 On-demand lazy pull-through migration with local overwrite & tombstone shadowing.
     OnDemandMigration,
 
-    // --- Scanner-Centric Issue-Driven Chaos Scenarios (11) ---
+    // --- Scanner-Centric Issue-Driven Chaos Scenarios (12) ---
     /// [S1] Scanner SATB convergence, checkpoint survival across lock timeout/errors, and leader failover (#7108, #8494, #8461, #8457, #8618, #8141, #8297, #8888).
     ScannerCheckpointFailover,
     /// [S2] Scanner usage census durability, follower dirty-journal observation, ENOENT debt safety, read-only /tmp, and ILM decrement (#9520, #9471, #9664, #9672, #8478, #8670, #6958, #8106, #8924).
@@ -155,6 +164,8 @@ pub enum ScenarioKind {
     ScannerFgIoIsolationAndBudget,
     /// [S11] Full wiped-drive replacement rebuild alongside unrecoverable bitrot (> parity_shards) quarantine without scanner wedging (INV-7).
     ScannerDriveReplacementAndUnrecoverableBitrot,
+    /// [S12] Backup checkpoint `.usage-cache.bin.bkp` quorum loss without `RetryBucket` abort and fresh-cluster MRF zero `held_unverified_legacy` (#9790, #9810).
+    ScannerBkpQuorumAndFreshMrf,
 
     // --- Multi-Pool Expansion + Concurrent All-Features & Zero-Downtime Hot-Reload Scenarios (4) ---
     /// [C1] Live 3x2/4x4 multi-pool expansion followed by Pool Decommission under concurrent S3 CRUD, Multipart, CAS, WORM, ILM, Quota, and Bitrot healing.
@@ -181,6 +192,32 @@ pub enum ScenarioKind {
     ConditionalEtag,
     /// EC:1 heal of one missing shard (rustfs/rustfs#8953).
     Ec1Heal,
+
+    // --- Extended Gap Scenarios V2 (G21-G32, 12) ---
+    /// [G21] Generation-fenced disk commit rejects delayed stale prepared commits after overwrite & reboot.
+    StaleDiskCommitFence,
+    /// [G22] Quota v2 16-shard idle donor credit reclamation, UploadPart admission, trailing-slash normalization, and suspended CopyObject quota (rustfs/rustfs#9807).
+    QuotaV2ShardedReclaim,
+    /// [G23] 3x1 EC:1 stale pool.bin rejoin before peer drive replacement, 1x2 single-drive degraded read startup, and 4x4 faulty-drive isolation (rustfs/rustfs#9480, #9350).
+    Ec1StalePoolbinRejoin,
+    /// [G24] Opt-in write-time parity upgrade on offline drives survives subsequent node loss while control fails closed (rustfs/rustfs#9675).
+    ParityUpgradeOfflineWrite,
+    /// [G25] Equal-length intact donor shard swap caught by provenance verification, RS-healed at 1 shard, and fail-closed past parity.
+    DonorShardSwapIntegrity,
+    /// [G26] Cross-pool Multipart If-Match global confirmed-version check, single-pool ownership, and WORM rebalance 403 delete guard (rustfs/rustfs#9081).
+    CrossPoolIfMatchAndWormRebalance,
+    /// [G27] Persistent slow lock peer backoff preventing timeout storms and 6x2 cross-pool monotonic epoch orphan WRITE lock reclamation (rustfs/rustfs#7962).
+    SlowLockPeerBackoffAndEpoch,
+    /// [G28] S3 Tables cross-namespace RenameTable crash recovery clearing active_rename_id without 503 wedge, peer convergence, and empty bucket deletion (rustfs/rustfs#9421, #8993, #9294).
+    S3TablesRenameCrashRecovery,
+    /// [G29] Mixed-version (V1/V2) 1-by-1 rolling upgrade and rollback under continuous S3 traffic and replicated deletes (rustfs/rustfs#6747, #9670, #8003).
+    MixedVersionRollingUpgradeSim,
+    /// [G30] Compressed+SSE raw storage movement across rebalance/decommission/cold-tier restore and >16 MiB xl.meta version chain listing/commit (rustfs/rustfs#8623, #9120, #6025).
+    CompressedRawMovementAndXlMeta16m,
+    /// [G31] Adversarial WORM Object Lock matrix verifying 100% fail-closed defense across 7 bypass vectors.
+    WormAdversarialBypassMatrix,
+    /// [G32] Bucket delete+recreate zero ghost notifications, per-target unreachable quarantine, and dead-peer site-replication remove-all (rustfs/rustfs#9500, #9545).
+    NotifyRecreateAndTargetQuarantine,
 }
 
 impl ScenarioKind {
@@ -216,7 +253,7 @@ impl ScenarioKind {
         ScenarioKind::OnDemandMigration,
     ];
 
-    pub const SCANNER: [ScenarioKind; 11] = [
+    pub const SCANNER: [ScenarioKind; 12] = [
         ScenarioKind::ScannerCheckpointFailover,
         ScenarioKind::ScannerUsageCensusDurability,
         ScenarioKind::ScannerMrfHealStarvation,
@@ -228,6 +265,7 @@ impl ScenarioKind {
         ScenarioKind::ScannerCrossDutyOrderingChaos,
         ScenarioKind::ScannerFgIoIsolationAndBudget,
         ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot,
+        ScenarioKind::ScannerBkpQuorumAndFreshMrf,
     ];
 
     pub const COMPOSITE: [ScenarioKind; 4] = [
@@ -247,7 +285,22 @@ impl ScenarioKind {
         ScenarioKind::Ec1Heal,
     ];
 
-    pub const ALL: [ScenarioKind; 48] = [
+    pub const GAPS_V2: [ScenarioKind; 12] = [
+        ScenarioKind::StaleDiskCommitFence,
+        ScenarioKind::QuotaV2ShardedReclaim,
+        ScenarioKind::Ec1StalePoolbinRejoin,
+        ScenarioKind::ParityUpgradeOfflineWrite,
+        ScenarioKind::DonorShardSwapIntegrity,
+        ScenarioKind::CrossPoolIfMatchAndWormRebalance,
+        ScenarioKind::SlowLockPeerBackoffAndEpoch,
+        ScenarioKind::S3TablesRenameCrashRecovery,
+        ScenarioKind::MixedVersionRollingUpgradeSim,
+        ScenarioKind::CompressedRawMovementAndXlMeta16m,
+        ScenarioKind::WormAdversarialBypassMatrix,
+        ScenarioKind::NotifyRecreateAndTargetQuarantine,
+    ];
+
+    pub const ALL: [ScenarioKind; 61] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -285,6 +338,7 @@ impl ScenarioKind {
         ScenarioKind::ScannerCrossDutyOrderingChaos,
         ScenarioKind::ScannerFgIoIsolationAndBudget,
         ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot,
+        ScenarioKind::ScannerBkpQuorumAndFreshMrf,
         ScenarioKind::ExpansionDecommissionAllFeatures,
         ScenarioKind::ExpansionRebalanceAllFeatures,
         ScenarioKind::PoolHotReloadExpansion,
@@ -296,6 +350,18 @@ impl ScenarioKind {
         ScenarioKind::FormatBootstrap,
         ScenarioKind::ConditionalEtag,
         ScenarioKind::Ec1Heal,
+        ScenarioKind::StaleDiskCommitFence,
+        ScenarioKind::QuotaV2ShardedReclaim,
+        ScenarioKind::Ec1StalePoolbinRejoin,
+        ScenarioKind::ParityUpgradeOfflineWrite,
+        ScenarioKind::DonorShardSwapIntegrity,
+        ScenarioKind::CrossPoolIfMatchAndWormRebalance,
+        ScenarioKind::SlowLockPeerBackoffAndEpoch,
+        ScenarioKind::S3TablesRenameCrashRecovery,
+        ScenarioKind::MixedVersionRollingUpgradeSim,
+        ScenarioKind::CompressedRawMovementAndXlMeta16m,
+        ScenarioKind::WormAdversarialBypassMatrix,
+        ScenarioKind::NotifyRecreateAndTargetQuarantine,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -339,6 +405,7 @@ impl ScenarioKind {
             Self::ScannerDriveReplacementAndUnrecoverableBitrot => {
                 "scanner-drive-replacement-and-unrecoverable-bitrot"
             }
+            Self::ScannerBkpQuorumAndFreshMrf => "scanner-bkp-quorum-and-fresh-mrf",
             Self::ExpansionDecommissionAllFeatures => "expansion-decommission-all-features",
             Self::ExpansionRebalanceAllFeatures => "expansion-rebalance-all-features",
             Self::PoolHotReloadExpansion => "pool-hot-reload-expansion",
@@ -350,6 +417,18 @@ impl ScenarioKind {
             Self::FormatBootstrap => "format-bootstrap",
             Self::ConditionalEtag => "conditional-etag",
             Self::Ec1Heal => "ec1-heal",
+            Self::StaleDiskCommitFence => "stale-disk-commit-fence",
+            Self::QuotaV2ShardedReclaim => "quota-v2-sharded-reclaim",
+            Self::Ec1StalePoolbinRejoin => "ec1-stale-poolbin-rejoin",
+            Self::ParityUpgradeOfflineWrite => "parity-upgrade-offline-write",
+            Self::DonorShardSwapIntegrity => "donor-shard-swap-integrity",
+            Self::CrossPoolIfMatchAndWormRebalance => "cross-pool-ifmatch-and-worm-rebalance",
+            Self::SlowLockPeerBackoffAndEpoch => "slow-lock-peer-backoff-and-epoch",
+            Self::S3TablesRenameCrashRecovery => "s3-tables-rename-crash-recovery",
+            Self::MixedVersionRollingUpgradeSim => "mixed-version-rolling-upgrade-sim",
+            Self::CompressedRawMovementAndXlMeta16m => "compressed-raw-movement-and-xlmeta-16m",
+            Self::WormAdversarialBypassMatrix => "worm-adversarial-bypass-matrix",
+            Self::NotifyRecreateAndTargetQuarantine => "notify-recreate-and-target-quarantine",
         }
     }
 
@@ -466,6 +545,9 @@ impl ScenarioKind {
             Self::ScannerDriveReplacementAndUnrecoverableBitrot => {
                 "[S11] Full wiped-drive replacement rebuild alongside unrecoverable bitrot (> parity_shards) quarantine without scanner wedging (INV-7)"
             }
+            Self::ScannerBkpQuorumAndFreshMrf => {
+                "[S12] Backup .usage-cache.bin.bkp quorum loss without RetryBucket abort and fresh-cluster MRF zero held_unverified_legacy (rustfs#9790, #9810)"
+            }
             Self::ExpansionDecommissionAllFeatures => {
                 "[C1] Live 3x2/4x4 multi-pool expansion + Pool Decommission under concurrent S3 CRUD, Multipart, CAS, WORM, ILM, Quota, and Bitrot RS-healing"
             }
@@ -498,6 +580,42 @@ impl ScenarioKind {
             }
             Self::Ec1Heal => {
                 "[G10] 3-node EC:1 heals one missing data shard and fails closed past parity (intent: rustfs#8953)"
+            }
+            Self::StaleDiskCommitFence => {
+                "[G21] Generation-fenced disk commit rejects delayed stale prepared commits after overwrite and reboot"
+            }
+            Self::QuotaV2ShardedReclaim => {
+                "[G22] 16-shard Quota v2 idle donor credit reclamation, UploadPart admission, trailing-slash normalization, and suspended CopyObject quota (rustfs#9807)"
+            }
+            Self::Ec1StalePoolbinRejoin => {
+                "[G23] 3x1 EC:1 stale pool.bin rejoin before peer drive replacement, 1x2 degraded read startup, and 4x4 single-drive isolation (rustfs#9480, #9350)"
+            }
+            Self::ParityUpgradeOfflineWrite => {
+                "[G24] Opt-in write-time parity upgrade on offline drives survives subsequent node loss while control fails closed (rustfs#9675)"
+            }
+            Self::DonorShardSwapIntegrity => {
+                "[G25] Equal-length intact donor shard swap caught by provenance verification, RS-healed at 1 shard, and fail-closed past parity"
+            }
+            Self::CrossPoolIfMatchAndWormRebalance => {
+                "[G26] Cross-pool Multipart If-Match global confirmed-version check, single-pool ownership, and WORM rebalance 403 delete guard (rustfs#9081)"
+            }
+            Self::SlowLockPeerBackoffAndEpoch => {
+                "[G27] Slow lock peer backoff preventing timeout storms and 6x2 cross-pool monotonic epoch orphan WRITE lock reclamation (rustfs#7962)"
+            }
+            Self::S3TablesRenameCrashRecovery => {
+                "[G28] S3 Tables cross-namespace RenameTable crash recovery clearing active_rename_id without 503 wedge, peer sync, and bucket delete (rustfs#9421, #8993, #9294)"
+            }
+            Self::MixedVersionRollingUpgradeSim => {
+                "[G29] Mixed-version V1/V2 rolling upgrade and rollback with zero GET 503, zero hung replicated deletes, and readable format/incarnation (rustfs#6747, #9670, #8003)"
+            }
+            Self::CompressedRawMovementAndXlMeta16m => {
+                "[G30] Compressed+SSE raw storage movement across rebalance/decommission/tier restore and >16 MiB xl.meta listing/commit (rustfs#8623, #9120, #6025)"
+            }
+            Self::WormAdversarialBypassMatrix => {
+                "[G31] Adversarial WORM Object Lock matrix verifying 100% fail-closed defense across 7 bypass vectors"
+            }
+            Self::NotifyRecreateAndTargetQuarantine => {
+                "[G32] Bucket delete+recreate zero ghost notifications, per-target unreachable quarantine, and dead-peer site-replication remove-all (rustfs#9500, #9545)"
             }
         }
     }
@@ -917,6 +1035,16 @@ async fn run_scenario_async(
             )
             .await;
         }
+        ScenarioKind::ScannerBkpQuorumAndFreshMrf => {
+            ops = run_scanner_bkp_quorum_and_fresh_mrf_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
         ScenarioKind::ExpansionDecommissionAllFeatures => {
             ops = run_expansion_decommission_all_features_scenario(
                 topology,
@@ -1014,6 +1142,126 @@ async fn run_scenario_async(
         }
         ScenarioKind::Ec1Heal => {
             ops = run_ec1_heal_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::StaleDiskCommitFence => {
+            ops = run_stale_disk_commit_fence_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::QuotaV2ShardedReclaim => {
+            ops = run_quota_v2_sharded_reclaim_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::Ec1StalePoolbinRejoin => {
+            ops = run_ec1_stale_poolbin_rejoin_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::ParityUpgradeOfflineWrite => {
+            ops = run_parity_upgrade_offline_write_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::DonorShardSwapIntegrity => {
+            ops = run_donor_shard_swap_integrity_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::CrossPoolIfMatchAndWormRebalance => {
+            ops = run_cross_pool_ifmatch_and_worm_rebalance_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::SlowLockPeerBackoffAndEpoch => {
+            ops = run_slow_lock_peer_backoff_and_epoch_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::S3TablesRenameCrashRecovery => {
+            ops = run_s3_tables_rename_crash_recovery_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::MixedVersionRollingUpgradeSim => {
+            ops = run_mixed_version_rolling_upgrade_sim_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::CompressedRawMovementAndXlMeta16m => {
+            ops = run_compressed_raw_movement_and_xlmeta_16m_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::WormAdversarialBypassMatrix => {
+            ops = run_worm_adversarial_bypass_matrix_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::NotifyRecreateAndTargetQuarantine => {
+            ops = run_notify_recreate_and_target_quarantine_scenario(
                 topology,
                 seed,
                 cluster.probes.clone(),

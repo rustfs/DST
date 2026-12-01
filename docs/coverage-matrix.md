@@ -1,6 +1,8 @@
-# RustFS DST Coverage Matrix (7 Core + 19 Enterprise + 7 Scanner + 4 Composite & Hot-Reload + 7 Gap)
+# RustFS DST Coverage Matrix (7 Core + 19 Enterprise + 12 Scanner + 4 Composite & Hot-Reload + 7 Gap + 12 Gap-V2 = 61)
 
 Issue numbers below are the upstream behavior a scenario is intended to pin. A green DST run executes this repository's simulator (`SimECStore` or a smaller state machine). It is not a pass of `rustfs/rustfs`.
+
+Supported topologies: `1x1` (SNSD EC:0), `1x2` (SNMD EC:1, `data=1, parity=1, R=1, W=2`), `1x4` (SNMD EC:2), `3x1` (EC:1), `4x1` (EC:2, `data=2, parity=2, R=2, W=3`), `3x2` (EC:3), `4x2` (EC:4), `4x4` (EC:4).
 
 ## Core Storage & Consensus Scenarios (7)
 
@@ -38,7 +40,7 @@ Issue numbers below are the upstream behavior a scenario is intended to pin. A g
 | 18 | `capacity-quota` | Capacity Quota | `HARD` & `FIFO` quotas across `PUT`, `CopyObject` (`#7947`), multipart reserve/abort, deletes, and WORM-safe FIFO eviction -> zero over-quota breach or byte leak |
 | 19 | `on-demand-migration` | On-Demand Migration | Lazy pull-through from legacy S3/MinIO, legacy outage, background sync -> local `PutObject` & delete tombstones strictly shadow legacy source (zero resurrection) |
 
-## Scanner-Centric Issue-Driven Chaos Scenarios (7, `--scenario scanner`)
+## Scanner-Centric Issue-Driven Chaos Scenarios (12, `--scenario scanner`)
 
 Mapped directly to 75+ real `rustfs/rustfs` and `rustfs/backlog` scanner, heal, bitrot, MRF, delete-recovery, lifecycle, replication, and pool-fencing issues:
 
@@ -51,6 +53,11 @@ Mapped directly to 75+ real `rustfs/rustfs` and `rustfs/backlog` scanner, heal, 
 | S5 | `scanner-delete-recovery-and-enospc` | `#9517`, `#9560`, `#8464`, `#8666`, `#9673`, `#9594`, `#9461`, `#9647`, `#9015`, `backlog#3286` | Mid-delete crash consistency (zero phantom invisible keys or bucket resurrection), outdated generation reconciliation on rejoined drive, ignoring `.rustfs` system dirs, per-key exponential backoff + quarantine for ambiguous legacy residue, `DeleteObject` succeeding on 100%-full (`ENOSPC`) drive to reclaim space, sub-quorum stale multipart cleanup |
 | S6 | `scanner-ilm-repl-tier-coupling` | `#8620`, `#8454`, `#8768`, `#9354`, `#9670`, `#8834`, `#8758`, `#9434`, `#8321`, `#7959`, `#8362`, `backlog#2606` | Deleted lifecycle rule stops expiring across restart, benign `ObjectNotFound` on 500 already-deleted objects with O(1) heap, replication existing-object backfill resume across restart & zero site-repl size inflation, live delete HEAD 405 avoiding infinite HEAL loop, restore copy-back atomicity, tierless no-op & single-leader tier recovery skipping `FileCorrupt` orphans |
 | S7 | `scanner-pacing-memory-and-pool-fence` | `#8456`, `#8961`, `#8121`, `#8477`, `#9469`, `#9488`, `#7967`, `#8667`, `#7968`, `#9196`, `#8564`, `backlog#2932`, `backlog#3296`, `backlog#2147` | Strictly bounded scanner `old_cache` working set, dynamic concurrency recovery after transient `GetObject`, online local drive recovery from transient fault, lock-free periodic status reads, >64 `part.N` paginated probe, decommission/rebalance/migration pause-backlog proof monotonicity, source-cleanup 5s lock-timeout retry, zero `FileCorrupt` during live listing |
+| S8 | `scanner-all-duties-concurrent` | `INV-1`..`INV-6` | Unified 6-duty concurrent Data Scanner (`usage`, `lifecycle`, `bucket_replication`, `site_replication`, `heal`, `bitrot`) running over live `SimCluster` instances verifying heal-before-propagate, no resurrection, WORM supremacy, ILM-repl convergence, certified usage ground-truth, and 6-source anti-starvation |
+| S9 | `scanner-cross-duty-ordering-chaos` | `INV-1`..`INV-6` | Cross-duty ordering chaos injecting all 5 scanner `CrashPoint`s, bitrot-before-propagate checks, ILM-vs-SiteRepl anti-resurrection, and Swizzle-Clog faults |
+| S10 | `scanner-fg-io-isolation-and-budget` | `INV-8` | Discrete-event virtual-time HDD & Flash A/B/C runs verifying foreground P95/P99 SLA under active 6-duty scanning, per-drive background IOPS/bandwidth budget caps, and unthrottled counterexample sensitivity |
+| S11 | `scanner-drive-replacement-and-unrecoverable-bitrot` | `INV-7` | Full wiped-drive replacement rebuild running alongside `> parity_shards` unrecoverable bitrot quarantine without wedging the scanner or MRF |
+| S12 | `scanner-bkp-quorum-and-fresh-mrf` | `#9790`, `#9810` | `.usage-cache.bin.bkp` write timeout & read-quorum loss while primary `.usage-cache.bin` succeeds continues scan without `RetryBucket` abort, skips backup writes while unknown, and resumes after recovery; fresh non-legacy cluster transient slow-disk MRF intents followed by delete/overwrite keep `held_unverified_legacy == 0` |
 
 ## Composite Multi-Pool & Zero-Downtime Hot-Reload Scenarios (4, `--scenario composite` / `--scenario hot-reload`)
 
@@ -79,6 +86,25 @@ These scenarios were added against the non-feature issue gap list. `ec0-fail-clo
 | G14 | `bucket-replication` (extended) | `#6826`, `#5442` | Replicated objects carry the target session token. `ReplicateDelete=false` does not write a target delete marker |
 | G15 | `oidc-sts-auth` (extended) | `#7330` | Discovery of only `issuer` + `jwks_uri` allows AssumeRoleWithWebIdentity. An empty document and a wrong `aud` fail |
 | G19 | scanner scenarios (strengthened) | `#8297`, `#8764`, `#8667` | Follower pause is latched by an unplanned outage and cleared by planned restart. Replacement generations are per wave, not per drive. Internal metadata is filtered by path, not a constant |
+
+## Extended Gap Scenarios V2 (12, `--scenario gaps-v2`)
+
+Deterministic models and `SimECStore` / `SimDiskIo` / `SimNetwork` / `SimClock` scenarios covering distributed commit fencing, sharded Quota v2 credit reclamation, degraded EC:1 / `1x2` / `4x4` startup & rejoin, opt-in write-time parity upgrade, donor-shard provenance integrity, cross-pool conditional writes & WORM rebalance, slow lock peer backoff & epoch reclamation, S3 Tables rename crash recovery, mixed-version rolling upgrade/rollback, compressed/SSE raw data movement & >16 MiB `xl.meta` version chains, adversarial WORM bypass defense, and notification recreate/quarantine & dead-peer site-replication cleanup.
+
+| Gap | Scenario | Public `rustfs/rustfs` Issues / Contract | What the simulator asserts |
+|---|---|---|---|
+| G21 | `stale-disk-commit-fence` | Commit generation fencing | Unversioned overwrite B is acked & read on all nodes; delayed prepared commit A is replayed onto 3/4 drives before full reboot -> atomic conditional rename rejects every stale commit and GET stays B on all nodes |
+| G22 | `quota-v2-sharded-reclaim` | `#9807` | 16-shard Quota v2 ledger (4 GiB hard limit) with 12 shards hoarding grants (~1 GiB actual usage) reclaims idle donor credits so shard 13 succeeds with 0 false `QuotaExceeded`; enforces `UploadPart` quota, trailing-slash key normalization, and versioning-suspended `CopyObject` hard quota |
+| G23 | `ec1-stale-poolbin-rejoin` | `#9480`, `#9350` | `3x1` (`EC:1`) isolated node rejoins with stale `pool.bin` and reconciles before replacing a peer drive so the cluster stays available; `1x2` missing 1 drive at startup serves reads (`R=1`) while failing writes closed (`W=2`); `4x4` missing 1 local drive isolates the faulty disk and serves from healthy drives |
+| G24 | `parity-upgrade-offline-write` | `#9675` | On 12-drive `3x4` (`EC:4`) with 1 drive offline before PUT, opt-in `upgrade_parity_on_offline_drives` raises parity to 5 (7 data + 5 parity, capped at `total_drives / 2`) so losing another 4-drive node (5 missing) still decodes bit-exact while the control fails closed |
+| G25 | `donor-shard-swap-integrity` | Shard provenance integrity | Replacing 1 intact `part.1` shard with an equal-length intact donor shard at the same coding index is detected by provenance verification (never `verified_healthy`) and RS-healed; swapping `parity + 1` donor shards fails closed on both GET and deep heal |
+| G26 | `cross-pool-ifmatch-and-worm-rebalance` | `#9081` | Dual-pool Multipart staged on Pool 0 with `If-Match(etag_on_pool1)` validates globally across both pools, rejects `If-Match` against delete markers, and preserves single-pool ownership per `(key, version_id)`; WORM COMPLIANCE rebalance rejects deletes with `403` (never `503 SlowDown`) |
+| G27 | `slow-lock-peer-backoff-and-epoch` | `#7962` | Persistent 3.5s latency (>3s deadline) on 1 of 4 lock peers triggers per-peer exponential backoff preventing timeout storms and preserving leader lock; cross-pool `6x2` node crashes reclaim all orphan `WRITE` locks via monotonic node epochs (0 leaked locks) |
+| G28 | `s3-tables-rename-crash-recovery` | `#9421`, `#8993`, `#9294` | Crash between destination `ACTIVE` write and clearing `active_rename_id` during cross-namespace `RenameTable` self-heals on reboot (0 permanent 503 wedge), syncs peer catalog caches, and allows `DeleteBucket` once all active tables are dropped |
+| G29 | `mixed-version-rolling-upgrade-sim` | `#6747`, `#9670`, `#8003` | 1-by-1 rolling upgrade (`V1 -> V2`) and rolling rollback (`V2 -> V1`) under continuous S3 GET/PUT/DELETE and replicated deletes completes with 0 GET 503, 0 hung replicated deletes, and forward-compatible format/incarnation readable after rollback |
+| G30 | `compressed-raw-movement-and-xlmeta-16m` | `#8623`, `#9120`, `#6025` | Compressed + SSE objects moved across rebalance, decommission, and cold-tier transition/restore preserve raw storage bytes with exact client decode; >16 MiB `xl.meta` version chains remain paginated-listable and multipart-committable without listing 503 |
+| G31 | `worm-adversarial-bypass-matrix` | S3 Object Lock WORM contract | Forged replication headers, `PutObjectRetention` shortening/downgrade, `CompleteMultipartUpload` overwrite, multipart `RestoreObject`, self-`CopyObject`, `DeleteObjects` null-version targeting, and empty `x-amz-object-lock-mode` headers all fail closed under COMPLIANCE/GOVERNANCE/LegalHold |
+| G32 | `notify-recreate-and-target-quarantine` | `#9500`, `#9545` | Bucket delete + same-name recreate clears stale notification rules across all nodes (0 ghost events); unreachable targets enter per-target quarantine without poisoning healthy targets or blocking removal; permanently down site-replication peer does not wedge `remove-all` |
 
 Not implemented here, on purpose:
 
