@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Integration test suite proving determinism and invariant preservation across
-//! all RustFS DST scenarios (7 core + 19 enterprise + 7 scanner chaos + 4 composite/hot-reload + 7 gap)
+//! all RustFS DST scenarios (8 core + 19 enterprise + 11 scanner chaos + 4 composite/hot-reload + 7 gap)
 //! and official topologies (`4x4`, `3x2`, `4x2`). Gap scenarios are also run on
 //! `1x1`, `1x4`, and `3x1`. Historical scenarios are not campaign-tested on those
 //! topologies; several of them index a second node.
@@ -23,9 +23,9 @@ use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 48);
+    assert_eq!(ScenarioKind::ALL.len(), 49);
     assert_eq!(ScenarioKind::GAPS.len(), 7);
-    assert_eq!(ScenarioKind::CORE.len(), 7);
+    assert_eq!(ScenarioKind::CORE.len(), 8);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
     assert_eq!(ScenarioKind::SCANNER.len(), 11);
     assert_eq!(ScenarioKind::COMPOSITE.len(), 4);
@@ -61,6 +61,34 @@ fn gap_scenarios_pass_on_1x1_1x4_and_3x1() {
                 "gap scenario {scenario} on {topo} failed: {:?}",
                 report.violations
             );
+        }
+    }
+}
+
+#[test]
+fn peer_health_progress_exercises_quorum_boundaries_on_each_topology() {
+    for topology in [
+        TopologyKind::OneByOne,
+        TopologyKind::OneByFour,
+        TopologyKind::ThreeByOne,
+        TopologyKind::ThreeByTwo,
+        TopologyKind::FourByTwo,
+        TopologyKind::FourByFour,
+    ] {
+        let report = run_scenario(ScenarioKind::PeerHealthProgress, topology, 2026);
+        assert!(report.passed, "{topology}: {:?}", report.violations);
+        for invariant in [
+            "peer_health.stale_timeouts_preserve_progress",
+            "peer_health.write_at_quorum",
+            "peer_health.write_below_quorum",
+            "peer_health.distinct_stalls_in_one_generation",
+            "peer_health.outage_respects_remaining_quorum",
+            "peer_health.probe_reopens_healthy_drive",
+            "peer_health.recovery_preserves_ack",
+        ] {
+            let stats = &report.probes[invariant];
+            assert_eq!(stats.pass_count, 1, "{topology}: {invariant}");
+            assert_eq!(stats.fail_count, 0, "{topology}: {invariant}");
         }
     }
 }

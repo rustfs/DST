@@ -1,12 +1,13 @@
-# RustFS DST Coverage Matrix (7 Core + 19 Enterprise + 7 Scanner + 4 Composite & Hot-Reload + 7 Gap)
+# RustFS DST Coverage Matrix (8 Core + 19 Enterprise + 11 Scanner + 4 Composite & Hot-Reload + 7 Gap)
 
 Issue numbers below are the upstream behavior a scenario is intended to pin. A green DST run executes this repository's simulator (`SimECStore` or a smaller state machine). It is not a pass of `rustfs/rustfs`.
 
-## Core Storage & Consensus Scenarios (7)
+## Core Storage & Consensus Scenarios (8)
 
 | Scenario Slug | Verified Invariants & Fault Modes |
 |---|---|
 | `erasure-quorum` | Quorum PUT/GET/DELETE, `If-None-Match`, single-node crash degraded quorum, minority partition rejection, `ListObjectsV2` convergence |
+| `peer-health-progress` | Seeded callback order tests drive-scoped faults, peer-scoped timeout correlation and recovery within one correlation window. Modeled routing feeds SimECStore PUT and GET at the write quorum boundary. The scenario models the health contract discussed in [rustfs/rustfs#9857](https://github.com/rustfs/rustfs/pull/9857). |
 | `crash-consistency` | Exhaustive `xl.meta` commit `CrashPoint` windows + `SimDiskIo::crash_and_reboot` un-fsynced page-cache drop ("old-or-new-never-mixed") |
 | `bitrot-heal` | Silent bitrot up to `parity_shards` drives, SHA-256 detection, GF(2^8) RS reconstruction, online healing |
 | `multipart-commit` | Staged parts, mid-commit crash, all-or-nothing visibility, abort cleanup |

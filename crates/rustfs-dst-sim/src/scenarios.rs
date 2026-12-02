@@ -73,12 +73,14 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
-/// All supported deterministic simulation scenarios (7 core + 19 enterprise + 7 scanner + 4 composite + 7 gap = 44).
+/// All supported deterministic simulation scenarios.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ScenarioKind {
-    // --- Core Storage & Consensus Scenarios (7) ---
+    // --- Core Storage & Consensus Scenarios ---
     /// Quorum PUT/GET/DELETE/If-Match under node loss & partitions.
     ErasureQuorum,
+    /// Drive and peer progress across overlapping RPC timeouts and write-quorum loss.
+    PeerHealthProgress,
     /// Exhaustive RustFS `xl.meta` commit crash-point & un-fsynced power-loss matrix.
     CrashConsistency,
     /// Silent bitrot corruption on up to `parity` drives + transparent RS read & heal.
@@ -184,8 +186,9 @@ pub enum ScenarioKind {
 }
 
 impl ScenarioKind {
-    pub const CORE: [ScenarioKind; 7] = [
+    pub const CORE: [ScenarioKind; 8] = [
         ScenarioKind::ErasureQuorum,
+        ScenarioKind::PeerHealthProgress,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
         ScenarioKind::MultipartCommit,
@@ -247,8 +250,9 @@ impl ScenarioKind {
         ScenarioKind::Ec1Heal,
     ];
 
-    pub const ALL: [ScenarioKind; 48] = [
+    pub const ALL: [ScenarioKind; 49] = [
         ScenarioKind::ErasureQuorum,
+        ScenarioKind::PeerHealthProgress,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
         ScenarioKind::MultipartCommit,
@@ -301,6 +305,7 @@ impl ScenarioKind {
     pub const fn slug(self) -> &'static str {
         match self {
             Self::ErasureQuorum => "erasure-quorum",
+            Self::PeerHealthProgress => "peer-health-progress",
             Self::CrashConsistency => "crash-consistency",
             Self::BitrotHeal => "bitrot-heal",
             Self::MultipartCommit => "multipart-commit",
@@ -355,6 +360,9 @@ impl ScenarioKind {
 
     pub const fn description(self) -> &'static str {
         match self {
+            Self::PeerHealthProgress => {
+                "Correlated drive timeouts, intervening peer progress, and storage quorum recovery"
+            }
             Self::ErasureQuorum => {
                 "Quorum PUT/GET/DELETE/If-Match linearizability under node loss and network partitions"
             }
@@ -643,6 +651,9 @@ async fn run_scenario_async(
     let mut ops = 0u64;
 
     match scenario {
+        ScenarioKind::PeerHealthProgress => {
+            ops = crate::peer_health::run(&cluster, &workload_rng, &mut trace).await;
+        }
         ScenarioKind::ErasureQuorum => {
             ops = scenario_erasure_quorum(&cluster, &mut oracle, &workload_rng, &mut trace).await;
         }

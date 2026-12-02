@@ -21,6 +21,7 @@ pub mod gaps;
 pub mod governance;
 pub mod lock;
 pub mod oracle;
+mod peer_health;
 pub mod pools;
 pub mod replication;
 pub mod scanner;
