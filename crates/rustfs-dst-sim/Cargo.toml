@@ -11,6 +11,7 @@ description = "Simulated RustFS distributed erasure-coded storage engine, distri
 workspace = true
 
 [dependencies]
+aes-gcm.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 rustfs-dst-faults.workspace = true
