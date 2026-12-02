@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Integration test suite proving determinism and invariant preservation across
-//! all RustFS DST scenarios (7 core + 19 enterprise + 7 scanner chaos + 4 composite/hot-reload + 7 gap)
+//! all RustFS DST scenarios (7 core + 21 enterprise + 11 scanner chaos + 4 composite/hot-reload + 7 gap)
 //! and official topologies (`4x4`, `3x2`, `4x2`). Gap scenarios are also run on
 //! `1x1`, `1x4`, and `3x1`. Historical scenarios are not campaign-tested on those
 //! topologies; several of them index a second node.
@@ -23,10 +23,10 @@ use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 48);
+    assert_eq!(ScenarioKind::ALL.len(), 50);
     assert_eq!(ScenarioKind::GAPS.len(), 7);
     assert_eq!(ScenarioKind::CORE.len(), 7);
-    assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
+    assert_eq!(ScenarioKind::ENTERPRISE.len(), 21);
     assert_eq!(ScenarioKind::SCANNER.len(), 11);
     assert_eq!(ScenarioKind::COMPOSITE.len(), 4);
 
@@ -79,6 +79,58 @@ fn turmoil_tcp_scenario_follows_topology_node_count() {
         four.trace_sha256, three.trace_sha256,
         "3x2 turmoil reused the 4-node trace"
     );
+}
+
+#[test]
+fn encrypted_storage_and_oidc_cache_faults_are_exercised() {
+    let scenarios: &[(ScenarioKind, &[(&str, u64)])] = &[
+        (
+            ScenarioKind::OidcStsAuth,
+            &[
+                ("oidc.jwks_verifiers_refresh_independently", 1),
+                ("oidc.jwks_cache_max_staleness_enforced", 1),
+                ("oidc.jwks_verifiers_converge_after_outage", 1),
+            ],
+        ),
+        (
+            ScenarioKind::EncryptedObjectCommit,
+            &[
+                ("encrypted.commit_crash_is_old_or_new", 6),
+                ("encrypted.ack_survives_reboot", 1),
+                ("encrypted.body_without_envelope_stays_hidden", 1),
+                ("encrypted.version_and_range_match_plaintext", 6),
+                ("encrypted.cold_kms_failure_returns_no_plaintext", 6),
+            ],
+        ),
+        (
+            ScenarioKind::EncryptedLifecycleTransition,
+            &[
+                ("encrypted_ilm.crash_preserves_readable_version", 6),
+                ("encrypted_ilm.cold_copy_matches_envelope", 6),
+                ("encrypted_ilm.kms_outage_and_recovery", 1),
+                ("encrypted_ilm.stale_transition_preserves_current", 1),
+                ("encrypted_ilm.versioned_reads_after_rotation", 1),
+                ("encrypted_ilm.failed_archive_keeps_hot", 1),
+                ("encrypted_ilm.rotation_during_transition_recovers", 1),
+            ],
+        ),
+    ];
+
+    for &(scenario, expected) in scenarios {
+        let report = run_scenario(scenario, TopologyKind::FourByFour, 2026);
+        assert!(report.passed, "{scenario}: {:?}", report.violations);
+        for &(id, minimum_hits) in expected {
+            let probe = report
+                .probes
+                .get(id)
+                .unwrap_or_else(|| panic!("{scenario} skipped {id}"));
+            assert!(
+                probe.pass_count >= minimum_hits,
+                "{scenario}: {id} had only {} observations (expected at least {minimum_hits})",
+                probe.pass_count
+            );
+        }
+    }
 }
 
 #[test]

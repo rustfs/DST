@@ -35,6 +35,7 @@ rustfs-dst-runtime = { path = "crates/rustfs-dst-runtime", version = "0.1.0" }
 rustfs-dst-faults = { path = "crates/rustfs-dst-faults", version = "0.1.0" }
 rustfs-dst-sim = { path = "crates/rustfs-dst-sim", version = "0.1.0" }
 
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "alloc"] }
 async-trait = "0.1"
 bytes = { version = "1", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }

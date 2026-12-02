@@ -1,4 +1,4 @@
-# RustFS DST Coverage Matrix (7 Core + 19 Enterprise + 7 Scanner + 4 Composite & Hot-Reload + 7 Gap)
+# RustFS DST Coverage Matrix
 
 Issue numbers below are the upstream behavior a scenario is intended to pin. A green DST run executes this repository's simulator (`SimECStore` or a smaller state machine). It is not a pass of `rustfs/rustfs`.
 
@@ -14,7 +14,7 @@ Issue numbers below are the upstream behavior a scenario is intended to pin. A g
 | `turmoil-tcp-cluster` | Real Tokio `turmoil::Sim` 4-node virtual TCP cluster (`partition`, `hold`, `release`, `repair`) |
 | `swizzle-clog-chaos` | Combined partitions, asymmetric link cuts, link clog, post-apply reply drops, crashes, drive faults, and convergence |
 
-## Enterprise Domain Scenarios (19)
+## Enterprise Domain Scenarios (21)
 
 | # | Scenario Slug | Domain | Chaos States & Key Invariants |
 |---:|---|---|---|
@@ -29,7 +29,7 @@ Issue numbers below are the upstream behavior a scenario is intended to pin. A g
 | 9 | `pool-rebalance` | Pool Rebalance | Skewed multi-pool utilization rebalance under live linearizable reads -> converged spread, zero missing/duplicate keys |
 | 10 | `decommission-consistency-safety` | Decommission Data Safety | Concurrent overwrite & delete races, WORM retention preservation, crash between dest commit & source cleanup -> zero clobber, zero resurrection, WORM intact |
 | 11 | `rebalance-consistency-safety` | Rebalance Data Safety | Source-shard bitrot RS-reconstructed before cross-pool move, generation fence, dest-durable-before-source-delete -> zero bitrot propagation |
-| 12 | `oidc-sts-auth` | OIDC / STS | Rotating JWKS (`kid-1` -> `kid-2`), IdP outage JWKS cache survival, clock-skewed `exp`/`nbf`, forged/wrong-aud/revoked tokens -> 100% fail-closed |
+| 12 | `oidc-sts-auth` | OIDC / STS | Two verifiers refresh JWKS independently across key rotation and an IdP outage. Each verifier enforces a ten-second maximum cache age on its own monotonic clock. This lifetime is a fixture parameter. The scenario also checks invalid, expired and revoked tokens and minimal discovery metadata. |
 | 13 | `bucket-notification` | Bucket Notification | Webhook + Kafka fan-out, prefix/suffix filters, target outage + crash-durable spill queue -> non-blocking S3 writes, at-least-once delivery |
 | 14 | `audit-logging` | Audit Logging | Cryptographic hash-chained WAL, power-loss recovery, credential/token redaction -> zero missing entries, unbroken chain, zero secret leaks |
 | 15 | `tiering-management` | Tiering Management | Multi-tier registry (S3/GCS/Azure), credential rotation, health flapping, in-use deletion guard (`TierInUse`) -> zero dangling stubs |
@@ -37,6 +37,8 @@ Issue numbers below are the upstream behavior a scenario is intended to pin. A g
 | 17 | `s3-tables` | S3 Tables | Table Buckets, Namespaces, concurrent Iceberg `UpdateTableMetadataLocation` `versionToken` CAS + crashes -> strictly 1 winner/token, unbroken snapshot lineage |
 | 18 | `capacity-quota` | Capacity Quota | `HARD` & `FIFO` quotas across `PUT`, `CopyObject` (`#7947`), multipart reserve/abort, deletes, and WORM-safe FIFO eviction -> zero over-quota breach or byte leak |
 | 19 | `on-demand-migration` | On-Demand Migration | Lazy pull-through from legacy S3/MinIO, legacy outage, background sync -> local `PutObject` & delete tombstones strictly shadow legacy source (zero resurrection) |
+| 20 | `encrypted-object-commit` | SSE-KMS | Crash during publication, then recover historical versions and verify plaintext and byte ranges with a cold reader after key rotation. |
+| 21 | `encrypted-lifecycle-transition` | Encrypted ILM | Interrupt the copy and publication of a cold-tier pointer. Recover each persisted state, read the original version, and ensure an older transition preserves a subsequent overwrite. |
 
 ## Scanner-Centric Issue-Driven Chaos Scenarios (7, `--scenario scanner`)
 
@@ -78,11 +80,11 @@ These scenarios were added against the non-feature issue gap list. `ec0-fail-clo
 | G12 | `s3-tables` (extended) | `#9631`, `#9632`, `#9665` | Empty overwrite/merge is malformed and does not move `versionToken`. A delete with changed files commits and is still in the lineage after crash |
 | G14 | `bucket-replication` (extended) | `#6826`, `#5442` | Replicated objects carry the target session token. `ReplicateDelete=false` does not write a target delete marker |
 | G15 | `oidc-sts-auth` (extended) | `#7330` | Discovery of only `issuer` + `jwks_uri` allows AssumeRoleWithWebIdentity. An empty document and a wrong `aud` fail |
+| G16 | `encrypted-object-commit`, `encrypted-lifecycle-transition` | SSE-KMS | Exercise AES-GCM envelope encryption and modeled KMS key generations. The publication fixture uses one simulated disk. The ILM fixture uses independent hot and cold disks. Reads consult the modeled KMS on every open. Product KMS providers, the S3 wire format, SSE-S3 and SSE-C require separate coverage. |
 | G19 | scanner scenarios (strengthened) | `#8297`, `#8764`, `#8667` | Follower pause is latched by an unplanned outage and cleared by planned restart. Replacement generations are per wave, not per drive. Internal metadata is filtered by path, not a constant |
 
 Not implemented here, on purpose:
 
 - G05 multipart RSS and G18 macOS accept stalls need a real process, allocator, or kqueue. DST cannot see them.
-- G16 SSE/KMS is not modeled.
 - G07 CreateBucket/Terraform, G11 mixed-version replication, and G13 presigned date/Host are outside this simulator pass.
 - G17 hot-reload already stores `process_pid` and compares it across the maintenance transition. That check is not a constant. It still does not exec a rustfs process.

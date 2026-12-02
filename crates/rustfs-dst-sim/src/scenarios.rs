@@ -73,7 +73,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
-/// All supported deterministic simulation scenarios (7 core + 19 enterprise + 7 scanner + 4 composite + 7 gap = 44).
+/// All supported deterministic simulation scenarios.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ScenarioKind {
     // --- Core Storage & Consensus Scenarios (7) ---
@@ -92,7 +92,7 @@ pub enum ScenarioKind {
     /// Full Swizzle-Clog chaos combining partitions, asymmetric cuts, clog, crashes, bitrot, and heal.
     SwizzleClogChaos,
 
-    // --- Enterprise Domain Scenarios (19) ---
+    // --- Enterprise Domain Scenarios ---
     /// #1 Multi-site active-active IAM/policy/bucket/object replication under partitions & skew.
     SiteReplication,
     /// #2 Async cross-cluster bucket version & delete-marker replication with out-of-order & loop guards.
@@ -131,6 +131,10 @@ pub enum ScenarioKind {
     CapacityQuota,
     /// #19 On-demand lazy pull-through migration with local overwrite & tombstone shadowing.
     OnDemandMigration,
+    /// Encrypted object publication, crash recovery and version-specific decryption.
+    EncryptedObjectCommit,
+    /// Recover encrypted cold-tier migrations across key rotation and power loss.
+    EncryptedLifecycleTransition,
 
     // --- Scanner-Centric Issue-Driven Chaos Scenarios (11) ---
     /// [S1] Scanner SATB convergence, checkpoint survival across lock timeout/errors, and leader failover (#7108, #8494, #8461, #8457, #8618, #8141, #8297, #8888).
@@ -194,7 +198,7 @@ impl ScenarioKind {
         ScenarioKind::SwizzleClogChaos,
     ];
 
-    pub const ENTERPRISE: [ScenarioKind; 19] = [
+    pub const ENTERPRISE: [ScenarioKind; 21] = [
         ScenarioKind::SiteReplication,
         ScenarioKind::BucketReplication,
         ScenarioKind::WormObjectLock,
@@ -214,6 +218,8 @@ impl ScenarioKind {
         ScenarioKind::S3Tables,
         ScenarioKind::CapacityQuota,
         ScenarioKind::OnDemandMigration,
+        ScenarioKind::EncryptedObjectCommit,
+        ScenarioKind::EncryptedLifecycleTransition,
     ];
 
     pub const SCANNER: [ScenarioKind; 11] = [
@@ -247,7 +253,7 @@ impl ScenarioKind {
         ScenarioKind::Ec1Heal,
     ];
 
-    pub const ALL: [ScenarioKind; 48] = [
+    pub const ALL: [ScenarioKind; 50] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -274,6 +280,8 @@ impl ScenarioKind {
         ScenarioKind::S3Tables,
         ScenarioKind::CapacityQuota,
         ScenarioKind::OnDemandMigration,
+        ScenarioKind::EncryptedObjectCommit,
+        ScenarioKind::EncryptedLifecycleTransition,
         ScenarioKind::ScannerCheckpointFailover,
         ScenarioKind::ScannerUsageCensusDurability,
         ScenarioKind::ScannerMrfHealStarvation,
@@ -313,6 +321,8 @@ impl ScenarioKind {
             Self::LifecycleTransition => "lifecycle-transition",
             Self::LifecycleExpiration => "lifecycle-expiration",
             Self::LifecycleTagExpiration => "lifecycle-tag-expiration",
+            Self::EncryptedObjectCommit => "encrypted-object-commit",
+            Self::EncryptedLifecycleTransition => "encrypted-lifecycle-transition",
             Self::PoolExpansion => "pool-expansion",
             Self::PoolDecommission => "pool-decommission",
             Self::PoolRebalance => "pool-rebalance",
@@ -390,6 +400,12 @@ impl ScenarioKind {
             }
             Self::LifecycleExpiration => {
                 "[#5] Virtual-clock current/noncurrent/delete-marker/multipart expiration with WORM lock immunity"
+            }
+            Self::EncryptedObjectCommit => {
+                "SSE-KMS publication, historical version reads and cold-cache decryption after restart"
+            }
+            Self::EncryptedLifecycleTransition => {
+                "Encrypted ILM tier migration across key rotation, KMS outage and crash recovery"
             }
             Self::LifecycleTagExpiration => {
                 "[#6] Tag-based lifecycle AND-filters with TOCTOU generation re-check under concurrent re-tagging"
@@ -703,6 +719,19 @@ async fn run_scenario_async(
                 &mut trace,
             )
             .await;
+        }
+        ScenarioKind::EncryptedObjectCommit => {
+            ops = crate::encrypted_objects::run_encrypted_object_commit_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::EncryptedLifecycleTransition => {
+            ops = crate::encrypted_lifecycle::run(seed, &cluster.probes, &mut trace).await;
         }
         ScenarioKind::LifecycleTagExpiration => {
             ops = run_lifecycle_tag_scenario(seed, cluster.probes.clone(), &mut oracle, &mut trace)

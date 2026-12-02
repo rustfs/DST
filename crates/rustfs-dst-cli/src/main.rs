@@ -99,6 +99,7 @@ fn parse_scenario_token(token: &str) -> Result<Vec<ScenarioKind>, String> {
             ScenarioKind::LifecycleTransition,
             ScenarioKind::LifecycleExpiration,
             ScenarioKind::LifecycleTagExpiration,
+            ScenarioKind::EncryptedLifecycleTransition,
             ScenarioKind::TieringManagement,
             ScenarioKind::TieredRemoteRestore,
         ]),
@@ -119,6 +120,7 @@ fn parse_scenario_token(token: &str) -> Result<Vec<ScenarioKind>, String> {
         ]),
         "security" => Ok(vec![
             ScenarioKind::OidcStsAuth,
+            ScenarioKind::EncryptedObjectCommit,
             ScenarioKind::PostObjectSts,
             ScenarioKind::BucketNotification,
             ScenarioKind::AuditLogging,

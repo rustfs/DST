@@ -15,6 +15,8 @@
 //! Simulated RustFS distributed storage engine and DST scenario library.
 
 pub mod ecstore;
+mod encrypted_lifecycle;
+mod encrypted_objects;
 pub mod enterprise_data;
 pub mod erasure;
 pub mod gaps;

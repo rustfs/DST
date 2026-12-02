@@ -32,6 +32,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod oidc_cache;
+
+const OIDC_ISSUER: &str = "https://idp.rustfs.example";
+const OIDC_AUDIENCE: &str = "rustfs-sts";
+
 // ---------------------------------------------------------------------------
 // Domain #12: OIDC / STS AuthN & AuthZ
 // ---------------------------------------------------------------------------
@@ -90,6 +95,40 @@ impl JwtToken {
     }
 }
 
+// A failed refresh keeps the last successful key set.
+async fn refresh_jwks(
+    net: &SimNetwork,
+    verifier: &str,
+    cache: &mut BTreeMap<String, String>,
+) -> bool {
+    for _ in 0..8 {
+        if let Ok(resp) = net
+            .call(verifier, "idp", RpcFrame::new("jwks.get", Vec::new()))
+            .await
+            && let Ok(keys) = serde_json::from_slice::<BTreeMap<String, String>>(&resp.payload)
+        {
+            *cache = keys;
+            return true;
+        }
+    }
+    false
+}
+
+fn validate(
+    tok: &JwtToken,
+    now_ms: i64,
+    cache: &BTreeMap<String, String>,
+    revoked: &BTreeSet<String>,
+) -> bool {
+    if tok.iss != OIDC_ISSUER || tok.aud != OIDC_AUDIENCE || revoked.contains(&tok.sub) {
+        return false;
+    }
+    if now_ms < tok.nbf_unix_ms || now_ms >= tok.exp_unix_ms {
+        return false;
+    }
+    cache.get(&tok.kid).is_some_and(|key| tok.verify_sig(key))
+}
+
 pub async fn run_oidc_sts_scenario(
     seed: u64,
     probes: ProbeRegistry,
@@ -134,46 +173,12 @@ pub async fn run_oidc_sts_scenario(
 
     let mut jwks_cache: BTreeMap<String, String> = BTreeMap::new();
     let mut revoked_subs: BTreeSet<String> = BTreeSet::new();
-    let expected_iss = "https://idp.rustfs.example";
-    let expected_aud = "rustfs-sts";
+    let expected_iss = OIDC_ISSUER;
+    let expected_aud = OIDC_AUDIENCE;
     let mut ops = 0u64;
 
-    // Fetch initial JWKS into RustFS STS cache (bounded retry over lossy link).
-    async fn refresh_jwks(net: &SimNetwork, cache: &mut BTreeMap<String, String>) -> bool {
-        for _ in 0..8 {
-            if let Ok(resp) = net
-                .call("rustfs", "idp", RpcFrame::new("jwks.get", Vec::new()))
-                .await
-                && let Ok(keys) = serde_json::from_slice::<BTreeMap<String, String>>(&resp.payload)
-            {
-                *cache = keys;
-                return true;
-            }
-        }
-        false
-    }
-
-    assert!(refresh_jwks(&net, &mut jwks_cache).await);
+    assert!(refresh_jwks(&net, "rustfs", &mut jwks_cache).await);
     ops += 1;
-
-    let validate = |tok: &JwtToken,
-                    now_ms: i64,
-                    cache: &BTreeMap<String, String>,
-                    revoked: &BTreeSet<String>|
-     -> bool {
-        if tok.iss != expected_iss || tok.aud != expected_aud {
-            return false;
-        }
-        if revoked.contains(&tok.sub) {
-            return false;
-        }
-        if now_ms < tok.nbf_unix_ms || now_ms >= tok.exp_unix_ms {
-            return false;
-        }
-        cache
-            .get(&tok.kid)
-            .is_some_and(|secret| tok.verify_sig(secret))
-    };
 
     let now = clock.now_unix_ms();
     let valid_v1 = JwtToken::sign(
@@ -247,7 +252,7 @@ pub async fn run_oidc_sts_scenario(
 
     // 2. IdP outage: valid token continues working via JWKS cache!
     net.set_node_down("idp", true);
-    let _ = refresh_jwks(&net, &mut jwks_cache).await; // fails, keeps cached keys
+    let _ = refresh_jwks(&net, "rustfs", &mut jwks_cache).await; // fails, keeps cached keys
     let cache_survived = validate(&valid_v1, now, &jwks_cache, &revoked_subs);
     probes.always(
         "oidc.jwks_cache_survives_idp_outage",
@@ -262,7 +267,7 @@ pub async fn run_oidc_sts_scenario(
         keys.clear();
         keys.insert("kid-2".to_string(), "idp-key-material-v2".to_string());
     }
-    assert!(refresh_jwks(&net, &mut jwks_cache).await);
+    assert!(refresh_jwks(&net, "rustfs", &mut jwks_cache).await);
     let valid_v2 = JwtToken::sign(
         "kid-2",
         "idp-key-material-v2",
@@ -344,6 +349,7 @@ pub async fn run_oidc_sts_scenario(
         );
     }
 
+    ops += oidc_cache::run(&clock, &net, &idp_keys, &carol, &probes, trace, &rng).await;
     trace.push("oidc_sts:jwks_rotation_outage_clock_revocation_verified".to_string());
     ops + 8
 }
