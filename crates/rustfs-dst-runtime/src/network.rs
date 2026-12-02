@@ -23,7 +23,7 @@ use crate::rng::{RngSource, SimRng};
 use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
@@ -38,8 +38,8 @@ pub enum NetError {
     Partitioned { from: NodeId, to: NodeId },
     #[error("packet dropped between {from} and {to}")]
     PacketDropped { from: NodeId, to: NodeId },
-    #[error("reply dropped after remote execution on {to} (indeterminate outcome)")]
-    ReplyDroppedAfterApply { from: NodeId, to: NodeId },
+    #[error("reply lost after remote dispatch to {to} (indeterminate outcome)")]
+    ReplyLost { from: NodeId, to: NodeId },
     #[error("RPC timed out from {from} to {to} after {timeout_ms}ms")]
     Timeout {
         from: NodeId,
@@ -113,14 +113,15 @@ pub struct NetworkTraceEvent {
 struct SimNetworkInner {
     handlers: BTreeMap<NodeId, Arc<dyn RpcHandler>>,
     down_nodes: BTreeSet<NodeId>,
-    links: HashMap<(NodeId, NodeId), LinkFaultProfile>,
+    links: BTreeMap<(NodeId, NodeId), LinkFaultProfile>,
     default_profile: LinkFaultProfile,
     /// Optional per-link bandwidth cap in bytes/sec (virtual transmission delay).
-    link_bandwidth_bps: HashMap<(NodeId, NodeId), u64>,
+    link_bandwidth_bps: BTreeMap<(NodeId, NodeId), u64>,
     /// Cumulative RPC payload bytes sent grouped by RPC method name.
     bytes_by_method: BTreeMap<String, u64>,
     trace: Vec<NetworkTraceEvent>,
     seq: u64,
+    next_request_id: u64,
 }
 
 /// Deterministic in-memory virtual network fabric for RustFS inter-node RPCs.
@@ -146,16 +147,29 @@ impl SimNetwork {
             inner: Arc::new(Mutex::new(SimNetworkInner {
                 handlers: BTreeMap::new(),
                 down_nodes: BTreeSet::new(),
-                links: HashMap::new(),
+                links: BTreeMap::new(),
                 default_profile: LinkFaultProfile::default(),
-                link_bandwidth_bps: HashMap::new(),
+                link_bandwidth_bps: BTreeMap::new(),
                 bytes_by_method: BTreeMap::new(),
                 trace: Vec::new(),
                 seq: 0,
+                next_request_id: 1,
             })),
             clock,
             rng,
         }
+    }
+
+    /// Allocate a deterministic correlation ID shared by every client of this network.
+    pub fn reserve_request_id(&self) -> u64 {
+        let mut inner = self.inner.lock().expect("SimNetwork lock poisoned");
+        let id = inner.next_request_id;
+        inner.next_request_id = id.checked_add(1).expect("request ID overflow");
+        id
+    }
+
+    pub fn clock(&self) -> &SimClock {
+        &self.clock
     }
 
     /// Cap directed link bandwidth in bytes/sec (adds deterministic serialization delay).
@@ -378,12 +392,43 @@ impl Network for SimNetwork {
         if !req_delay.is_zero() {
             self.clock.sleep(req_delay).await;
         }
+        // Yield so concurrent tasks on a single-threaded Tokio runtime genuinely
+        // interleave across RPC transit boundaries deterministically.
+        tokio::task::yield_now().await;
+
+        // Re-check whether `to` crashed or became partitioned while the request
+        // was in transit before dispatching to the remote handler.
+        let (to_down_after_transit, partitioned_after_transit) = {
+            let inner = self.inner.lock().expect("SimNetwork lock poisoned");
+            let to_down_now = inner.down_nodes.contains(to);
+            let partitioned_now = if from == to {
+                false
+            } else {
+                inner
+                    .links
+                    .get(&(from.to_string(), to.to_string()))
+                    .map(|p| p.partitioned)
+                    .unwrap_or(inner.default_profile.partitioned)
+            };
+            (to_down_now, partitioned_now)
+        };
+        if to_down_after_transit {
+            self.record(from, to, &method, "to_down_in_transit");
+            return Err(NetError::NodeDown(to.to_string()));
+        }
+        if partitioned_after_transit {
+            self.record(from, to, &method, "partitioned_in_transit");
+            return Err(NetError::Partitioned {
+                from: from.to_string(),
+                to: to.to_string(),
+            });
+        }
 
         let handler = handler.ok_or_else(|| NetError::UnregisteredNode(to.to_string()))?;
         let response = handler.handle(from, request).await;
 
         // Check return path faults after remote execution.
-        let (return_profile, to_crashed_mid_flight) = {
+        let (return_profile, to_crashed_mid_flight, from_crashed_mid_flight) = {
             let inner = self.inner.lock().expect("SimNetwork lock poisoned");
             let rp = if from == to {
                 LinkFaultProfile::default()
@@ -394,43 +439,65 @@ impl Network for SimNetwork {
                     .cloned()
                     .unwrap_or_else(|| inner.default_profile.clone())
             };
-            (rp, inner.down_nodes.contains(to))
+            (
+                rp,
+                inner.down_nodes.contains(to),
+                inner.down_nodes.contains(from),
+            )
         };
 
-        if to_crashed_mid_flight
+        let reply_lost = to_crashed_mid_flight
+            || from_crashed_mid_flight
             || return_profile.partitioned
             || self.rng.gen_bool(profile.post_apply_reply_drop_prob)
-        {
-            // Only classify as ReplyDroppedAfterApply when the remote handler
-            // actually succeeded (`Ok`). If the handler failed (`Err`), nothing
-            // was applied remotely so reporting ReplyDroppedAfterApply would
-            // falsely mark an unapplied write as indeterminate!
+            || self.rng.gen_bool(return_profile.drop_prob)
+            || self.rng.gen_bool(return_profile.post_apply_reply_drop_prob);
+
+        if reply_lost {
+            // Record ground truth strictly in the diagnostic trace while returning
+            // the same opaque `NetError::ReplyLost` regardless of whether the
+            // remote handler succeeded or failed, so callers cannot peek remotely.
             if response.is_ok() {
                 self.record(from, to, &method, "reply_dropped_after_apply");
-                return Err(NetError::ReplyDroppedAfterApply {
-                    from: from.to_string(),
-                    to: to.to_string(),
-                });
+            } else {
+                self.record(from, to, &method, "handler_err_reply_lost");
             }
-            self.record(from, to, &method, "handler_err_reply_lost");
-            if to_crashed_mid_flight {
-                return Err(NetError::NodeDown(to.to_string()));
-            }
-            if return_profile.partitioned {
-                return Err(NetError::Partitioned {
-                    from: to.to_string(),
-                    to: from.to_string(),
-                });
-            }
-            return Err(NetError::PacketDropped {
-                from: to.to_string(),
-                to: from.to_string(),
+            return Err(NetError::ReplyLost {
+                from: from.to_string(),
+                to: to.to_string(),
             });
         }
 
         let resp_delay = self.sample_delay(&return_profile);
         if !resp_delay.is_zero() {
             self.clock.sleep(resp_delay).await;
+        }
+        tokio::task::yield_now().await;
+
+        // Re-check return path after response transit.
+        let lost_in_return_transit = {
+            let inner = self.inner.lock().expect("SimNetwork lock poisoned");
+            let partitioned_now = if from == to {
+                false
+            } else {
+                inner
+                    .links
+                    .get(&(to.to_string(), from.to_string()))
+                    .map(|p| p.partitioned)
+                    .unwrap_or(inner.default_profile.partitioned)
+            };
+            partitioned_now || inner.down_nodes.contains(from)
+        };
+        if lost_in_return_transit {
+            if response.is_ok() {
+                self.record(from, to, &method, "reply_dropped_after_apply");
+            } else {
+                self.record(from, to, &method, "handler_err_reply_lost");
+            }
+            return Err(NetError::ReplyLost {
+                from: from.to_string(),
+                to: to.to_string(),
+            });
         }
 
         match &response {
@@ -444,6 +511,7 @@ impl Network for SimNetwork {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct FailingHandler;
 
@@ -454,19 +522,144 @@ mod tests {
         }
     }
 
+    struct CountingOkHandler {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl RpcHandler for CountingOkHandler {
+        async fn handle(&self, _from: &str, req: RpcFrame) -> Result<RpcFrame, NetError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(RpcFrame::new(req.method, b"ok".as_slice()))
+        }
+    }
+
     #[tokio::test]
-    async fn handler_error_with_dropped_return_link_is_never_marked_applied() {
+    async fn lost_reply_returns_opaque_error_for_both_ok_and_err_handlers() {
         let clock = SimClock::new();
         let net = SimNetwork::new(clock, SimRng::from_seed(7));
+        let ok_calls = Arc::new(AtomicUsize::new(0));
         net.register("n2", Arc::new(FailingHandler));
+        net.register(
+            "n3",
+            Arc::new(CountingOkHandler {
+                calls: Arc::clone(&ok_calls),
+            }),
+        );
         net.partition_one_way("n2", "n1");
+        net.partition_one_way("n3", "n1");
+
+        let err_res = net
+            .call("n1", "n2", RpcFrame::new("commit", Vec::new()))
+            .await;
+        let ok_res = net
+            .call("n1", "n3", RpcFrame::new("commit", Vec::new()))
+            .await;
+
+        assert_eq!(
+            err_res,
+            Err(NetError::ReplyLost {
+                from: "n1".to_string(),
+                to: "n2".to_string(),
+            })
+        );
+        assert_eq!(
+            ok_res,
+            Err(NetError::ReplyLost {
+                from: "n1".to_string(),
+                to: "n3".to_string(),
+            })
+        );
+        assert_eq!(ok_calls.load(Ordering::SeqCst), 1);
+
+        let trace = net.trace_snapshot();
+        assert_eq!(trace[0].outcome, "handler_err_reply_lost");
+        assert_eq!(trace[1].outcome, "reply_dropped_after_apply");
+    }
+
+    #[tokio::test]
+    async fn request_dropped_if_target_crashes_or_partitions_during_transit() {
+        let clock = SimClock::new();
+        let net = SimNetwork::new(clock.clone(), SimRng::from_seed(11));
+        let calls = Arc::new(AtomicUsize::new(0));
+        net.register(
+            "n2",
+            Arc::new(CountingOkHandler {
+                calls: Arc::clone(&calls),
+            }),
+        );
+        net.set_link_profile(
+            "n1",
+            "n2",
+            LinkFaultProfile {
+                min_delay_ms: 50,
+                max_delay_ms: 50,
+                ..Default::default()
+            },
+        );
+
+        let net_task = net.clone();
+        let h1 = tokio::spawn(async move {
+            net_task
+                .call("n1", "n2", RpcFrame::new("commit", Vec::new()))
+                .await
+        });
+        tokio::task::yield_now().await;
+        net.set_node_down("n2", true);
+        clock.advance(Duration::from_millis(60));
+        assert_eq!(h1.await.unwrap(), Err(NetError::NodeDown("n2".to_string())));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        net.set_node_down("n2", false);
+        let net_task2 = net.clone();
+        let h2 = tokio::spawn(async move {
+            net_task2
+                .call("n1", "n2", RpcFrame::new("commit", Vec::new()))
+                .await
+        });
+        tokio::task::yield_now().await;
+        net.partition_one_way("n1", "n2");
+        clock.advance(Duration::from_millis(60));
+        assert_eq!(
+            h2.await.unwrap(),
+            Err(NetError::Partitioned {
+                from: "n1".to_string(),
+                to: "n2".to_string(),
+            })
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn return_link_drop_prob_drops_replies_after_dispatch() {
+        let clock = SimClock::new();
+        let net = SimNetwork::new(clock, SimRng::from_seed(19));
+        let calls = Arc::new(AtomicUsize::new(0));
+        net.register(
+            "n2",
+            Arc::new(CountingOkHandler {
+                calls: Arc::clone(&calls),
+            }),
+        );
+        net.set_link_profile(
+            "n2",
+            "n1",
+            LinkFaultProfile {
+                drop_prob: 1.0,
+                ..Default::default()
+            },
+        );
 
         let res = net
             .call("n1", "n2", RpcFrame::new("commit", Vec::new()))
             .await;
-        assert!(
-            !matches!(res, Err(NetError::ReplyDroppedAfterApply { .. })),
-            "unapplied handler error falsely reported as ReplyDroppedAfterApply: {res:?}"
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            res,
+            Err(NetError::ReplyLost {
+                from: "n1".to_string(),
+                to: "n2".to_string(),
+            })
         );
     }
 

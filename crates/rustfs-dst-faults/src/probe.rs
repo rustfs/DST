@@ -103,18 +103,68 @@ impl ProbeRegistry {
         }
     }
 
+    /// Create a registry writing Antithesis JSONL events to an explicit file path.
+    pub fn with_antithesis_file(path: PathBuf) -> Self {
+        Self {
+            stats: Arc::new(Mutex::new(BTreeMap::new())),
+            antithesis_file: Some(path),
+        }
+    }
+
+    fn antithesis_kind(kind: AssertionKind) -> (&'static str, bool) {
+        match kind {
+            AssertionKind::Always => ("always", true),
+            AssertionKind::Sometimes => ("sometimes", true),
+            AssertionKind::Reachable => ("reachability", true),
+            AssertionKind::Unreachable => ("reachability", false),
+        }
+    }
+
     /// Emit the Antithesis lifecycle `setup_complete` event when running under Antithesis.
+    /// Should be called ONCE per process/campaign run after initialization finishes.
     pub fn emit_setup_complete(&self, details: Value) {
         let Some(path) = &self.antithesis_file else {
             return;
         };
         let payload = serde_json::json!({
-            "antithesis_sdk": {
-                "status": "setup_complete",
+            "antithesis_setup": {
+                "status": "complete",
                 "details": details,
             }
         });
         self.append_jsonl(path, &payload);
+    }
+
+    /// Pre-register a `Sometimes` or `Reachable` probe with `pass_count: 0` so
+    /// [`ProbeRegistry::unhit_must_hit`] detects unexercised branches and
+    /// Antithesis receives a `hit: false` catalog entry up front.
+    pub fn register_must_hit(&self, id: &str, kind: AssertionKind) {
+        {
+            let mut map = self.stats.lock().expect("ProbeRegistry lock poisoned");
+            map.entry(id.to_string()).or_insert_with(|| ProbeStats {
+                id: id.to_string(),
+                kind,
+                pass_count: 0,
+                fail_count: 0,
+            });
+        }
+
+        if let Some(path) = &self.antithesis_file {
+            let (assert_type, must_hit) = Self::antithesis_kind(kind);
+            let details = serde_json::json!({});
+            let event = AntithesisEvent {
+                antithesis_assert: AntithesisAssertBody {
+                    id,
+                    message: id,
+                    assert_type,
+                    must_hit,
+                    condition: false,
+                    hit: false,
+                    details: &details,
+                },
+            };
+            self.append_jsonl(path, &event);
+        }
     }
 
     /// Assert that `condition` is ALWAYS true at this point.
@@ -154,12 +204,7 @@ impl ProbeRegistry {
         }
 
         if let Some(path) = &self.antithesis_file {
-            let (assert_type, must_hit) = match kind {
-                AssertionKind::Always => ("always", true),
-                AssertionKind::Sometimes => ("sometimes", true),
-                AssertionKind::Reachable => ("reachability", true),
-                AssertionKind::Unreachable => ("always", false),
-            };
+            let (assert_type, must_hit) = Self::antithesis_kind(kind);
             let event = AntithesisEvent {
                 antithesis_assert: AntithesisAssertBody {
                     id,
@@ -255,5 +300,63 @@ mod tests {
         reg.always("linearizable_read", false, serde_json::json!({"key": "k2"}));
         assert_eq!(reg.violations().len(), 1);
         assert_eq!(reg.violations()[0].id, "linearizable_read");
+    }
+
+    #[test]
+    fn unhit_must_hit_tracks_registered_probes_until_passed() {
+        let reg = ProbeRegistry::new();
+        reg.register_must_hit("ecstore.bitrot_reconstructed", AssertionKind::Sometimes);
+        reg.register_must_hit("ecstore.stale_fence_rejected", AssertionKind::Reachable);
+
+        let unhit_ids: Vec<String> = reg.unhit_must_hit().into_iter().map(|s| s.id).collect();
+        assert_eq!(
+            unhit_ids,
+            vec![
+                "ecstore.bitrot_reconstructed".to_string(),
+                "ecstore.stale_fence_rejected".to_string(),
+            ]
+        );
+
+        // Evaluating a `sometimes` probe with `false` leaves it unhit.
+        reg.sometimes("ecstore.bitrot_reconstructed", false, serde_json::json!({}));
+        assert_eq!(reg.unhit_must_hit().len(), 2);
+
+        // Passing the `sometimes` probe clears it while `reachable` remains unhit.
+        reg.sometimes("ecstore.bitrot_reconstructed", true, serde_json::json!({}));
+        let remaining: Vec<String> = reg.unhit_must_hit().into_iter().map(|s| s.id).collect();
+        assert_eq!(remaining, vec!["ecstore.stale_fence_rejected".to_string()]);
+
+        // Reaching the second probe clears `unhit_must_hit()` completely.
+        reg.reachable("ecstore.stale_fence_rejected", serde_json::json!({}));
+        assert!(reg.unhit_must_hit().is_empty());
+    }
+
+    #[test]
+    fn antithesis_jsonl_emits_spec_compliant_setup_catalog_and_unreachable() {
+        let path = std::env::temp_dir().join(format!(
+            "rustfs-dst-probe-test-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let reg = ProbeRegistry::with_antithesis_file(path.clone());
+        reg.emit_setup_complete(serde_json::json!({"topology": "4x4"}));
+        reg.register_must_hit("ecstore.bitrot", AssertionKind::Sometimes);
+        reg.unreachable("ecstore.impossible", serde_json::json!({}));
+
+        let content = std::fs::read_to_string(&path).expect("read jsonl");
+        let _ = std::fs::remove_file(&path);
+        let lines: Vec<Value> = content
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid json line"))
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["antithesis_setup"]["status"], "complete");
+        assert_eq!(lines[1]["antithesis_assert"]["id"], "ecstore.bitrot");
+        assert_eq!(lines[1]["antithesis_assert"]["hit"], false);
+        assert_eq!(lines[1]["antithesis_assert"]["assert_type"], "sometimes");
+        assert_eq!(lines[1]["antithesis_assert"]["must_hit"], true);
+        assert_eq!(lines[2]["antithesis_assert"]["assert_type"], "reachability");
+        assert_eq!(lines[2]["antithesis_assert"]["must_hit"], false);
     }
 }

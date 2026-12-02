@@ -167,7 +167,7 @@ impl SiteNode {
                 .write_file("site-repl/state.json", bytes::Bytes::from(snap))
                 .await;
             let _ = self.disk.fsync_file("site-repl/state.json").await;
-            let _ = self.disk.fsync_dir("site-repl").await;
+            let _ = crate::ecstore::fsync_dir_chain(&self.disk, "site-repl").await;
         }
         changed
     }

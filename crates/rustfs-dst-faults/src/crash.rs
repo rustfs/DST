@@ -72,10 +72,12 @@ impl CrashPoint {
     ];
 }
 
+type ArmedEntry = (CrashPoint, String, Option<(String, usize)>);
+
 /// Keyed crash-point registry shared by a simulated cluster.
 #[derive(Clone, Debug, Default)]
 pub struct CrashRegistry {
-    armed: Arc<Mutex<BTreeSet<(CrashPoint, String)>>>,
+    armed: Arc<Mutex<BTreeSet<ArmedEntry>>>,
 }
 
 impl CrashRegistry {
@@ -83,21 +85,67 @@ impl CrashRegistry {
         Self::default()
     }
 
-    /// Arm a one-shot crash at `(point, key)`.
+    /// Arm a one-shot crash at `(point, key)` on the first matching drive.
     pub fn arm(&self, point: CrashPoint, key: impl Into<String>) {
         let mut guard = self.armed.lock().expect("CrashRegistry lock poisoned");
-        guard.insert((point, key.into()));
+        guard.insert((point, key.into(), None));
     }
 
-    /// Check and consume an armed crash point for `(point, key)`.
+    /// Arm a one-shot crash at `(point, key)` specifically targeting `(node_id, drive_idx)`.
+    pub fn arm_on_drive(
+        &self,
+        point: CrashPoint,
+        key: impl Into<String>,
+        node_id: impl Into<String>,
+        drive_idx: usize,
+    ) {
+        let mut guard = self.armed.lock().expect("CrashRegistry lock poisoned");
+        guard.insert((point, key.into(), Some((node_id.into(), drive_idx))));
+    }
+
+    /// Check and consume a wildcard armed crash point for `(point, key)`.
     pub fn take_if_armed(&self, point: CrashPoint, key: &str) -> bool {
         let mut guard = self.armed.lock().expect("CrashRegistry lock poisoned");
-        guard.remove(&(point, key.to_string()))
+        guard.remove(&(point, key.to_string(), None))
+    }
+
+    /// Check and consume an armed crash point matching either the specific
+    /// `(node_id, drive_idx)` or a wildcard arm for `(point, key)`.
+    pub fn take_if_armed_on_drive(
+        &self,
+        point: CrashPoint,
+        key: &str,
+        node_id: &str,
+        drive_idx: usize,
+    ) -> bool {
+        let mut guard = self.armed.lock().expect("CrashRegistry lock poisoned");
+        guard.remove(&(
+            point,
+            key.to_string(),
+            Some((node_id.to_string(), drive_idx)),
+        )) || guard.remove(&(point, key.to_string(), None))
     }
 
     /// Disarm all crash points.
     pub fn clear(&self) {
         let mut guard = self.armed.lock().expect("CrashRegistry lock poisoned");
         guard.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drive_specific_crash_arm_targets_only_selected_drive() {
+        let reg = CrashRegistry::new();
+        reg.arm_on_drive(CrashPoint::RenameAfterMetaCommit, "bkt/k", "n3", 2);
+
+        assert!(!reg.take_if_armed_on_drive(CrashPoint::RenameAfterMetaCommit, "bkt/k", "n1", 0));
+        assert!(!reg.take_if_armed_on_drive(CrashPoint::RenameAfterMetaCommit, "bkt/k", "n3", 1));
+        assert!(reg.take_if_armed_on_drive(CrashPoint::RenameAfterMetaCommit, "bkt/k", "n3", 2));
+        // One-shot: second call on the same drive does not fire again.
+        assert!(!reg.take_if_armed_on_drive(CrashPoint::RenameAfterMetaCommit, "bkt/k", "n3", 2));
     }
 }

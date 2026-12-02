@@ -61,6 +61,10 @@ struct MultiPoolCluster {
     /// across all pools (models RustFS's cross-pool namespace & delete barrier).
     global_gen: BTreeMap<String, u64>,
     global_deleted: BTreeSet<String>,
+    /// Deduplicated logical object byte sizes across all pools for quota enforcement
+    /// (ensures transient dual-copy windows during movement never double-charge quota).
+    logical_sizes: BTreeMap<String, u64>,
+    quota_limit_bytes: Option<u64>,
     probes: ProbeRegistry,
 }
 
@@ -104,8 +108,18 @@ impl MultiPoolCluster {
             pools,
             global_gen: BTreeMap::new(),
             global_deleted: BTreeSet::new(),
+            logical_sizes: BTreeMap::new(),
+            quota_limit_bytes: None,
             probes,
         }
+    }
+
+    fn set_quota_limit_bytes(&mut self, limit: Option<u64>) {
+        self.quota_limit_bytes = limit;
+    }
+
+    fn logical_used_bytes(&self) -> u64 {
+        self.logical_sizes.values().sum()
     }
 
     fn expand_pool(&mut self) -> usize {
@@ -160,6 +174,14 @@ impl MultiPoolCluster {
                 .ok_or_else(|| StoreError::Internal("no active pool available".to_string()))?,
         };
         let full = format!("{bucket}/{key}");
+        if let Some(limit) = self.quota_limit_bytes {
+            let old_size = self.logical_sizes.get(&full).copied().unwrap_or(0);
+            let projected =
+                self.logical_used_bytes().saturating_sub(old_size) + payload.len() as u64;
+            if projected > limit {
+                return Err(StoreError::PreconditionFailed);
+            }
+        }
         let via = self.topology.node_ids()[0].clone();
         self.pools[pool_id]
             .cluster
@@ -169,6 +191,8 @@ impl MultiPoolCluster {
         let next_gen = self.global_gen.get(&full).copied().unwrap_or(0) + 1;
         self.global_gen.insert(full.clone(), next_gen);
         self.global_deleted.remove(&full);
+        self.logical_sizes
+            .insert(full.clone(), payload.len() as u64);
         self.pools[pool_id].hosted_keys.insert(full.clone());
         if let Some(tag) = worm {
             self.pools[pool_id].worm_tags.insert(full.clone(), tag);
@@ -186,6 +210,16 @@ impl MultiPoolCluster {
 
     async fn delete_object(&mut self, bucket: &str, key: &str) -> Result<u64, StoreError> {
         let full = format!("{bucket}/{key}");
+        // Enforce WORM COMPLIANCE / LegalHold protection across all active/decommissioning pools.
+        let worm_protected = self.pools.iter().any(|p| {
+            p.state != PoolState::Decommissioned
+                && p.worm_tags
+                    .get(&full)
+                    .is_some_and(|t| t.legal_hold || t.compliance_until_epoch.is_some())
+        });
+        if worm_protected {
+            return Err(StoreError::PreconditionFailed);
+        }
         let via = self.topology.node_ids()[0].clone();
         for p in &mut self.pools {
             if p.hosted_keys.remove(&full) {
@@ -195,7 +229,8 @@ impl MultiPoolCluster {
         }
         let next_gen = self.global_gen.get(&full).copied().unwrap_or(0) + 1;
         self.global_gen.insert(full.clone(), next_gen);
-        self.global_deleted.insert(full);
+        self.global_deleted.insert(full.clone());
+        self.logical_sizes.remove(&full);
         Ok(next_gen)
     }
 
@@ -840,7 +875,6 @@ async fn run_expansion_movement_all_features(
     let mut expected_sha: BTreeMap<String, String> = BTreeMap::new();
     let mut deleted_keys: BTreeSet<String> = BTreeSet::new();
     let mut tags_by_key: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    let quota_limit_bytes: u64 = 128 * 1024;
     let mut ops = 0u64;
 
     // Phase 1: Seed diverse multi-domain baseline objects on single-pool Pool 0 (5 GiB/drive):
@@ -892,6 +926,9 @@ async fn run_expansion_movement_all_features(
     let mp_full = format!("{bucket}/mp-base");
     let mp_gen = cluster.global_gen.get(&mp_full).copied().unwrap_or(0) + 1;
     cluster.global_gen.insert(mp_full.clone(), mp_gen);
+    cluster
+        .logical_sizes
+        .insert(mp_full.clone(), mp_concat.len() as u64);
     cluster.pools[0].hosted_keys.insert(mp_full);
     expected_sha.insert("mp-base".to_string(), sha256_hex(&mp_concat));
     seeded_gens.push(("mp-base".to_string(), mp_gen));
@@ -935,6 +972,12 @@ async fn run_expansion_movement_all_features(
         seeded_gens.push((k.to_string(), g));
         ops += 1;
     }
+
+    // Configure a tight logical bucket quota (current working set + headroom for
+    // live post-expansion writes, strictly below what double-charging or an
+    // oversized write would require).
+    let quota_limit_bytes = cluster.logical_used_bytes() + (seeded_gens.len() as u64 + 1) * 512;
+    cluster.set_quota_limit_bytes(Some(quota_limit_bytes));
 
     // Phase 2: Live expand Pool 1 (`3x2 -> 6x2` or `4x4 -> 8x4`).
     let pool1 = cluster.expand_pool();
@@ -1024,20 +1067,29 @@ async fn run_expansion_movement_all_features(
             }
         }
 
-        // Concurrent Feature D: Attempt illegal WORM delete during movement -> MUST be rejected!
+        // Concurrent Feature D: Actually attempt an illegal WORM `delete_object` during
+        // movement -> MUST return PreconditionFailed and preserve the WORM object intact!
         if step == 3 {
-            let full_worm = format!("{bucket}/worm-compliance-0");
-            let worm_active = cluster.pools.iter().any(|p| {
-                p.worm_tags
-                    .get(&full_worm)
-                    .is_some_and(|t| t.legal_hold || t.compliance_until_epoch.is_some())
-            });
+            let worm_del_res = cluster.delete_object(bucket, "worm-compliance-0").await;
+            let worm_still_readable = cluster
+                .get_object(bucket, "worm-compliance-0")
+                .await
+                .is_ok_and(|(_, bytes)| sha256_hex(&bytes) == expected_sha["worm-compliance-0"]);
+            let worm_rejected_ok =
+                matches!(worm_del_res, Err(StoreError::PreconditionFailed)) && worm_still_readable;
             probes.always(
                 "composite.worm_delete_rejected_during_movement",
-                worm_active,
-                json!({"step": step}),
+                worm_rejected_ok,
+                json!({"step": step, "delete_outcome": format!("{worm_del_res:?}")}),
             );
-            ops += 1;
+            if !worm_rejected_ok {
+                oracle.record_violation(
+                    tag_prefix,
+                    "worm-compliance-0",
+                    "forbidden WORM delete succeeded during pool movement",
+                );
+            }
+            ops += 2;
         }
 
         // Background Data Movement Step:
@@ -1059,20 +1111,45 @@ async fn run_expansion_movement_all_features(
             ops += 1;
         }
 
-        // Concurrent Feature E: Logical bucket quota accounting check (deduplicating keys across
-        // pools so transient dual-copy windows never trigger false 503 QuotaExceeded!).
-        let unique_live_keys: BTreeSet<&String> = cluster
-            .pools
-            .iter()
-            .filter(|p| p.state != PoolState::Decommissioned)
-            .flat_map(|p| p.hosted_keys.iter())
-            .collect();
-        let logical_usage_estimate = (unique_live_keys.len() as u64) * 1024;
+        // Concurrent Feature E: Tight logical bucket quota boundary enforcement.
+        // Normal live writes succeed (never double-charged during cross-pool moves), while
+        // an explicit over-quota write at step 4 MUST be rejected without mutating state!
+        let logical_used = cluster.logical_used_bytes();
         probes.always(
             "composite.quota_accounting_never_double_charges_inflight_move",
-            logical_usage_estimate <= quota_limit_bytes,
-            json!({"logical_keys": unique_live_keys.len()}),
+            logical_used <= quota_limit_bytes,
+            json!({"logical_used": logical_used, "quota_limit": quota_limit_bytes}),
         );
+        if step == 4 {
+            let remaining = quota_limit_bytes.saturating_sub(logical_used);
+            let oversized = rand_bytes(&rng, (remaining + 512) as usize);
+            let overflow_res = cluster
+                .put_object(bucket, "quota-overflow-key", &oversized, None, None)
+                .await;
+            let overflow_absent = cluster
+                .get_object(bucket, "quota-overflow-key")
+                .await
+                .is_err();
+            let over_quota_rejected =
+                matches!(overflow_res, Err(StoreError::PreconditionFailed)) && overflow_absent;
+            probes.always(
+                "composite.over_quota_write_rejected_at_boundary",
+                over_quota_rejected,
+                json!({
+                    "logical_used": logical_used,
+                    "attempt_bytes": oversized.len(),
+                    "quota_limit": quota_limit_bytes,
+                }),
+            );
+            if !over_quota_rejected {
+                oracle.record_violation(
+                    tag_prefix,
+                    "quota-overflow-key",
+                    "over-quota write was not rejected during pool movement",
+                );
+            }
+            ops += 2;
+        }
     }
 
     if mode == MovementMode::DecommissionPool0 {

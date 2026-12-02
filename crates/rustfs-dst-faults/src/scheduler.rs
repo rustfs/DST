@@ -49,6 +49,8 @@ pub enum FaultAction {
     DriveOffline { node: String, drive_idx: usize },
     /// Bring a single drive back online.
     DriveOnline { node: String, drive_idx: usize },
+    /// Inject silent bitrot on a live shard stored on `(node, drive_idx)`.
+    BitrotDrive { node: String, drive_idx: usize },
     /// Inject a wall-clock skew jump on a node.
     ClockSkew { node: String, skew_ms: i64 },
     /// Inject silent bitrot on a shard stored on `(node, drive_idx)`.
@@ -171,7 +173,7 @@ impl SwizzleClogScheduler {
         if n < 2 {
             return FaultAction::HealAll;
         }
-        match self.rng.gen_range_usize(8) {
+        match self.rng.gen_range_usize(10) {
             0 => {
                 let split = (n / 2).max(1);
                 let mut indices: Vec<usize> = (0..n).collect();
@@ -241,6 +243,22 @@ impl SwizzleClogScheduler {
                     drive_idx,
                 }
             }
+            7 => {
+                let node_idx = self.rng.gen_range_usize(n);
+                let drive_idx = self.rng.gen_range_usize(self.drives_per_node.max(1));
+                FaultAction::DriveOnline {
+                    node: self.nodes[node_idx].clone(),
+                    drive_idx,
+                }
+            }
+            8 => {
+                let node_idx = self.rng.gen_range_usize(n);
+                let drive_idx = self.rng.gen_range_usize(self.drives_per_node.max(1));
+                FaultAction::BitrotDrive {
+                    node: self.nodes[node_idx].clone(),
+                    drive_idx,
+                }
+            }
             _ => {
                 let node_idx = self.rng.gen_range_usize(n);
                 let sign = if self.rng.gen_bool(0.5) { 1i64 } else { -1i64 };
@@ -251,5 +269,28 @@ impl SwizzleClogScheduler {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scheduler_emits_drive_online_and_bitrot_actions_deterministically() {
+        let nodes = vec!["n1".into(), "n2".into(), "n3".into(), "n4".into()];
+        let s1 = SwizzleClogScheduler::new(nodes.clone(), 4, SimRng::from_seed(2026));
+        let s2 = SwizzleClogScheduler::new(nodes, 4, SimRng::from_seed(2026));
+        let p1 = s1.generate_plan(60);
+        let p2 = s2.generate_plan(60);
+        assert_eq!(p1, p2);
+        assert!(
+            p1.iter()
+                .any(|a| matches!(a, FaultAction::DriveOnline { .. }))
+        );
+        assert!(
+            p1.iter()
+                .any(|a| matches!(a, FaultAction::BitrotDrive { .. }))
+        );
     }
 }

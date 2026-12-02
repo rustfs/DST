@@ -21,6 +21,7 @@
 
 use crate::ecstore::{
     ConditionalRead, InlineObjectMeta, PutConditions, SimCluster, StoreError, conditional_read,
+    fsync_dir_chain,
 };
 use crate::erasure::{decode_data, range_http_status, read_range};
 use crate::oracle::ConsistencyOracle;
@@ -519,9 +520,9 @@ async fn seal_format(disk: &SimDiskIo, deployment_id: &str, crash_before_rename:
     disk.fsync_file(".rustfs.sys/format.json.tmp")
         .await
         .expect("fsync format tmp");
-    disk.fsync_dir(".rustfs.sys")
+    fsync_dir_chain(disk, ".rustfs.sys")
         .await
-        .expect("fsync format dir");
+        .expect("fsync format directory and its parent");
     if crash_before_rename {
         disk.crash_and_reboot();
         if disk.read_file(".rustfs.sys/format.json").await.is_ok() {
@@ -625,7 +626,9 @@ pub async fn run_format_bootstrap_scenario(
     peer.fsync_file(".rustfs.sys/pool.meta")
         .await
         .expect("fsync pool");
-    peer.fsync_dir(".rustfs.sys").await.expect("fsync peer dir");
+    fsync_dir_chain(&peer, ".rustfs.sys")
+        .await
+        .expect("fsync peer dir");
     let rejoining = SimDiskIo::new("boot-rejoin", rng.fork("rejoin"));
     rejoining
         .create_dir_all(".rustfs.sys")
@@ -642,8 +645,7 @@ pub async fn run_format_bootstrap_scenario(
         .fsync_file(".rustfs.sys/pool.meta")
         .await
         .expect("fsync rejoin pool");
-    rejoining
-        .fsync_dir(".rustfs.sys")
+    fsync_dir_chain(&rejoining, ".rustfs.sys")
         .await
         .expect("fsync rejoin dir");
     rejoining.crash_and_reboot();

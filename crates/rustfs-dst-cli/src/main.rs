@@ -76,6 +76,13 @@ enum Command {
     ListScenarios,
 }
 
+fn coverage_applies(id: &str, scenarios: &[ScenarioKind]) -> bool {
+    ScenarioKind::STORAGE_COVERAGE
+        .iter()
+        .find(|(_, probe_id, _)| *probe_id == id)
+        .is_none_or(|(owner, _, _)| scenarios.contains(owner))
+}
+
 fn parse_scenario_token(token: &str) -> Result<Vec<ScenarioKind>, String> {
     match token.trim().to_ascii_lowercase().as_str() {
         "all" => Ok(ScenarioKind::ALL.to_vec()),
@@ -199,6 +206,12 @@ fn main() -> ExitCode {
             topology,
             seed,
         } => {
+            ProbeRegistry::new().emit_setup_complete(serde_json::json!({
+                "mode": "repro",
+                "scenario": scenario.slug(),
+                "topology": topology.to_string(),
+                "seed": seed,
+            }));
             let report = run_case(scenario, topology, seed, run_scenario);
             println!(
                 "{}",
@@ -211,6 +224,11 @@ fn main() -> ExitCode {
             }
         }
         Command::VerifyDeterminism { topology, seed } => {
+            ProbeRegistry::new().emit_setup_complete(serde_json::json!({
+                "mode": "verify-determinism",
+                "topology": topology.to_string(),
+                "seed": seed,
+            }));
             let mut ok = true;
             for scenario in ScenarioKind::ALL {
                 let r1 = run_case(scenario, topology, seed, run_scenario);
@@ -274,6 +292,14 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             };
 
+            ProbeRegistry::new().emit_setup_complete(serde_json::json!({
+                "mode": "run",
+                "topology": topology.to_string(),
+                "scenarios": scenarios.iter().map(|s| s.slug()).collect::<Vec<_>>(),
+                "start_seed": range.start(),
+                "seeds": seeds,
+            }));
+
             let reports: Vec<_> = (0..total_runs)
                 .into_par_iter()
                 .map(|index| {
@@ -295,7 +321,11 @@ fn main() -> ExitCode {
             }
 
             let unhit = if seeds >= 5 {
-                aggregate_probes.unhit_must_hit()
+                aggregate_probes
+                    .unhit_must_hit()
+                    .into_iter()
+                    .filter(|probe| coverage_applies(&probe.id, &scenarios))
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -373,6 +403,21 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_campaign_gates_its_own_storage_coverage() {
+        let fence = "ecstore.stale_fence_rejected";
+        assert!(!coverage_applies(fence, &[ScenarioKind::SiteReplication]));
+        assert!(coverage_applies(
+            fence,
+            &[ScenarioKind::DistributedLockSkew]
+        ));
+        assert!(coverage_applies(fence, &ScenarioKind::ALL));
+        assert!(coverage_applies(
+            "other.sometimes",
+            &[ScenarioKind::SiteReplication]
+        ));
+    }
 
     #[test]
     fn rejects_empty_or_overflowing_campaigns_and_accepts_the_final_seed() {

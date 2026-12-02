@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Integration test suite proving determinism and invariant preservation across
-//! all RustFS DST scenarios (7 core + 19 enterprise + 7 scanner chaos + 4 composite/hot-reload + 7 gap)
+//! all RustFS DST scenarios (7 core + 19 enterprise + 11 scanner + 4 composite/hot-reload + 7 gap)
 //! and official topologies (`4x4`, `3x2`, `4x2`). Gap scenarios are also run on
 //! `1x1`, `1x4`, and `3x1`. Historical scenarios are not campaign-tested on those
 //! topologies; several of them index a second node.

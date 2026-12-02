@@ -175,15 +175,16 @@ pub async fn run_oidc_sts_scenario(
             .is_some_and(|secret| tok.verify_sig(secret))
     };
 
-    let now = clock.now_unix_ms();
+    let rustfs_clock = clock.for_node("rustfs");
+    let t0 = rustfs_clock.now_unix_ms();
     let valid_v1 = JwtToken::sign(
         "kid-1",
         "idp-key-material-v1",
         expected_iss,
         expected_aud,
         "alice",
-        now - 1_000,
-        now + 60_000,
+        t0 - 1_000,
+        t0 + 60_000,
         "readwrite",
     );
     let forged = JwtToken::sign(
@@ -192,8 +193,8 @@ pub async fn run_oidc_sts_scenario(
         expected_iss,
         expected_aud,
         "admin",
-        now - 1_000,
-        now + 60_000,
+        t0 - 1_000,
+        t0 + 60_000,
         "admin",
     );
     let wrong_aud = JwtToken::sign(
@@ -202,8 +203,8 @@ pub async fn run_oidc_sts_scenario(
         expected_iss,
         "other-service",
         "alice",
-        now - 1_000,
-        now + 60_000,
+        t0 - 1_000,
+        t0 + 60_000,
         "readwrite",
     );
     let expired = JwtToken::sign(
@@ -212,8 +213,8 @@ pub async fn run_oidc_sts_scenario(
         expected_iss,
         expected_aud,
         "alice",
-        now - 120_000,
-        now - 1_000,
+        t0 - 120_000,
+        t0 - 1_000,
         "readwrite",
     );
     let not_yet_valid = JwtToken::sign(
@@ -222,16 +223,17 @@ pub async fn run_oidc_sts_scenario(
         expected_iss,
         expected_aud,
         "alice",
-        now + 30_000,
-        now + 90_000,
+        t0 + 30_000,
+        t0 + 90_000,
         "readwrite",
     );
 
-    // 1. Fail-closed checks on all invalid tokens.
-    let invalid_all_rejected = !validate(&forged, now, &jwks_cache, &revoked_subs)
-        && !validate(&wrong_aud, now, &jwks_cache, &revoked_subs)
-        && !validate(&expired, now, &jwks_cache, &revoked_subs)
-        && !validate(&not_yet_valid, now, &jwks_cache, &revoked_subs);
+    // 1. Fail-closed checks on all invalid tokens at t0.
+    let now_t0 = rustfs_clock.now_unix_ms();
+    let invalid_all_rejected = !validate(&forged, now_t0, &jwks_cache, &revoked_subs)
+        && !validate(&wrong_aud, now_t0, &jwks_cache, &revoked_subs)
+        && !validate(&expired, now_t0, &jwks_cache, &revoked_subs)
+        && !validate(&not_yet_valid, now_t0, &jwks_cache, &revoked_subs);
     probes.always(
         "oidc.invalid_forged_expired_tokens_fail_closed",
         invalid_all_rejected,
@@ -245,15 +247,91 @@ pub async fn run_oidc_sts_scenario(
         );
     }
 
-    // 2. IdP outage: valid token continues working via JWKS cache!
+    // 1b. Exercise real `SimClock` skew & time advancement across `nbf` and `exp` boundaries!
+    // Backward clock skew (-5s) keeps `not_yet_valid` rejected; advancing virtual clock +30s
+    // crosses `nbf` so it becomes accepted, while +35s forward skew triggers `exp` rejection
+    // on `valid_v1` and clearing skew restores acceptance until true `exp` at t0 + 60s.
+    clock.set_node_skew_ms("rustfs", -5_000);
+    let nbf_rejected_skewed_back = !validate(
+        &not_yet_valid,
+        rustfs_clock.now_unix_ms(),
+        &jwks_cache,
+        &revoked_subs,
+    );
+    clock.clear_faults();
+    clock.advance(Duration::from_secs(30)); // t0 + 30s == nbf
+    let nbf_accepted_at_boundary = validate(
+        &not_yet_valid,
+        rustfs_clock.now_unix_ms(),
+        &jwks_cache,
+        &revoked_subs,
+    );
+    clock.set_node_skew_ms("rustfs", 35_000); // effective t0 + 65s > valid_v1.exp
+    let exp_rejected_under_forward_skew = !validate(
+        &valid_v1,
+        rustfs_clock.now_unix_ms(),
+        &jwks_cache,
+        &revoked_subs,
+    );
+    clock.clear_faults();
+    let restored_before_true_exp = validate(
+        &valid_v1,
+        rustfs_clock.now_unix_ms(),
+        &jwks_cache,
+        &revoked_subs,
+    );
+
+    // 2. IdP outage at t0 + 30s: valid token continues working via JWKS cache!
     net.set_node_down("idp", true);
     let _ = refresh_jwks(&net, &mut jwks_cache).await; // fails, keeps cached keys
-    let cache_survived = validate(&valid_v1, now, &jwks_cache, &revoked_subs);
+    let cache_survived = validate(
+        &valid_v1,
+        rustfs_clock.now_unix_ms(),
+        &jwks_cache,
+        &revoked_subs,
+    );
     probes.always(
         "oidc.jwks_cache_survives_idp_outage",
         cache_survived,
         json!({}),
     );
+
+    // Advance true time +30s to exact `valid_v1.exp` (t0 + 60s) -> `valid_v1` MUST expire
+    // while `not_yet_valid` (exp = t0 + 90s) remains valid!
+    clock.advance(Duration::from_secs(30));
+    let exp_rejected_at_true_boundary = !validate(
+        &valid_v1,
+        rustfs_clock.now_unix_ms(),
+        &jwks_cache,
+        &revoked_subs,
+    ) && validate(
+        &not_yet_valid,
+        rustfs_clock.now_unix_ms(),
+        &jwks_cache,
+        &revoked_subs,
+    );
+    let clock_boundaries_ok = nbf_rejected_skewed_back
+        && nbf_accepted_at_boundary
+        && exp_rejected_under_forward_skew
+        && restored_before_true_exp
+        && exp_rejected_at_true_boundary;
+    probes.always(
+        "oidc.sim_clock_nbf_and_exp_boundaries_enforced",
+        clock_boundaries_ok,
+        json!({
+            "nbf_rejected_skewed_back": nbf_rejected_skewed_back,
+            "nbf_accepted_at_boundary": nbf_accepted_at_boundary,
+            "exp_rejected_under_forward_skew": exp_rejected_under_forward_skew,
+            "exp_rejected_at_true_boundary": exp_rejected_at_true_boundary,
+        }),
+    );
+    if !clock_boundaries_ok {
+        oracle.record_violation(
+            "oidc_clock_boundaries",
+            "sts",
+            "nbf/exp clock boundary validation failed under SimClock advancement/skew",
+        );
+    }
 
     // 3. IdP recovers & rotates key (`kid-1` retired -> `kid-2` active).
     net.set_node_down("idp", false);
@@ -263,18 +341,19 @@ pub async fn run_oidc_sts_scenario(
         keys.insert("kid-2".to_string(), "idp-key-material-v2".to_string());
     }
     assert!(refresh_jwks(&net, &mut jwks_cache).await);
+    let now_rot = rustfs_clock.now_unix_ms();
     let valid_v2 = JwtToken::sign(
         "kid-2",
         "idp-key-material-v2",
         expected_iss,
         expected_aud,
         "bob",
-        now - 1_000,
-        now + 60_000,
+        now_rot - 1_000,
+        now_rot + 60_000,
         "readonly",
     );
-    let rotation_ok = validate(&valid_v2, now, &jwks_cache, &revoked_subs)
-        && !validate(&valid_v1, now, &jwks_cache, &revoked_subs);
+    let rotation_ok = validate(&valid_v2, now_rot, &jwks_cache, &revoked_subs)
+        && !validate(&not_yet_valid, now_rot, &jwks_cache, &revoked_subs);
     probes.always(
         "oidc.jwks_rotation_accepts_new_rejects_retired",
         rotation_ok,
@@ -283,7 +362,7 @@ pub async fn run_oidc_sts_scenario(
 
     // 4. Policy/user revocation immediately rejects previously valid `bob` token.
     revoked_subs.insert("bob".to_string());
-    let revoked_rejected = !validate(&valid_v2, now, &jwks_cache, &revoked_subs);
+    let revoked_rejected = !validate(&valid_v2, now_rot, &jwks_cache, &revoked_subs);
     probes.always(
         "oidc.revoked_subject_immediately_denied",
         revoked_rejected,
@@ -308,8 +387,8 @@ pub async fn run_oidc_sts_scenario(
         expected_iss,
         expected_aud,
         "carol",
-        now - 1_000,
-        now + 60_000,
+        now_rot - 1_000,
+        now_rot + 60_000,
         "readwrite",
     );
     let wrong_aud_current_key = JwtToken::sign(
@@ -318,15 +397,15 @@ pub async fn run_oidc_sts_scenario(
         expected_iss,
         "other-service",
         "carol",
-        now - 1_000,
-        now + 60_000,
+        now_rot - 1_000,
+        now_rot + 60_000,
         "readwrite",
     );
     let minimal_assume =
-        discovery_sufficient(&minimal_doc) && validate(&carol, now, &jwks_cache, &revoked_subs);
+        discovery_sufficient(&minimal_doc) && validate(&carol, now_rot, &jwks_cache, &revoked_subs);
     let empty_rejected = !discovery_sufficient(&empty_doc);
     let wrong_aud_still_rejected = discovery_sufficient(&minimal_doc)
-        && !validate(&wrong_aud_current_key, now, &jwks_cache, &revoked_subs);
+        && !validate(&wrong_aud_current_key, now_rot, &jwks_cache, &revoked_subs);
     probes.always(
         "oidc.minimal_issuer_jwks_discovery_allows_assume_role",
         minimal_assume && empty_rejected && wrong_aud_still_rejected,
@@ -345,7 +424,7 @@ pub async fn run_oidc_sts_scenario(
     }
 
     trace.push("oidc_sts:jwks_rotation_outage_clock_revocation_verified".to_string());
-    ops + 8
+    ops + 12
 }
 
 #[derive(Clone, Debug)]
@@ -584,7 +663,9 @@ pub async fn run_bucket_notification_scenario(
                 .await
                 .unwrap();
             spill_disk.fsync_file(&path).await.unwrap();
-            spill_disk.fsync_dir("queue").await.unwrap();
+            crate::ecstore::fsync_dir_chain(&spill_disk, "queue")
+                .await
+                .unwrap();
         }
     }
 
@@ -747,7 +828,9 @@ pub async fn run_audit_logging_scenario(
             .await
             .unwrap();
         wal_disk.fsync_file(&path).await.unwrap();
-        wal_disk.fsync_dir("audit").await.unwrap();
+        crate::ecstore::fsync_dir_chain(&wal_disk, "audit")
+            .await
+            .unwrap();
         acked_seqs.push(seq);
     }
 

@@ -341,6 +341,32 @@ impl DiskIo for RealDiskIo {
     }
 }
 
+/// OS page / filesystem block granularity (4 KiB) used by ALICE dirty-block
+/// subset persistence on simulated power loss.
+pub const ALICE_BLOCK_SIZE: usize = 4096;
+
+/// Hardware sector granularity (512 B) used by ALICE mid-block sector-tear
+/// persistence on simulated power loss.
+pub const ALICE_SECTOR_SIZE: usize = 512;
+
+/// Power-loss persistence model applied by [`SimDiskIo::crash_and_reboot`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrashSemantics {
+    /// Classic binary drop-all model: every un-`fsync`ed file write and
+    /// un-`fsync_dir`ed directory mutation is discarded cleanly on reboot.
+    #[default]
+    CleanUnfsyncedDrop,
+    /// ALICE / CrashMonkey (Pillai et al., OSDI '14; Mohan et al., OSDI '18)
+    /// power-loss model: already-`fsync`ed inodes and directory entries remain
+    /// 100% intact, while un-`fsync`ed dirty files and un-`fsync_dir`ed leaf
+    /// directory entries deterministically (via [`SimRng`]) persist an
+    /// out-of-order subset of dirty 4 KiB blocks, 512-byte sector-torn
+    /// prefixes, zero-filled delayed-allocation extents, or zero-length
+    /// metadata-only inodes. A completed background writeback can also survive intact.
+    DirtySubsetAndSectorTear,
+}
+
 /// Fault injection parameters for a simulated drive.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DiskFaultConfig {
@@ -354,21 +380,25 @@ pub struct DiskFaultConfig {
     pub read_error_prob: f64,
     /// Probability `[0.0, 1.0]` that a write tears (persists only a prefix) before returning `Io`.
     pub torn_write_prob: f64,
+    /// Power-loss crash persistence model (defaults to [`CrashSemantics::CleanUnfsyncedDrop`]).
+    #[serde(default)]
+    pub crash_semantics: CrashSemantics,
 }
 
 /// Inode tracked separately from directory entries so file bytes and names
 /// become durable at different barriers.
 ///
-/// - [`DiskIo::fsync_file`] copies `volatile_data` into `durable_data` and does
-///   not publish the directory entry.
-/// - [`DiskIo::fsync_dir`] publishes this directory's child names and makes the
-///   directory reachable from the filesystem root. It does **not** flush dirty
-///   file bytes.
+/// - [`DiskIo::fsync_file`] copies `volatile_data` into `durable_data`, clears
+///   `dirty_data`, and does not publish the directory entry.
+/// - [`DiskIo::fsync_dir`] publishes ONLY this single directory's child names
+///   (`volatile_children` -> `durable_children`). It does **not** flush dirty
+///   file bytes and does **not** implicitly fsync ancestor directories.
 #[derive(Clone, Debug)]
 struct Inode {
     is_dir: bool,
     volatile_data: Bytes,
     durable_data: Option<Bytes>,
+    dirty_data: bool,
     volatile_children: BTreeMap<String, u64>,
     durable_children: BTreeMap<String, u64>,
 }
@@ -379,6 +409,7 @@ impl Inode {
             is_dir: false,
             volatile_data: Bytes::new(),
             durable_data: None,
+            dirty_data: true,
             volatile_children: BTreeMap::new(),
             durable_children: BTreeMap::new(),
         }
@@ -389,6 +420,7 @@ impl Inode {
             is_dir: true,
             volatile_data: Bytes::new(),
             durable_data: None,
+            dirty_data: false,
             volatile_children: BTreeMap::new(),
             durable_children: BTreeMap::new(),
         }
@@ -540,29 +572,6 @@ impl SimDiskInner {
         Ok(id)
     }
 
-    /// Link each path component into its parent's durable directory so a nested
-    /// `fsync_dir` stays reachable after power loss. Sibling entries of those
-    /// parents are left untouched — only this chain is published.
-    fn publish_volatile_path(&mut self, path: &str) {
-        let mut parent = self.root;
-        for part in path.split('/').filter(|part| !part.is_empty()) {
-            let Some(child) = self
-                .inodes
-                .get(&parent)
-                .and_then(|inode| inode.volatile_children.get(part))
-                .copied()
-            else {
-                return;
-            };
-            self.inodes
-                .get_mut(&parent)
-                .expect("parent inode")
-                .durable_children
-                .insert(part.to_string(), child);
-            parent = child;
-        }
-    }
-
     fn total_volatile_bytes(&self) -> u64 {
         let mut seen = BTreeSet::new();
         let mut stack = vec![self.root];
@@ -582,13 +591,114 @@ impl SimDiskInner {
         total
     }
 
-    fn crash_and_reboot(&mut self) {
+    fn crash_and_reboot_clean(&mut self) {
         for inode in self.inodes.values_mut() {
             inode.volatile_children = inode.durable_children.clone();
             if !inode.is_dir {
                 inode.volatile_data = inode.durable_data.clone().unwrap_or_else(Bytes::new);
+                inode.dirty_data = false;
             }
         }
+        self.gc_unreachable();
+        self.crash_count += 1;
+    }
+
+    fn crash_and_reboot_alice(&mut self, rng: &SimRng) {
+        // 1. Track all inodes currently referenced by durable directory entries,
+        //    plus all inodes still live in volatile directories so cross-directory
+        //    POSIX `rename` never loses a durable file at both endpoints or
+        //    aliases one inode ID across two paths.
+        let mut claimed_inodes = BTreeSet::new();
+        let mut volatile_live_inodes = BTreeSet::new();
+        claimed_inodes.insert(self.root);
+        volatile_live_inodes.insert(self.root);
+        for inode in self.inodes.values() {
+            if inode.is_dir {
+                claimed_inodes.extend(inode.durable_children.values().copied());
+                volatile_live_inodes.extend(inode.volatile_children.values().copied());
+            }
+        }
+
+        let file_inodes: BTreeSet<u64> = self
+            .inodes
+            .iter()
+            .filter_map(|(&id, inode)| (!inode.is_dir).then_some(id))
+            .collect();
+
+        let dir_ids: Vec<u64> = self
+            .inodes
+            .iter()
+            .filter_map(|(&id, inode)| inode.is_dir.then_some(id))
+            .collect();
+
+        // 2. Reconstruct directory entries: all `fsync_dir`ed entries survive
+        //    intact unless an un-fsynced `remove_file` flushed in background
+        //    journal commit; un-fsynced leaf file creations/renames may also
+        //    persist out-of-order before `fsync_dir`.
+        for dir_id in dir_ids {
+            let inode = self.inodes.get(&dir_id).expect("dir inode");
+            if inode.volatile_children == inode.durable_children {
+                continue;
+            }
+            let mut next_children = inode.durable_children.clone();
+
+            let unlinked_names: Vec<String> = inode
+                .durable_children
+                .iter()
+                .filter_map(|(name, &child_id)| {
+                    let unlinked_everywhere = !inode.volatile_children.contains_key(name)
+                        && !volatile_live_inodes.contains(&child_id)
+                        && file_inodes.contains(&child_id);
+                    unlinked_everywhere.then(|| name.clone())
+                })
+                .collect();
+            for name in unlinked_names {
+                if rng.gen_bool(0.5)
+                    && let Some(old_id) = next_children.remove(&name)
+                {
+                    claimed_inodes.remove(&old_id);
+                }
+            }
+
+            let dirty_entries: Vec<(String, u64)> = inode
+                .volatile_children
+                .iter()
+                .filter_map(|(name, &vol_id)| {
+                    let changed = inode.durable_children.get(name) != Some(&vol_id);
+                    (changed && file_inodes.contains(&vol_id)).then(|| (name.clone(), vol_id))
+                })
+                .collect();
+            for (name, vol_id) in dirty_entries {
+                if !claimed_inodes.contains(&vol_id) && rng.gen_bool(0.5) {
+                    if let Some(replaced_id) = next_children.insert(name, vol_id) {
+                        claimed_inodes.remove(&replaced_id);
+                    }
+                    claimed_inodes.insert(vol_id);
+                }
+            }
+
+            let inode_mut = self.inodes.get_mut(&dir_id).expect("dir inode");
+            inode_mut.volatile_children = next_children.clone();
+            inode_mut.durable_children = next_children;
+        }
+
+        // 3. Reconstruct file inodes: clean (`fsync_file`d) files remain 100%
+        //    intact; dirty un-`fsync_file`d files undergo ALICE block/sector
+        //    power-loss reconstruction and become the rebooted media state.
+        for inode in self.inodes.values_mut() {
+            if inode.is_dir {
+                continue;
+            }
+            let post_crash = if inode.dirty_data {
+                reconstruct_alice_dirty_file(inode.durable_data.as_ref(), &inode.volatile_data, rng)
+            } else {
+                inode.durable_data.clone().unwrap_or_else(Bytes::new)
+            };
+            inode.volatile_data = post_crash.clone();
+            inode.durable_data = Some(post_crash);
+            inode.dirty_data = false;
+        }
+
         self.gc_unreachable();
         self.crash_count += 1;
     }
@@ -642,6 +752,122 @@ impl SimDiskInner {
                 };
                 files.push((path, data));
             }
+        }
+    }
+}
+
+fn base_unflushed_buffer(durable: Option<&Bytes>, len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    if let Some(old) = durable {
+        let copy_len = old.len().min(len);
+        out[..copy_len].copy_from_slice(&old[..copy_len]);
+    }
+    out
+}
+
+fn apply_sub_block_tear(out: &mut [u8], volatile: &Bytes, start: usize, end: usize, rng: &SimRng) {
+    let blk_len = end - start;
+    if blk_len == 0 {
+        return;
+    }
+    let sectors = blk_len.div_ceil(ALICE_SECTOR_SIZE);
+    if sectors >= 2 {
+        // Persist 1..(sectors - 1) complete 512-byte sectors of this 4 KiB block.
+        let kept_sectors = 1 + rng.gen_range_usize(sectors - 1);
+        let tear_bytes = (kept_sectors * ALICE_SECTOR_SIZE).min(blk_len);
+        out[start..start + tear_bytes].copy_from_slice(&volatile[start..start + tear_bytes]);
+    } else if blk_len >= 2 {
+        // Sub-sector file (2..=512 bytes, e.g. compact xl.meta): persist strict prefix.
+        let cut = 1 + rng.gen_range_usize(blk_len - 1);
+        out[start..start + cut].copy_from_slice(&volatile[start..start + cut]);
+    }
+}
+
+/// Reconstruct post-power-loss bytes for an un-`fsync`ed dirty file inode under
+/// [`CrashSemantics::DirtySubsetAndSectorTear`] (ALICE / CrashMonkey model).
+fn reconstruct_alice_dirty_file(durable: Option<&Bytes>, volatile: &Bytes, rng: &SimRng) -> Bytes {
+    if volatile.is_empty() {
+        return if rng.gen_bool(0.5) {
+            Bytes::new()
+        } else {
+            durable.cloned().unwrap_or_else(Bytes::new)
+        };
+    }
+
+    match rng.gen_range_usize(5) {
+        // Mode 0: Metadata-only zero-length inode (or prior durable revert on O_TRUNC overwrite).
+        0 => match durable {
+            Some(old) if rng.gen_bool(0.5) => old.clone(),
+            _ => Bytes::new(),
+        },
+
+        // Mode 1: XFS / ext4 `data=writeback` delayed-allocation hazard —
+        // `i_size = volatile.len()` committed before new data extents flushed,
+        // exposing `0x00` null bytes (or prior durable prefix + `0x00` tail).
+        1 => {
+            let mut out = vec![0u8; volatile.len()];
+            if let Some(old) = durable
+                && rng.gen_bool(0.5)
+            {
+                let copy_len = old.len().min(volatile.len());
+                out[..copy_len].copy_from_slice(&old[..copy_len]);
+            }
+            Bytes::from(out)
+        }
+
+        // Mode 2: Out-of-order 4 KiB (`ALICE_BLOCK_SIZE`) dirty page-cache subset.
+        // Persists a deterministic non-empty proper subset of dirty 4 KiB blocks
+        // while un-flushed blocks read back as `0x00` (or prior `durable` bytes).
+        2 => {
+            let len = volatile.len();
+            let mut out = base_unflushed_buffer(durable, len);
+            let num_blocks = len.div_ceil(ALICE_BLOCK_SIZE);
+            if num_blocks >= 2 {
+                let forced_flush = rng.gen_range_usize(num_blocks);
+                let mut forced_drop = rng.gen_range_usize(num_blocks - 1);
+                if forced_drop >= forced_flush {
+                    forced_drop += 1;
+                }
+                for blk in 0..num_blocks {
+                    let flush = if blk == forced_flush {
+                        true
+                    } else if blk == forced_drop {
+                        false
+                    } else {
+                        rng.gen_bool(0.5)
+                    };
+                    if flush {
+                        let start = blk * ALICE_BLOCK_SIZE;
+                        let end = (start + ALICE_BLOCK_SIZE).min(len);
+                        out[start..end].copy_from_slice(&volatile[start..end]);
+                    }
+                }
+            } else {
+                apply_sub_block_tear(&mut out, volatile, 0, len, rng);
+            }
+            Bytes::from(out)
+        }
+
+        // The complete dirty file can reach disk before an explicit fsync.
+        4 => volatile.clone(),
+
+        // Mode 3: 512-byte (`ALICE_SECTOR_SIZE`) hardware sector tear inside a
+        // 4 KiB block during power loss mid-program.
+        _ => {
+            let len = volatile.len();
+            let mut out = base_unflushed_buffer(durable, len);
+            let num_blocks = len.div_ceil(ALICE_BLOCK_SIZE);
+            let tear_blk = rng.gen_range_usize(num_blocks);
+            for blk in 0..num_blocks {
+                let start = blk * ALICE_BLOCK_SIZE;
+                let end = (start + ALICE_BLOCK_SIZE).min(len);
+                if blk == tear_blk {
+                    apply_sub_block_tear(&mut out, volatile, start, end, rng);
+                } else if rng.gen_bool(0.5) {
+                    out[start..end].copy_from_slice(&volatile[start..end]);
+                }
+            }
+            Bytes::from(out)
         }
     }
 }
@@ -720,8 +946,10 @@ fn split_parent(path: &str) -> (&str, &str) {
 /// - **Inode bytes vs directory entries**: `fsync_file` persists file bytes
 ///   only. `fsync_dir` persists that directory's names and makes the directory
 ///   reachable from the root. It does not flush dirty file data.
-/// - **Power loss ([`SimDiskIo::crash_and_reboot`])**: restores every inode
-///   from its durable bytes and durable directory links.
+/// - **Power loss ([`SimDiskIo::crash_and_reboot`] / [`SimDiskIo::crash_and_reboot_alice`])**:
+///   supports both classic clean un-fsynced drop ([`CrashSemantics::CleanUnfsyncedDrop`])
+///   and ALICE/CrashMonkey dirty 4 KiB block subset + 512 B sector tear fidelity
+///   ([`CrashSemantics::DirtySubsetAndSectorTear`]).
 /// - **Bitrot ([`SimDiskIo::inject_bitrot`])**: flips a deterministic byte in a
 ///   persisted file on both layers to test checksum detection & erasure healing.
 /// - **Capacity, EIO, torn writes, and offline drives**.
@@ -959,6 +1187,19 @@ impl SimDiskIo {
         inner.faults = faults;
     }
 
+    pub fn set_crash_semantics(&self, semantics: CrashSemantics) {
+        let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        inner.faults.crash_semantics = semantics;
+    }
+
+    pub fn crash_semantics(&self) -> CrashSemantics {
+        self.inner
+            .lock()
+            .expect("SimDiskIo lock poisoned")
+            .faults
+            .crash_semantics
+    }
+
     pub fn set_offline(&self, offline: bool) {
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
         inner.faults.offline = offline;
@@ -977,11 +1218,24 @@ impl SimDiskIo {
             .offline
     }
 
-    /// Simulate an abrupt power failure and reboot: every un-fsynced write or
-    /// directory mutation is lost, and the OS boots from the durable image.
+    /// Simulate an abrupt power failure and reboot according to this drive's
+    /// configured [`CrashSemantics`].
     pub fn crash_and_reboot(&self) {
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
-        inner.crash_and_reboot();
+        match inner.faults.crash_semantics {
+            CrashSemantics::CleanUnfsyncedDrop => inner.crash_and_reboot_clean(),
+            CrashSemantics::DirtySubsetAndSectorTear => inner.crash_and_reboot_alice(&self.rng),
+        }
+    }
+
+    /// Simulate an abrupt ALICE / CrashMonkey power failure and reboot
+    /// ([`CrashSemantics::DirtySubsetAndSectorTear`]), persisting a seeded
+    /// subset of dirty 4 KiB blocks, 512 B sector tears, zero-filled unwritten
+    /// extents, or zero-length metadata-only inodes for un-`fsync`ed files
+    /// while preserving all `fsync`ed data 100% intact.
+    pub fn crash_and_reboot_alice(&self) {
+        let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        inner.crash_and_reboot_alice(&self.rng);
     }
 
     /// Deterministically corrupt one byte of `path` on both volatile and durable
@@ -1125,6 +1379,19 @@ impl SimDiskIo {
         hasher.finalize().into()
     }
 
+    /// Synchronously read a durable file from the crash-consistent media layer
+    /// (used for crash-recovery bootstrap hooks such as lock-epoch reload).
+    pub fn read_durable_file_sync(&self, path: &str) -> Option<Bytes> {
+        let norm = normalize_path(path).ok()?;
+        let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        let id = inner.lookup(&norm, true)?;
+        let inode = inner.inodes.get(&id)?;
+        if inode.is_dir {
+            return None;
+        }
+        inode.durable_data.clone()
+    }
+
     pub fn crash_count(&self) -> u64 {
         self.inner
             .lock()
@@ -1148,6 +1415,7 @@ fn normalize_path(raw: &str) -> Result<String, DiskError> {
 #[async_trait]
 impl DiskIo for SimDiskIo {
     async fn create_dir_all(&self, path: &str) -> Result<(), DiskError> {
+        tokio::task::yield_now().await;
         let norm = normalize_path(path)?;
         {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
@@ -1162,6 +1430,7 @@ impl DiskIo for SimDiskIo {
     }
 
     async fn write_file(&self, path: &str, data: Bytes) -> Result<(), DiskError> {
+        tokio::task::yield_now().await;
         let norm = normalize_path(path)?;
         if norm.is_empty() {
             return Err(DiskError::InvalidPath(path.to_string()));
@@ -1229,10 +1498,14 @@ impl DiskIo for SimDiskIo {
             data
         };
         if let Some(id) = existing {
-            inner.inodes.get_mut(&id).expect("file inode").volatile_data = stored;
+            let inode = inner.inodes.get_mut(&id).expect("file inode");
+            inode.volatile_data = stored;
+            inode.dirty_data = true;
         } else {
             let id = inner.alloc(false);
-            inner.inodes.get_mut(&id).expect("new file").volatile_data = stored;
+            let inode = inner.inodes.get_mut(&id).expect("new file");
+            inode.volatile_data = stored;
+            inode.dirty_data = true;
             inner
                 .inodes
                 .get_mut(&parent_id)
@@ -1247,6 +1520,7 @@ impl DiskIo for SimDiskIo {
     }
 
     async fn read_file(&self, path: &str) -> Result<Bytes, DiskError> {
+        tokio::task::yield_now().await;
         let norm = normalize_path(path)?;
         let (result, len) = {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
@@ -1274,6 +1548,7 @@ impl DiskIo for SimDiskIo {
     }
 
     async fn rename(&self, from: &str, to: &str) -> Result<(), DiskError> {
+        tokio::task::yield_now().await;
         let src = normalize_path(from)?;
         let dst = normalize_path(to)?;
         if src.is_empty() || dst.is_empty() {
@@ -1310,8 +1585,42 @@ impl DiskIo for SimDiskIo {
             .and_then(|inode| inode.volatile_children.get(src_name))
             .copied()
             .ok_or_else(|| DiskError::NotFound(from.to_string()))?;
+        let src_is_dir = inner.inodes.get(&src_id).is_some_and(|inode| inode.is_dir);
+        if src == dst {
+            return Ok(());
+        }
+        if src_is_dir && dst.starts_with(&format!("{src}/")) {
+            return Err(DiskError::InvalidPath(format!(
+                "cannot rename directory {from} into its own subtree {to}"
+            )));
+        }
         let (dst_parent, dst_name) = split_parent(&dst);
         let dst_parent_id = inner.ensure_volatile_dir(dst_parent)?;
+        if let Some(dst_id) = inner
+            .inodes
+            .get(&dst_parent_id)
+            .and_then(|inode| inode.volatile_children.get(dst_name))
+            .copied()
+        {
+            let dst_is_dir = inner.inodes.get(&dst_id).is_some_and(|inode| inode.is_dir);
+            if src_is_dir != dst_is_dir {
+                return Err(DiskError::InvalidPath(format!(
+                    "POSIX rename type mismatch: cannot replace {} with {}",
+                    if dst_is_dir { "directory" } else { "file" },
+                    if src_is_dir { "directory" } else { "file" },
+                )));
+            }
+            if dst_is_dir
+                && !inner
+                    .inodes
+                    .get(&dst_id)
+                    .expect("dst dir")
+                    .volatile_children
+                    .is_empty()
+            {
+                return Err(DiskError::AlreadyExists(to.to_string()));
+            }
+        }
         inner
             .inodes
             .get_mut(&src_parent_id)
@@ -1328,6 +1637,7 @@ impl DiskIo for SimDiskIo {
     }
 
     async fn remove_file(&self, path: &str) -> Result<(), DiskError> {
+        tokio::task::yield_now().await;
         let norm = normalize_path(path)?;
         {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
@@ -1349,6 +1659,9 @@ impl DiskIo for SimDiskIo {
         self.simulate_io(DiskOpKind::Meta, 0).await;
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
         inner.ensure_online()?;
+        if self.rng.gen_bool(inner.faults.write_error_prob) {
+            return Err(DiskError::Io("injected remove_file failure".to_string()));
+        }
         let (parent, name) = split_parent(&norm);
         let parent_id = inner
             .lookup(parent, false)
@@ -1372,6 +1685,7 @@ impl DiskIo for SimDiskIo {
     }
 
     async fn remove_dir_all(&self, path: &str) -> Result<(), DiskError> {
+        tokio::task::yield_now().await;
         let norm = normalize_path(path)?;
         self.inner
             .lock()
@@ -1401,6 +1715,7 @@ impl DiskIo for SimDiskIo {
     }
 
     async fn fsync_file(&self, path: &str) -> Result<(), DiskError> {
+        tokio::task::yield_now().await;
         let norm = normalize_path(path)?;
         {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
@@ -1415,6 +1730,9 @@ impl DiskIo for SimDiskIo {
         self.simulate_io(DiskOpKind::Fsync, 0).await;
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
         inner.ensure_online()?;
+        if self.rng.gen_bool(inner.faults.write_error_prob) {
+            return Err(DiskError::Io("injected fsync_file failure".to_string()));
+        }
         let id = inner
             .lookup(&norm, false)
             .ok_or_else(|| DiskError::NotFound(path.to_string()))?;
@@ -1423,10 +1741,12 @@ impl DiskIo for SimDiskIo {
             return Err(DiskError::InvalidPath(path.to_string()));
         }
         inode.durable_data = Some(inode.volatile_data.clone());
+        inode.dirty_data = false;
         Ok(())
     }
 
     async fn fsync_dir(&self, path: &str) -> Result<(), DiskError> {
+        tokio::task::yield_now().await;
         let norm = normalize_path(path)?;
         {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
@@ -1441,15 +1761,17 @@ impl DiskIo for SimDiskIo {
         self.simulate_io(DiskOpKind::Fsync, 0).await;
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
         inner.ensure_online()?;
+        if self.rng.gen_bool(inner.faults.write_error_prob) {
+            return Err(DiskError::Io("injected fsync_dir failure".to_string()));
+        }
         let id = inner
             .lookup(&norm, false)
             .ok_or_else(|| DiskError::NotFound(path.to_string()))?;
         if !inner.inodes.get(&id).is_some_and(|inode| inode.is_dir) {
             return Err(DiskError::InvalidPath(path.to_string()));
         }
-        if !norm.is_empty() {
-            inner.publish_volatile_path(&norm);
-        }
+        // POSIX fidelity: fsync ONLY this directory's entries — never silently
+        // publish un-fsynced ancestor directories!
         let children = inner
             .inodes
             .get(&id)
@@ -1461,6 +1783,7 @@ impl DiskIo for SimDiskIo {
     }
 
     async fn list_dir(&self, path: &str) -> Result<Vec<String>, DiskError> {
+        tokio::task::yield_now().await;
         let norm = normalize_path(path)?;
         {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
@@ -1486,6 +1809,7 @@ impl DiskIo for SimDiskIo {
     }
 
     async fn stat(&self, path: &str) -> Result<FileStat, DiskError> {
+        tokio::task::yield_now().await;
         let norm = normalize_path(path)?;
         {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
@@ -1519,6 +1843,17 @@ impl DiskIo for SimDiskIo {
 mod tests {
     use super::*;
 
+    async fn fsync_chain(disk: &SimDiskIo, dir: &str) {
+        let mut cur = dir;
+        loop {
+            disk.fsync_dir(cur).await.unwrap();
+            if cur.is_empty() {
+                break;
+            }
+            cur = split_parent(cur).0;
+        }
+    }
+
     #[tokio::test]
     async fn power_loss_drops_unfsynced_writes_and_preserves_fsynced_commits() {
         let disk = SimDiskIo::new("d1", SimRng::from_seed(7));
@@ -1527,7 +1862,7 @@ mod tests {
             .await
             .unwrap();
         disk.fsync_file("bucket/obj/xl.meta").await.unwrap();
-        disk.fsync_dir("bucket/obj").await.unwrap();
+        fsync_chain(&disk, "bucket/obj").await;
 
         // Stage v2 without fsyncing directory -> power loss must revert to v1!
         disk.write_file("bucket/obj/xl.meta.tmp", Bytes::from_static(b"v2"))
@@ -1540,6 +1875,38 @@ mod tests {
 
         let after_crash = disk.read_file("bucket/obj/xl.meta").await.unwrap();
         assert_eq!(after_crash, Bytes::from_static(b"v1"));
+    }
+
+    #[tokio::test]
+    async fn fsync_dir_does_not_silently_persist_unfsynced_ancestor_dirs() {
+        let disk = SimDiskIo::new("d1", SimRng::from_seed(8));
+        disk.create_dir_all("bucket/obj").await.unwrap();
+        disk.write_file("bucket/obj/xl.meta", Bytes::from_static(b"v1"))
+            .await
+            .unwrap();
+        disk.fsync_file("bucket/obj/xl.meta").await.unwrap();
+        // Fsync ONLY the leaf directory without fsyncing "bucket" or root "".
+        disk.fsync_dir("bucket/obj").await.unwrap();
+        disk.crash_and_reboot();
+
+        // Missing parent fsync must lose the newly created subtree on power loss!
+        assert!(matches!(
+            disk.read_file("bucket/obj/xl.meta").await,
+            Err(DiskError::NotFound(_))
+        ));
+
+        // Now fsync the entire newly created directory chain -> survives crash!
+        disk.create_dir_all("bucket/obj").await.unwrap();
+        disk.write_file("bucket/obj/xl.meta", Bytes::from_static(b"v1"))
+            .await
+            .unwrap();
+        disk.fsync_file("bucket/obj/xl.meta").await.unwrap();
+        fsync_chain(&disk, "bucket/obj").await;
+        disk.crash_and_reboot();
+        assert_eq!(
+            disk.read_file("bucket/obj/xl.meta").await.unwrap(),
+            Bytes::from_static(b"v1")
+        );
     }
 
     #[tokio::test]
@@ -1583,7 +1950,7 @@ mod tests {
             .await
             .unwrap();
         disk.fsync_file("bucket/obj/xl.meta").await.unwrap();
-        disk.fsync_dir("bucket/obj").await.unwrap();
+        fsync_chain(&disk, "bucket/obj").await;
 
         disk.write_file("bucket/obj/xl.meta", Bytes::from_static(b"v2-dirty"))
             .await
@@ -1603,7 +1970,7 @@ mod tests {
             .await
             .unwrap();
         disk.fsync_file("bucket/obj/xl.meta").await.unwrap();
-        disk.fsync_dir("bucket/obj").await.unwrap();
+        fsync_chain(&disk, "bucket/obj").await;
 
         disk.rename("bucket/obj/xl.meta", "bucket/obj/xl.meta.next")
             .await
@@ -1629,7 +1996,7 @@ mod tests {
             .await
             .unwrap();
         disk.fsync_file("b/k/part.1").await.unwrap();
-        disk.fsync_dir("b/k").await.unwrap();
+        fsync_chain(&disk, "b/k").await;
 
         assert!(disk.inject_tail_truncate("b/k/part.1", 1));
         assert_eq!(
@@ -1642,6 +2009,340 @@ mod tests {
             disk.read_file("b/k/part.1").await.unwrap().len(),
             payload.len() - 1
         );
+    }
+
+    #[tokio::test]
+    async fn write_error_prob_injects_io_on_fsync_and_remove() {
+        let disk = SimDiskIo::new("d1", SimRng::from_seed(17));
+        disk.write_file("b/f.txt", Bytes::from_static(b"data"))
+            .await
+            .unwrap();
+        disk.set_faults(DiskFaultConfig {
+            write_error_prob: 1.0,
+            ..Default::default()
+        });
+        assert!(matches!(
+            disk.fsync_file("b/f.txt").await,
+            Err(DiskError::Io(_))
+        ));
+        assert!(matches!(disk.fsync_dir("b").await, Err(DiskError::Io(_))));
+        assert!(matches!(
+            disk.remove_file("b/f.txt").await,
+            Err(DiskError::Io(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn rename_rejects_posix_file_dir_type_mismatch() {
+        let disk = SimDiskIo::new("d1", SimRng::from_seed(29));
+        disk.create_dir_all("a/dir_dst").await.unwrap();
+        disk.write_file("a/file_src", Bytes::from_static(b"payload"))
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            disk.rename("a/file_src", "a/dir_dst").await,
+            Err(DiskError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            disk.rename("a/dir_dst", "a/file_src").await,
+            Err(DiskError::InvalidPath(_))
+        ));
+        // Both original entries remain intact.
+        assert_eq!(
+            disk.read_file("a/file_src").await.unwrap(),
+            Bytes::from_static(b"payload")
+        );
+        assert!(disk.stat("a/dir_dst").await.unwrap().is_dir);
+    }
+
+    #[tokio::test]
+    async fn torn_write_followed_by_crash_and_reboot_recovers_durable_state() {
+        let disk = SimDiskIo::new("d1", SimRng::from_seed(42));
+        disk.write_file("b/obj/xl.meta", Bytes::from_static(b"durable-v1-complete"))
+            .await
+            .unwrap();
+        disk.fsync_file("b/obj/xl.meta").await.unwrap();
+        fsync_chain(&disk, "b/obj").await;
+
+        // Enable 100% torn writes and overwrite in-place -> returns Io with torn volatile prefix.
+        disk.set_faults(DiskFaultConfig {
+            torn_write_prob: 1.0,
+            ..Default::default()
+        });
+        let err = disk
+            .write_file(
+                "b/obj/xl.meta",
+                Bytes::from_static(b"brand-new-v2-payload-that-tears"),
+            )
+            .await;
+        assert!(matches!(err, Err(DiskError::Io(_))));
+
+        // Volatile page cache holds only a torn prefix (< full v2 length).
+        let volatile = disk.read_file("b/obj/xl.meta").await.unwrap();
+        assert!(volatile.len() < b"brand-new-v2-payload-that-tears".len());
+        assert!(b"brand-new-v2-payload-that-tears".starts_with(&volatile));
+
+        // Power loss before fsync discards the torn volatile write and restores v1!
+        disk.crash_and_reboot();
+        assert_eq!(
+            disk.read_file("b/obj/xl.meta").await.unwrap(),
+            Bytes::from_static(b"durable-v1-complete")
+        );
+
+        // Torn new file without fsync also vanishes completely after crash_and_reboot.
+        let err2 = disk
+            .write_file("b/obj/new.tmp", Bytes::from_static(b"partial-temp-data"))
+            .await;
+        assert!(matches!(err2, Err(DiskError::Io(_))));
+        assert!(disk.read_file("b/obj/new.tmp").await.is_ok());
+        disk.crash_and_reboot();
+        assert!(matches!(
+            disk.read_file("b/obj/new.tmp").await,
+            Err(DiskError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn alice_crash_exposes_missing_fsync_file_before_rename_across_all_modes() {
+        // Construct a 16 KiB (4 x 4 KiB blocks) non-zero shard payload where each
+        // 512 B sector has a distinct non-zero byte pattern.
+        let mut raw = vec![0u8; 4 * ALICE_BLOCK_SIZE];
+        for (sector_idx, sector) in raw.chunks_mut(ALICE_SECTOR_SIZE).enumerate() {
+            let fill = 0xA0u8.wrapping_add(sector_idx as u8);
+            sector.fill(if fill == 0 { 0x5A } else { fill });
+        }
+        let payload = Bytes::from(raw);
+
+        let mut saw_intact = false;
+        let mut saw_zero_len = false;
+        let mut saw_all_zero_extent = false;
+        let mut saw_block_subset = false;
+        let mut saw_sector_tear = false;
+
+        for seed in 1..=64u64 {
+            let disk = SimDiskIo::new("alice-bug", SimRng::from_seed(seed));
+            disk.create_dir_all(".rustfs.sys/tmp/tx1").await.unwrap();
+            disk.create_dir_all("bucket/obj").await.unwrap();
+            fsync_chain(&disk, "bucket/obj").await;
+
+            // BUGGY COMMIT: write temp -> OMIT `fsync_file` -> rename -> `fsync_dir`!
+            disk.write_file(".rustfs.sys/tmp/tx1/part.1", payload.clone())
+                .await
+                .unwrap();
+            disk.rename(".rustfs.sys/tmp/tx1/part.1", "bucket/obj/part.1")
+                .await
+                .unwrap();
+            disk.fsync_dir("bucket/obj").await.unwrap();
+
+            disk.crash_and_reboot_alice();
+
+            let post = disk.read_file("bucket/obj/part.1").await.unwrap();
+            if post == payload {
+                saw_intact = true;
+            } else if post.is_empty() {
+                saw_zero_len = true;
+            } else {
+                assert_eq!(post.len(), payload.len());
+                if post.iter().all(|&b| b == 0) {
+                    saw_all_zero_extent = true;
+                } else {
+                    // Check whether any 4 KiB block tore at an intra-block 512 B sector boundary.
+                    let mut has_partial_block = false;
+                    let mut intact_blocks = 0usize;
+                    let mut zero_blocks = 0usize;
+                    for (blk_idx, blk) in post.chunks(ALICE_BLOCK_SIZE).enumerate() {
+                        let expected_blk =
+                            &payload[blk_idx * ALICE_BLOCK_SIZE..(blk_idx + 1) * ALICE_BLOCK_SIZE];
+                        if blk == expected_blk {
+                            intact_blocks += 1;
+                        } else if blk.iter().all(|&b| b == 0) {
+                            zero_blocks += 1;
+                        } else {
+                            has_partial_block = true;
+                            // Verify prefix matches expected sectors and tail is zeroed.
+                            let zero_tail_start =
+                                blk.iter().position(|&b| b == 0).expect("torn zero tail");
+                            assert_eq!(zero_tail_start % ALICE_SECTOR_SIZE, 0);
+                            assert_eq!(&blk[..zero_tail_start], &expected_blk[..zero_tail_start]);
+                            assert!(blk[zero_tail_start..].iter().all(|&b| b == 0));
+                        }
+                    }
+                    if has_partial_block {
+                        saw_sector_tear = true;
+                    } else if intact_blocks > 0 && zero_blocks > 0 {
+                        saw_block_subset = true;
+                    }
+                }
+            }
+        }
+
+        assert!(saw_intact, "background writeback must be able to finish");
+        assert!(
+            saw_zero_len,
+            "ALICE mode must exercise 0-byte metadata-only inodes"
+        );
+        assert!(
+            saw_all_zero_extent,
+            "ALICE mode must exercise XFS/ext4 full-size 0x00 delayed-allocation extents"
+        );
+        assert!(
+            saw_block_subset,
+            "ALICE mode must exercise out-of-order 4 KiB dirty block subsets"
+        );
+        assert!(
+            saw_sector_tear,
+            "ALICE mode must exercise 512 B intra-block sector tears"
+        );
+    }
+
+    #[tokio::test]
+    async fn alice_crash_preserves_proper_write_fsync_file_rename_fsync_dir_protocol() {
+        let v1 = Bytes::from(vec![0x11u8; 3 * ALICE_BLOCK_SIZE + 777]);
+        let v2 = Bytes::from(vec![0x22u8; 4 * ALICE_BLOCK_SIZE + 333]);
+
+        for seed in 1..=64u64 {
+            let disk = SimDiskIo::new("alice-safe", SimRng::from_seed(seed));
+            disk.set_crash_semantics(CrashSemantics::DirtySubsetAndSectorTear);
+            assert_eq!(
+                disk.crash_semantics(),
+                CrashSemantics::DirtySubsetAndSectorTear
+            );
+
+            // Initial create using full POSIX durability protocol:
+            // write_file(tmp) -> fsync_file(tmp) -> rename(tmp, dst) -> fsync_dir(chain).
+            disk.create_dir_all(".rustfs.sys/tmp/tx1").await.unwrap();
+            disk.create_dir_all("bucket/obj").await.unwrap();
+            disk.write_file(".rustfs.sys/tmp/tx1/xl.meta", v1.clone())
+                .await
+                .unwrap();
+            disk.fsync_file(".rustfs.sys/tmp/tx1/xl.meta")
+                .await
+                .unwrap();
+            disk.rename(".rustfs.sys/tmp/tx1/xl.meta", "bucket/obj/xl.meta")
+                .await
+                .unwrap();
+            fsync_chain(&disk, "bucket/obj").await;
+
+            disk.crash_and_reboot();
+            assert_eq!(disk.read_file("bucket/obj/xl.meta").await.unwrap(), v1);
+
+            // Atomic overwrite v1 -> v2 using full POSIX durability protocol:
+            disk.create_dir_all(".rustfs.sys/tmp/tx2").await.unwrap();
+            disk.write_file(".rustfs.sys/tmp/tx2/xl.meta", v2.clone())
+                .await
+                .unwrap();
+            disk.fsync_file(".rustfs.sys/tmp/tx2/xl.meta")
+                .await
+                .unwrap();
+            disk.rename(".rustfs.sys/tmp/tx2/xl.meta", "bucket/obj/xl.meta")
+                .await
+                .unwrap();
+            disk.fsync_dir("bucket/obj").await.unwrap();
+
+            disk.crash_and_reboot();
+            assert_eq!(disk.read_file("bucket/obj/xl.meta").await.unwrap(), v2);
+        }
+    }
+
+    #[tokio::test]
+    async fn alice_crash_before_fsync_dir_with_fsynced_temp_is_strictly_old_or_new() {
+        let v1 = Bytes::from(vec![0xAAu8; 2 * ALICE_BLOCK_SIZE + 19]);
+        let v2 = Bytes::from(vec![0xBBu8; 3 * ALICE_BLOCK_SIZE + 29]);
+        let mut saw_v1 = false;
+        let mut saw_v2 = false;
+
+        for seed in 1..=64u64 {
+            let disk = SimDiskIo::new("alice-pre-dir-sync", SimRng::from_seed(seed));
+            disk.create_dir_all("bucket/obj").await.unwrap();
+            disk.write_file("bucket/obj/xl.meta", v1.clone())
+                .await
+                .unwrap();
+            disk.fsync_file("bucket/obj/xl.meta").await.unwrap();
+            fsync_chain(&disk, "bucket/obj").await;
+
+            // Stage v2 AND fsync_file(tmp), then rename into bucket/obj, then crash BEFORE fsync_dir!
+            disk.create_dir_all(".rustfs.sys/tmp/tx").await.unwrap();
+            disk.write_file(".rustfs.sys/tmp/tx/xl.meta", v2.clone())
+                .await
+                .unwrap();
+            disk.fsync_file(".rustfs.sys/tmp/tx/xl.meta").await.unwrap();
+            disk.rename(".rustfs.sys/tmp/tx/xl.meta", "bucket/obj/xl.meta")
+                .await
+                .unwrap();
+
+            disk.crash_and_reboot_alice();
+
+            let after = disk.read_file("bucket/obj/xl.meta").await.unwrap();
+            if after == v1 {
+                saw_v1 = true;
+            } else if after == v2 {
+                saw_v2 = true;
+            } else {
+                panic!(
+                    "seed={seed}: observed non-atomic chimera length={}",
+                    after.len()
+                );
+            }
+        }
+
+        assert!(
+            saw_v1 && saw_v2,
+            "ALICE dentry writeback must explore both pre-rename (v1) and post-rename (v2) states"
+        );
+    }
+
+    #[tokio::test]
+    async fn alice_crash_is_bit_deterministic_and_preserves_cross_dir_durable_rename() {
+        for seed in 1..=32u64 {
+            let d1 = SimDiskIo::new("d", SimRng::from_seed(seed));
+            let d2 = SimDiskIo::new("d", SimRng::from_seed(seed));
+            for d in [&d1, &d2] {
+                d.set_faults(DiskFaultConfig {
+                    crash_semantics: CrashSemantics::DirtySubsetAndSectorTear,
+                    ..Default::default()
+                });
+                d.create_dir_all("src_dir").await.unwrap();
+                d.create_dir_all("dst_dir").await.unwrap();
+                d.create_dir_all("dirty_dir").await.unwrap();
+                d.write_file(
+                    "src_dir/committed.bin",
+                    Bytes::from_static(b"durable-bytes"),
+                )
+                .await
+                .unwrap();
+                d.fsync_file("src_dir/committed.bin").await.unwrap();
+                fsync_chain(d, "src_dir").await;
+                fsync_chain(d, "dst_dir").await;
+                fsync_chain(d, "dirty_dir").await;
+
+                // Cross-directory rename without fsync_dir on either src_dir or dst_dir,
+                // plus an un-fsynced dirty file inside an fsynced directory (`dirty_dir`).
+                d.rename("src_dir/committed.bin", "dst_dir/committed.bin")
+                    .await
+                    .unwrap();
+                d.write_file("dirty_dir/dirty.bin", Bytes::from(vec![0x7Fu8; 9000]))
+                    .await
+                    .unwrap();
+                d.fsync_dir("dirty_dir").await.unwrap();
+                d.crash_and_reboot();
+            }
+
+            assert_eq!(d1.durable_state_hash(), d2.durable_state_hash());
+
+            // `committed.bin` was durable before cross-directory rename -> must exist intact!
+            let in_src = d1.read_file("src_dir/committed.bin").await.ok();
+            let in_dst = d1.read_file("dst_dir/committed.bin").await.ok();
+            assert!(
+                in_src.as_deref() == Some(b"durable-bytes".as_slice())
+                    || in_dst.as_deref() == Some(b"durable-bytes".as_slice()),
+                "seed={seed}: durable file must never vanish on cross-directory rename"
+            );
+            assert!(
+                !(in_src.is_some() && in_dst.is_some()),
+                "seed={seed}: single rename must never duplicate durable file into both directories"
+            );
+        }
     }
 
     #[tokio::test]

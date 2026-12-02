@@ -67,6 +67,9 @@ pub struct ConsistencyOracle {
     observed: BTreeMap<String, CommittedState>,
     /// Active lock holder tracking for mutual exclusion verification.
     active_locks: BTreeMap<String, (String, u64)>,
+    /// Highest fence token ever observed per resource across both overlapping
+    /// and sequential (post-release) lock acquisitions.
+    last_fence_token: BTreeMap<String, u64>,
     /// Accumulated violations.
     violations: Vec<InvariantViolation>,
     /// Probe telemetry registry.
@@ -81,6 +84,7 @@ impl ConsistencyOracle {
             ever_written_hashes: BTreeMap::new(),
             observed: BTreeMap::new(),
             active_locks: BTreeMap::new(),
+            last_fence_token: BTreeMap::new(),
             violations: Vec::new(),
             probes,
         }
@@ -324,7 +328,8 @@ impl ConsistencyOracle {
         }
     }
 
-    /// Record lock acquisition and verify mutual exclusion + monotonic fencing.
+    /// Record lock acquisition and verify mutual exclusion + strict monotonic
+    /// fencing across both overlapping and sequential (post-release) acquisitions.
     pub fn check_lock_acquired(&mut self, resource: &str, owner: &str, fence_token: u64) {
         if let Some((existing_owner, existing_fence)) = self.active_locks.get(resource) {
             let exclusive = existing_owner == owner;
@@ -355,13 +360,43 @@ impl ConsistencyOracle {
                 json!({"resource": resource, "owner": owner, "fence": fence_token}),
             );
         }
+
+        let prev_fence = self.last_fence_token.get(resource).copied();
+        let fence_monotonic = match prev_fence {
+            Some(prev) => fence_token > prev,
+            None => fence_token > 0,
+        };
+        self.probes.always(
+            "invariant.lock_fence_monotonic",
+            fence_monotonic,
+            json!({
+                "resource": resource,
+                "owner": owner,
+                "prev_fence": prev_fence,
+                "new_fence": fence_token,
+            }),
+        );
+        if !fence_monotonic {
+            self.violations.push(InvariantViolation {
+                invariant: "lock_fence_monotonic".to_string(),
+                key: resource.to_string(),
+                detail: format!(
+                    "non-monotonic fence token for {owner}: prev={prev_fence:?}, new={fence_token}"
+                ),
+            });
+        }
+        let high_water = prev_fence.map_or(fence_token, |p| p.max(fence_token));
+        self.last_fence_token
+            .insert(resource.to_string(), high_water);
+
         self.active_locks
             .insert(resource.to_string(), (owner.to_string(), fence_token));
     }
 
-    pub fn record_lock_released(&mut self, resource: &str, owner: &str) {
-        if let Some((existing, _)) = self.active_locks.get(resource)
+    pub fn record_lock_released(&mut self, resource: &str, owner: &str, fence_token: u64) {
+        if let Some((existing, active_fence)) = self.active_locks.get(resource)
             && existing == owner
+            && *active_fence == fence_token
         {
             self.active_locks.remove(resource);
         }
@@ -493,5 +528,27 @@ mod tests {
             }],
         );
         assert_eq!(oracle.violations()[0].invariant, "list_consistency");
+    }
+
+    #[test]
+    fn stale_same_owner_release_preserves_mutual_exclusion_tracking() {
+        let mut oracle = ConsistencyOracle::new(ProbeRegistry::new());
+        oracle.check_lock_acquired("key", "owner", 1);
+        oracle.check_lock_acquired("key", "owner", 2);
+        oracle.record_lock_released("key", "owner", 1);
+        oracle.check_lock_acquired("key", "contender", 3);
+        assert_eq!(oracle.violations()[0].invariant, "lock_mutual_exclusion");
+    }
+
+    #[test]
+    fn lock_fence_token_must_strictly_increase_across_sequential_acquisitions() {
+        let mut oracle = ConsistencyOracle::new(ProbeRegistry::new());
+        oracle.check_lock_acquired("bkt/res", "owner-1", 5);
+        oracle.record_lock_released("bkt/res", "owner-1", 5);
+        assert!(oracle.is_valid());
+
+        // Post-release re-acquisition with equal or lower fence token must violate!
+        oracle.check_lock_acquired("bkt/res", "owner-2", 5);
+        assert_eq!(oracle.violations()[0].invariant, "lock_fence_monotonic");
     }
 }

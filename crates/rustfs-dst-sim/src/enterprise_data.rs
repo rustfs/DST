@@ -170,7 +170,9 @@ pub async fn run_s3_tables_scenario(
                 .await
                 .unwrap();
                 disk.fsync_file("catalog/orders.json").await.unwrap();
-                disk.fsync_dir("catalog").await.unwrap();
+                crate::ecstore::fsync_dir_chain(&disk, "catalog")
+                    .await
+                    .unwrap();
             }
             ops += 1;
         }

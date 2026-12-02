@@ -2978,7 +2978,8 @@ pub async fn run_scanner_cross_duty_ordering_chaos_scenario(
                     json!({"node": node, "skew_ms": skew_ms}),
                 );
             }
-            FaultAction::BitrotShard { node, drive_idx } => {
+            FaultAction::BitrotShard { node, drive_idx }
+            | FaultAction::BitrotDrive { node, drive_idx } => {
                 if live_corrupt_slots.len() < max_tolerable_fault_drives
                     && site_a.inject_object_bitrot(
                         &node,

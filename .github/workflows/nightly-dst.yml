@@ -38,7 +38,7 @@ jobs:
           DST_TOPOLOGY: ${{ matrix.topology }}
         run: |
           mkdir -p dst-artifacts
-          start_seed="${DST_START_SEED:-$(((GITHUB_RUN_NUMBER - 1) * 500 + 1))}"
+          start_seed="${DST_START_SEED:-$(((GITHUB_RUN_NUMBER - 1) * DST_SEEDS + 1))}"
           cargo run --release -p rustfs-dst-cli -- run \
             --scenario all \
             --topology "$DST_TOPOLOGY" \
