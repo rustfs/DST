@@ -74,7 +74,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
-/// All supported deterministic simulation scenarios (7 core + 19 enterprise + 11 scanner + 4 composite + 7 gap = 48).
+/// All supported deterministic simulation scenarios.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ScenarioKind {
     // --- Core Storage & Consensus Scenarios (7) ---
@@ -166,6 +166,10 @@ pub enum ScenarioKind {
     PoolHotReloadExpansion,
     /// [C4] 4-phase zero-downtime pool decommission removal (decommission maintenance mode, undrained/self-removal/unresolved/write-gate guards, live drain + bitrot/WORM safety, Pool 0 physical retirement with unchanged surviving PIDs).
     PoolHotReloadDecommission,
+
+    // Declared beside the composite variants. `CORE` remains 7 and `COMPOSITE` remains 4.
+    /// [C5] Hot and cold pool expansion admission under RustFS STANDARD parity and documented CLI topology rules (`backlog#3412`).
+    PoolExpansionGates,
 
     // --- Gap scenarios. Issue numbers are intent, not a product pass. ---
     /// EC:0 / 1x1 missing data shard and Range GET fail closed (rustfs/rustfs#9764).
@@ -288,7 +292,7 @@ impl ScenarioKind {
         ScenarioKind::Ec1Heal,
     ];
 
-    pub const ALL: [ScenarioKind; 48] = [
+    pub const ALL: [ScenarioKind; 49] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -330,6 +334,7 @@ impl ScenarioKind {
         ScenarioKind::ExpansionRebalanceAllFeatures,
         ScenarioKind::PoolHotReloadExpansion,
         ScenarioKind::PoolHotReloadDecommission,
+        ScenarioKind::PoolExpansionGates,
         ScenarioKind::Ec0FailClosed,
         ScenarioKind::SuspendedVersioning,
         ScenarioKind::PostObjectSts,
@@ -384,6 +389,7 @@ impl ScenarioKind {
             Self::ExpansionRebalanceAllFeatures => "expansion-rebalance-all-features",
             Self::PoolHotReloadExpansion => "pool-hot-reload-expansion",
             Self::PoolHotReloadDecommission => "pool-hot-reload-decommission",
+            Self::PoolExpansionGates => "pool-expansion-gates",
             Self::Ec0FailClosed => "ec0-fail-closed",
             Self::SuspendedVersioning => "suspended-versioning",
             Self::PostObjectSts => "post-object-sts",
@@ -519,6 +525,9 @@ impl ScenarioKind {
             Self::PoolHotReloadDecommission => {
                 "[C4] Zero-downtime 4-phase live pool decommission removal with maintenance guards, drain safety, physical Pool 0 retirement, and preserved surviving PIDs"
             }
+            Self::PoolExpansionGates => {
+                "[C5] Hot and cold pool expansion admission under RustFS STANDARD parity and documented CLI topology rules"
+            }
             Self::Ec0FailClosed => {
                 "[G01/G20] SimECStore EC:0 and 1x1: a missing data shard must fail GET and Range GET, never 206 (intent: rustfs#9764)"
             }
@@ -581,6 +590,8 @@ pub struct ScenarioReport {
     pub trace_sha256: String,
     pub violations: Vec<InvariantViolation>,
     pub probes: BTreeMap<String, ProbeStats>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_trace: Vec<serde_json::Value>,
 }
 
 /// Execute a single deterministic simulation scenario on a single-threaded Tokio
@@ -607,6 +618,7 @@ fn run_turmoil_scenario(topology: TopologySpec, seed: u64) -> ScenarioReport {
             trace_sha256: rep.trace_sha256,
             violations: Vec::new(),
             probes: BTreeMap::new(),
+            model_trace: Vec::new(),
         },
         Err(err) => ScenarioReport {
             scenario: ScenarioKind::TurmoilTcpCluster,
@@ -621,6 +633,7 @@ fn run_turmoil_scenario(topology: TopologySpec, seed: u64) -> ScenarioReport {
                 detail: err,
             }],
             probes: BTreeMap::new(),
+            model_trace: Vec::new(),
         },
     }
 }
@@ -998,6 +1011,15 @@ async fn run_scenario_async(
             )
             .await;
         }
+        ScenarioKind::PoolExpansionGates => {
+            let (gate_ops, exercised) =
+                crate::expansion::run(seed, &cluster.probes, &mut trace).await;
+            ops = gate_ops;
+            // `cluster` is the unused outer harness. Hash the pools this
+            // scenario actually opened: their durable media and RPC traces.
+            // Those fingerprints stay out of the hot/cold manifest comparison.
+            trace.extend(exercised);
+        }
         ScenarioKind::Ec0FailClosed => {
             ops = run_ec0_fail_closed_scenario(
                 topology,
@@ -1069,6 +1091,20 @@ async fn run_scenario_async(
     let trace_sha256 = hash_trace(&cluster, &trace);
     let probes = cluster.probes.snapshot();
     let mut violations = oracle.violations().to_vec();
+    if scenario == ScenarioKind::PoolExpansionGates {
+        for required in crate::expansion::required_probes() {
+            if probes
+                .get(&required)
+                .is_none_or(|probe| probe.pass_count == 0)
+            {
+                violations.push(InvariantViolation {
+                    invariant: "model_coverage_missing".to_string(),
+                    key: required,
+                    detail: "required issue #3412 probe was not hit in this run".to_string(),
+                });
+            }
+        }
+    }
     for probe in probes.values().filter(|probe| probe.is_violated()) {
         let invariant = probe.id.strip_prefix("invariant.").unwrap_or(&probe.id);
         if !violations
@@ -1091,6 +1127,14 @@ async fn run_scenario_async(
         trace_sha256,
         violations,
         probes,
+        model_trace: if scenario == ScenarioKind::PoolExpansionGates {
+            trace
+                .into_iter()
+                .map(|event| serde_json::from_str(&event).unwrap_or(event.into()))
+                .collect()
+        } else {
+            Vec::new()
+        },
     }
 }
 

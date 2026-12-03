@@ -125,6 +125,10 @@ pub struct NodeLockService {
 }
 
 impl NodeLockService {
+    pub(crate) fn epoch_disk(&self) -> Arc<SimDiskIo> {
+        self.epoch_disk.clone()
+    }
+
     pub fn new(clock: SimClock) -> Self {
         Self::with_runtime(
             clock,

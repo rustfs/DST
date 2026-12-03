@@ -67,6 +67,8 @@ enum Command {
     },
     /// Execute each scenario twice with the same seed and compare both passing reports.
     VerifyDeterminism {
+        #[arg(long, default_value = "all")]
+        scenario: String,
         #[arg(long, default_value = "4x4")]
         topology: TopologyKind,
         #[arg(long, default_value_t = 2026)]
@@ -119,7 +121,9 @@ fn parse_scenario_token(token: &str) -> Result<Vec<ScenarioKind>, String> {
             ScenarioKind::ExpansionRebalanceAllFeatures,
             ScenarioKind::PoolHotReloadExpansion,
             ScenarioKind::PoolHotReloadDecommission,
+            ScenarioKind::PoolExpansionGates,
         ]),
+        "expansion-gates" => Ok(vec![ScenarioKind::PoolExpansionGates]),
         "hot-reload" => Ok(vec![
             ScenarioKind::PoolHotReloadExpansion,
             ScenarioKind::PoolHotReloadDecommission,
@@ -186,6 +190,7 @@ fn run_case(
                     detail: detail.to_string(),
                 }],
                 probes: Default::default(),
+                model_trace: Vec::new(),
             }
         }
     }
@@ -223,14 +228,25 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
-        Command::VerifyDeterminism { topology, seed } => {
+        Command::VerifyDeterminism {
+            scenario,
+            topology,
+            seed,
+        } => {
+            let scenarios = match parse_scenarios(&scenario) {
+                Ok(scenarios) => scenarios,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
             ProbeRegistry::new().emit_setup_complete(serde_json::json!({
                 "mode": "verify-determinism",
                 "topology": topology.to_string(),
                 "seed": seed,
             }));
             let mut ok = true;
-            for scenario in ScenarioKind::ALL {
+            for scenario in scenarios {
                 let r1 = run_case(scenario, topology, seed, run_scenario);
                 let r2 = run_case(scenario, topology, seed, run_scenario);
                 if !r1.passed || r1 != r2 {
@@ -311,12 +327,15 @@ fn main() -> ExitCode {
 
             let aggregate_probes = ProbeRegistry::new();
             let mut failures = Vec::new();
+            let mut model_runs = Vec::new();
             let mut total_ops = 0u64;
             for report in reports {
                 total_ops += report.operations;
                 aggregate_probes.merge_from(&report.probes);
                 if !report.passed {
                     failures.push(report);
+                } else if report.scenario == ScenarioKind::PoolExpansionGates {
+                    model_runs.push(report);
                 }
             }
 
@@ -332,6 +351,7 @@ fn main() -> ExitCode {
 
             if json {
                 let summary = serde_json::json!({
+                    "evidence_kind": "dst_model",
                     "topology": topology.to_string(),
                     "scenarios": scenarios.iter().map(|scenario| scenario.slug()).collect::<Vec<_>>(),
                     "start_seed": range.start(),
@@ -343,6 +363,7 @@ fn main() -> ExitCode {
                     "total_operations": total_ops,
                     "probes": aggregate_probes.snapshot(),
                     "unhit_must_hit_probes": unhit,
+                    "expansion_gate_reports": model_runs,
                     "failures": failures,
                 });
                 println!(
