@@ -26,7 +26,7 @@ use rustfs_dst_runtime::rng::{RngSource, SimRng};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
 
@@ -43,6 +43,36 @@ const PAIRS: [&str; 6] = [
     "mixed-width",
     "multiple-sets",
 ];
+
+/// Durable-state and network fingerprints from pools the scenario actually runs.
+/// These stay out of the hot/cold manifest comparison and join the determinism hash.
+#[derive(Clone, Default)]
+struct FingerprintLog {
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+impl FingerprintLog {
+    fn record(&self, event: String) {
+        self.events
+            .lock()
+            .expect("fingerprint log poisoned")
+            .push(event);
+    }
+
+    fn drain(self) -> Vec<String> {
+        std::mem::take(&mut self.events.lock().expect("fingerprint log poisoned"))
+    }
+}
+
+fn hex32(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PoolSpec {
@@ -363,6 +393,9 @@ struct Deployment {
     config: Config,
     config_disks: BTreeMap<usize, Arc<SimDiskIo>>,
     pools: BTreeMap<usize, PoolRuntime>,
+    fingerprints: FingerprintLog,
+    /// Set once `restart` has already recorded the pre-reopen fingerprint.
+    sealed: bool,
 }
 
 async fn write_durable(disk: &SimDiskIo, path: &str, data: Bytes) -> Result<(), GateError> {
@@ -384,13 +417,19 @@ fn read_durable<T: serde::de::DeserializeOwned>(
 }
 
 impl Deployment {
-    async fn start(config: Config, seed: u64) -> Result<Self, GateError> {
+    async fn start(
+        config: Config,
+        seed: u64,
+        fingerprints: FingerprintLog,
+    ) -> Result<Self, GateError> {
         validate_startup(&config)?;
         let mut cluster = Self {
             seed,
             config: Vec::new(),
             config_disks: BTreeMap::new(),
             pools: BTreeMap::new(),
+            fingerprints,
+            sealed: false,
         };
         Self::install(seed, &mut cluster.config_disks, &config, Commit::Normal).await?;
         cluster.provision_missing_pools(&config).await?;
@@ -505,18 +544,18 @@ impl Deployment {
         self.restart()
     }
 
-    fn restart(self) -> Result<Self, GateError> {
+    fn restart(mut self) -> Result<Self, GateError> {
+        self.capture("reopen");
+        self.sealed = true;
         for disk in self.config_disks.values() {
             disk.crash_and_reboot();
         }
         let saved = self.read_startup_config()?;
         let parity = standard_parity(&saved)?;
-        let Self {
-            seed,
-            config_disks,
-            pools,
-            ..
-        } = self;
+        let seed = self.seed;
+        let fingerprints = self.fingerprints.clone();
+        let config_disks = std::mem::take(&mut self.config_disks);
+        let pools = std::mem::take(&mut self.pools);
         let media: BTreeMap<_, _> = pools
             .into_iter()
             .map(|(id, pool)| (id, pool.media()))
@@ -534,6 +573,8 @@ impl Deployment {
             config: saved,
             config_disks,
             pools: new_pools?,
+            fingerprints,
+            sealed: false,
         })
     }
 
@@ -639,14 +680,95 @@ impl Deployment {
             .copied()
             .filter(|entry| entry.spec.id != id)
             .collect();
-        // The server-wide environment setting survives retirement of pool 0.
-        if let Some(explicit) = self.config[0].spec.standard_parity {
-            retained[0].spec.standard_parity = Some(explicit);
+        // The first pool fixes cluster STANDARD parity, including a value
+        // implied by its width. Persist that resolved value on the survivor.
+        if id == self.config[0].spec.id {
+            let parity = standard_parity(&self.config)?;
+            retained[0].spec.standard_parity = Some(parity);
         }
         Self::install(self.seed, &mut self.config_disks, &retained, Commit::Normal).await?;
         self.config = retained;
+        self.capture("retire");
         self.pools.remove(&id);
         Ok(())
+    }
+
+    fn capture(&self, reason: &str) {
+        let pools: Vec<_> = self
+            .pools
+            .iter()
+            .map(|(id, pool)| {
+                let sets: Vec<_> = pool
+                    .sets
+                    .iter()
+                    .enumerate()
+                    .map(|(set, cluster)| {
+                        let network: Vec<_> = cluster
+                            .network
+                            .trace_snapshot()
+                            .into_iter()
+                            .map(|event| {
+                                json!({
+                                    "seq": event.seq,
+                                    "at_ms": event.at_ms,
+                                    "from": event.from,
+                                    "to": event.to,
+                                    "method": event.method,
+                                    "outcome": event.outcome,
+                                })
+                            })
+                            .collect();
+                        let locks: Vec<_> = cluster
+                            .nodes
+                            .keys()
+                            .map(|node| {
+                                json!({
+                                    "node": node,
+                                    "durable": hex32(
+                                        &cluster.lock_services[node]
+                                            .epoch_disk()
+                                            .durable_state_hash(),
+                                    ),
+                                })
+                            })
+                            .collect();
+                        json!({
+                            "set": set,
+                            "durable": hex32(&cluster.all_durable_state_hash()),
+                            "locks": locks,
+                            "network": network,
+                        })
+                    })
+                    .collect();
+                json!({"id": id, "sets": sets})
+            })
+            .collect();
+        let config_disks: Vec<_> = self
+            .config_disks
+            .iter()
+            .map(|(host, disk)| {
+                json!({
+                    "host": host,
+                    "durable": hex32(&disk.durable_state_hash()),
+                })
+            })
+            .collect();
+        self.fingerprints.record(
+            json!({
+                "pool_fingerprint": reason,
+                "config_disks": config_disks,
+                "pools": pools,
+            })
+            .to_string(),
+        );
+    }
+}
+
+impl Drop for Deployment {
+    fn drop(&mut self) {
+        if !self.sealed {
+            self.capture("discard");
+        }
     }
 }
 
@@ -750,7 +872,11 @@ fn require(condition: bool, detail: impl Into<String>) -> Result<(), GateError> 
     }
 }
 
-async fn startup_matrix(seed: u64, checks: &mut Checks<'_>) -> Result<(), GateError> {
+async fn startup_matrix(
+    seed: u64,
+    checks: &mut Checks<'_>,
+    log: &FingerprintLog,
+) -> Result<(), GateError> {
     let layout = |sets, width, parity| {
         Ok(Geometry {
             sets,
@@ -830,7 +956,7 @@ async fn startup_matrix(seed: u64, checks: &mut Checks<'_>) -> Result<(), GateEr
             Err(GateError::Width),
         ),
     ] {
-        let deployed = Deployment::start(initial(candidate), seed).await;
+        let deployed = Deployment::start(initial(candidate), seed, log.clone()).await;
         let observed = match deployed {
             Ok(cluster) => {
                 let pool = &cluster.pools[&0];
@@ -863,7 +989,11 @@ fn config_reads(cluster: &Deployment) -> BTreeMap<usize, Option<Bytes>> {
         .collect()
 }
 
-async fn rejected_expansions(seed: u64, checks: &mut Checks<'_>) -> Result<(), GateError> {
+async fn rejected_expansions(
+    seed: u64,
+    checks: &mut Checks<'_>,
+    log: &FingerprintLog,
+) -> Result<(), GateError> {
     let default_w8 = spec(0, 2, 4, None, None);
     let configured_w8 = spec(0, 2, 4, Some(8), Some(2));
     let singleton = spec(0, 1, 1, None, None);
@@ -926,7 +1056,7 @@ async fn rejected_expansions(seed: u64, checks: &mut Checks<'_>) -> Result<(), G
     ] {
         let base = initial(base);
         let target = append(&base, added);
-        let mut hot = Deployment::start(base.clone(), seed).await?;
+        let mut hot = Deployment::start(base.clone(), seed, log.clone()).await?;
         let initial_payload = b"baseline stays visible when rejected";
         let original = hot
             .put(0, "n1", "rejected-keeps-data", initial_payload)
@@ -949,9 +1079,9 @@ async fn rejected_expansions(seed: u64, checks: &mut Checks<'_>) -> Result<(), G
                     == original,
             format!("{name}: rejection changed state"),
         )?;
-        let cold = Deployment::start(base, seed).await?;
+        let cold = Deployment::start(base, seed, log.clone()).await?;
         let cold_result = cold.cold_expand(target.clone()).await.err();
-        let startup_result = Deployment::start(target, seed).await.err();
+        let startup_result = Deployment::start(target, seed, log.clone()).await.err();
         require(
             cold_result.as_ref() == Some(&expected) && startup_result.as_ref() == Some(&expected),
             format!(
@@ -964,7 +1094,7 @@ async fn rejected_expansions(seed: u64, checks: &mut Checks<'_>) -> Result<(), G
     let initial = initial(snmd);
     let mut changed = append(&initial, snmd.on_new_hosts(1));
     changed[0].spec.width = Some(2);
-    let mut live = Deployment::start(initial.clone(), seed).await?;
+    let mut live = Deployment::start(initial.clone(), seed, log.clone()).await?;
     let before = config_reads(&live);
     require(
         live.hot_expand(changed.clone(), Commit::Normal).await == Err(GateError::NotAppend)
@@ -980,10 +1110,14 @@ async fn rejected_expansions(seed: u64, checks: &mut Checks<'_>) -> Result<(), G
     Ok(())
 }
 
-async fn persistence_faults(seed: u64, checks: &mut Checks<'_>) -> Result<(), GateError> {
+async fn persistence_faults(
+    seed: u64,
+    checks: &mut Checks<'_>,
+    log: &FingerprintLog,
+) -> Result<(), GateError> {
     let base = spec(0, 2, 2, Some(4), Some(2));
     let target = append(&initial(base), base.on_new_hosts(1));
-    let mut live = Deployment::start(initial(base), seed).await?;
+    let mut live = Deployment::start(initial(base), seed, log.clone()).await?;
     let saved = live.put(0, "n1", "before-failure", b"original").await?;
     let before = config_reads(&live);
     let disk = live.config_disks[&(base.first_host + 1)].clone();
@@ -1049,9 +1183,9 @@ async fn persistence_faults(seed: u64, checks: &mut Checks<'_>) -> Result<(), Ga
     Ok(())
 }
 
-async fn runtime_only_config(seed: u64) -> Result<(), GateError> {
+async fn runtime_only_config(seed: u64, log: &FingerprintLog) -> Result<(), GateError> {
     let base = spec(0, 1, 4, None, None);
-    let mut live = Deployment::start(initial(base), seed).await?;
+    let mut live = Deployment::start(initial(base), seed, log.clone()).await?;
     let target = append(&live.config, base.on_new_hosts(1));
     let old = live
         .put(0, "n1", "before-inline-only", b"on-disk baseline")
@@ -1077,11 +1211,15 @@ async fn runtime_only_config(seed: u64) -> Result<(), GateError> {
     )
 }
 
-async fn default_parity_inherited(seed: u64, checks: &mut Checks<'_>) -> Result<(), GateError> {
+async fn default_parity_inherited(
+    seed: u64,
+    checks: &mut Checks<'_>,
+    log: &FingerprintLog,
+) -> Result<(), GateError> {
     let first = spec(0, 1, 2, None, None);
-    let mut hot = Deployment::start(initial(first), seed).await?;
+    let mut hot = Deployment::start(initial(first), seed, log.clone()).await?;
     let target = append(&hot.config, spec(1, 1, 4, None, None));
-    let cold = Deployment::start(initial(first), seed)
+    let cold = Deployment::start(initial(first), seed, log.clone())
         .await?
         .cold_expand(target.clone())
         .await?;
@@ -1095,16 +1233,37 @@ async fn default_parity_inherited(seed: u64, checks: &mut Checks<'_>) -> Result<
             "joining pool replaced the cluster-default parity with its own default",
         )?;
     }
+    retire_inherited_parity(hot).await?;
+    retire_inherited_parity(cold).await?;
     checks.evidence(
-        json!({"first_pool_width": 2, "joining_pool_width": 4, "effective_cluster_parity": 1}),
+        json!({"first_pool_width": 2, "joining_pool_width": 4, "effective_cluster_parity": 1, "retired_pool0_parity": 1}),
     );
     Ok(())
 }
 
-async fn drift(seed: u64, peer: bool) -> Result<(), GateError> {
+async fn retire_inherited_parity(mut cluster: Deployment) -> Result<(), GateError> {
+    cluster
+        .change_state(0, State::Active, State::Draining)
+        .await?;
+    cluster
+        .change_state(0, State::Draining, State::Complete)
+        .await?;
+    cluster.drop_pool(0).await?;
+    let cluster = cluster.restart()?;
+    require(
+        cluster.config.len() == 1
+            && cluster.config[0].spec.id == 1
+            && cluster.config[0].spec.standard_parity == Some(1)
+            && cluster.pools[&1].sets[0].topology.parity_shards == 1
+            && cluster.pools[&1].sets[0].topology.total_drives == 4,
+        "retirement dropped the inherited cluster parity",
+    )
+}
+
+async fn drift(seed: u64, peer: bool, log: &FingerprintLog) -> Result<(), GateError> {
     let base = spec(0, 2, 2, Some(4), Some(2));
     let target = append(&initial(base), base.on_new_hosts(1));
-    let mut live = Deployment::start(initial(base), seed).await?;
+    let mut live = Deployment::start(initial(base), seed, log.clone()).await?;
     live.hot_expand(target, Commit::Normal).await?;
     if peer {
         let disk = &live.config_disks[&(base.first_host + 1)];
@@ -1129,10 +1288,14 @@ async fn drift(seed: u64, peer: bool) -> Result<(), GateError> {
     )
 }
 
-async fn host_quorum(seed: u64, checks: &mut Checks<'_>) -> Result<(), GateError> {
+async fn host_quorum(
+    seed: u64,
+    checks: &mut Checks<'_>,
+    log: &FingerprintLog,
+) -> Result<(), GateError> {
     for (nodes, parity, read, write) in [(2, 2, 2, 3), (3, 3, 3, 4)] {
         let base = spec(0, nodes, 2, None, None);
-        let cluster = Deployment::start(initial(base), seed).await?;
+        let cluster = Deployment::start(initial(base), seed, log.clone()).await?;
         let original = cluster
             .put(0, "n1", "before-node-loss", b"committed")
             .await?;
@@ -1457,9 +1620,10 @@ async fn expansion_path(
     addition: PoolSpec,
     hot: bool,
     checks: &mut Checks<'_>,
+    log: &FingerprintLog,
 ) -> Result<(Config, Vec<ObjectSummary>, Vec<ObjectSummary>), GateError> {
     let mode = if hot { "hot" } else { "cold" };
-    let mut cluster = Deployment::start(initial(base), seed).await?;
+    let mut cluster = Deployment::start(initial(base), seed, log.clone()).await?;
     let mut expected = seed_objects(&cluster, seed).await?;
     let target = append(&cluster.config, addition);
     let format_hashes: Vec<_> = cluster.pools[&0]
@@ -1527,7 +1691,12 @@ async fn expansion_path(
     Ok((target, after_restart, final_inventory))
 }
 
-pub(crate) async fn run(seed: u64, probes: &ProbeRegistry, trace: &mut Vec<String>) -> u64 {
+pub(crate) async fn run(
+    seed: u64,
+    probes: &ProbeRegistry,
+    trace: &mut Vec<String>,
+) -> (u64, Vec<String>) {
+    let log = FingerprintLog::default();
     for id in required_probes() {
         probes.register_must_hit(&id, AssertionKind::Reachable);
     }
@@ -1543,20 +1712,20 @@ pub(crate) async fn run(seed: u64, probes: &ProbeRegistry, trace: &mut Vec<Strin
         "hot_execution": "file-first-model-adapter",
     }));
 
-    let result = startup_matrix(seed, &mut checks).await;
+    let result = startup_matrix(seed, &mut checks, &log).await;
     checks.step("startup_matrix", result);
-    let result = rejected_expansions(seed, &mut checks).await;
+    let result = rejected_expansions(seed, &mut checks, &log).await;
     checks.step("rejection_matrix", result);
-    let result = persistence_faults(seed, &mut checks).await;
+    let result = persistence_faults(seed, &mut checks, &log).await;
     checks.step("persist_failure", result);
-    checks.step("runtime_only_config", runtime_only_config(seed).await);
-    let result = default_parity_inherited(seed, &mut checks).await;
+    checks.step("runtime_only_config", runtime_only_config(seed, &log).await);
+    let result = default_parity_inherited(seed, &mut checks, &log).await;
     checks.step("default_parity_inherited", result);
-    let result = drift(seed, true).await;
+    let result = drift(seed, true, &log).await;
     checks.step("peer_drift", result);
-    let result = drift(seed, false).await;
+    let result = drift(seed, false, &log).await;
     checks.step("disk_format_drift", result);
-    let result = host_quorum(seed, &mut checks).await;
+    let result = host_quorum(seed, &mut checks, &log).await;
     checks.step("host_quorum", result);
 
     let two_drives = spec(0, 1, 2, Some(2), None);
@@ -1592,8 +1761,8 @@ pub(crate) async fn run(seed: u64, probes: &ProbeRegistry, trace: &mut Vec<Strin
             spec(1, 1, 8, Some(4), None),
         ),
     ] {
-        let hot = expansion_path(pair, seed, base, addition, true, &mut checks).await;
-        let cold = expansion_path(pair, seed, base, addition, false, &mut checks).await;
+        let hot = expansion_path(pair, seed, base, addition, true, &mut checks, &log).await;
+        let cold = expansion_path(pair, seed, base, addition, false, &mut checks, &log).await;
         let comparison = match (&hot, &cold) {
             (Ok(hot), Ok(cold)) => {
                 checks.evidence(json!({"pair": pair, "topology": hot.0, "after_restart": hot.1, "after_retirement": hot.2}));
@@ -1608,5 +1777,7 @@ pub(crate) async fn run(seed: u64, probes: &ProbeRegistry, trace: &mut Vec<Strin
         };
         checks.step(&format!("{pair}.equal"), comparison);
     }
-    checks.operations
+    // Fingerprints are recorded before each reopen or pool discard. They are
+    // returned separately from the hot/cold manifest comparison above.
+    (checks.operations, log.drain())
 }

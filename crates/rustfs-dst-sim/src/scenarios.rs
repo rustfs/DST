@@ -1012,7 +1012,13 @@ async fn run_scenario_async(
             .await;
         }
         ScenarioKind::PoolExpansionGates => {
-            ops = crate::expansion::run(seed, &cluster.probes, &mut trace).await;
+            let (gate_ops, exercised) =
+                crate::expansion::run(seed, &cluster.probes, &mut trace).await;
+            ops = gate_ops;
+            // `cluster` is the unused outer harness. Hash the pools this
+            // scenario actually opened: their durable media and RPC traces.
+            // Those fingerprints stay out of the hot/cold manifest comparison.
+            trace.extend(exercised);
         }
         ScenarioKind::Ec0FailClosed => {
             ops = run_ec0_fail_closed_scenario(

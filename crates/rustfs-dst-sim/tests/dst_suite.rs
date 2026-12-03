@@ -53,6 +53,29 @@ fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
                     }),
                     "pool expansion evidence missing admission_policy_commit"
                 );
+                assert!(
+                    report.model_trace.iter().any(|event| {
+                        event.get("pool_fingerprint").is_some()
+                            && event["pools"].as_array().is_some_and(|pools| {
+                                pools.iter().any(|pool| {
+                                    pool["sets"].as_array().is_some_and(|sets| {
+                                        sets.iter().any(|set| {
+                                            set["durable"]
+                                                .as_str()
+                                                .is_some_and(|hash| hash.len() == 64)
+                                                && set["network"].as_array().is_some_and(|events| {
+                                                    events.iter().any(|rpc| {
+                                                        rpc.get("method").is_some()
+                                                            && rpc.get("seq").is_some()
+                                                    })
+                                                })
+                                        })
+                                    })
+                                })
+                            })
+                    }),
+                    "expansion determinism hash is missing exercised pool durable state and network traces"
+                );
             }
         }
     }
