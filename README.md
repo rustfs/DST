@@ -37,7 +37,7 @@ Inspired by FoundationDB's Flow simulator, Tokio [`turmoil`](https://github.com/
 |---|---|
 | [`rustfs-dst-runtime`](crates/rustfs-dst-runtime) | Unified traits (`Clock`, `RngSource`, `Network`, `DiskIo`, `RuntimeEnv`) with production implementations, deterministic in-memory simulators (`SimClock`, `SimRng`, `SimNetwork`, `SimDiskIo` with both clean un-fsynced drop and ALICE/CrashMonkey 4 KiB dirty-subset & 512 B sector-tear power-loss modes), Tokio `turmoil` virtual TCP adapter, and a compile-time `madsim` cfg hook. |
 | [`rustfs-dst-faults`](crates/rustfs-dst-faults) | Two-stage deterministic `Buggify` injector, zero-cost declarative macros (`dst_buggify!`, `dst_assert_always!`, `dst_assert_sometimes!`, `dst_assert_reachable!`, `dst_assert_unreachable!`), `CodeProbe` coverage tracker (`ProbeRegistry`) with live `unhit_must_hit()` gating and Antithesis-compatible JSONL output, drive-targeted `CrashPoint` registry, and `SwizzleClogScheduler`. |
-| [`rustfs-dst-sim`](crates/rustfs-dst-sim) | Standalone behavioral models of RustFS distributed erasure-coded storage (`SimECStore`) with GF(2^8) Cauchy Reed-Solomon, `xl.meta` atomic two-phase commit, crash-safe quorum locking with storage-node fencing, online healing, Turmoil TCP quorum tests, 48 scenarios, and a 6-invariant `ConsistencyOracle`. |
+| [`rustfs-dst-sim`](crates/rustfs-dst-sim) | Standalone behavioral models of RustFS distributed erasure-coded storage (`SimECStore`) with GF(2^8) Cauchy Reed-Solomon, `xl.meta` atomic two-phase commit, crash-safe quorum locking with storage-node fencing, online healing, Turmoil TCP quorum tests, 49 scenarios, and a 6-invariant `ConsistencyOracle`. |
 | [`rustfs-dst-cli`](crates/rustfs-dst-cli) | Parallel multi-seed runner (`rustfs-dst run`), single-seed bit-exact reproducer (`rustfs-dst repro`), and determinism prover (`rustfs-dst verify-determinism`). |
 
 ## Verified Invariants
@@ -62,7 +62,7 @@ cargo run --release -p rustfs-dst-cli -- verify-determinism --topology 4x4 --see
 cargo run --release -p rustfs-dst-cli -- verify-determinism --topology 3x2 --seed 2026
 cargo run --release -p rustfs-dst-cli -- verify-determinism --topology 4x2 --seed 2026
 
-# Run a multi-seed parallel DST campaign across all 48 scenarios
+# Run a multi-seed parallel DST campaign across all 49 scenarios
 cargo run --release -p rustfs-dst-cli -- run --scenario all --topology 4x4 --seeds 25
 cargo run --release -p rustfs-dst-cli -- run --scenario all --topology 3x2 --seeds 25
 cargo run --release -p rustfs-dst-cli -- run --scenario all --topology 4x2 --seeds 25
@@ -70,6 +70,18 @@ cargo run --release -p rustfs-dst-cli -- run --scenario all --topology 4x2 --see
 # Replay a single failing seed deterministically
 cargo run --release -p rustfs-dst-cli -- repro --scenario swizzle-clog-chaos --topology 4x4 --seed 42
 ```
+
+## Pool Expansion Gates
+
+```bash
+cargo run --release -p rustfs-dst-cli -- run --scenario expansion-gates --start-seed 2026 --seeds 5 --json
+cargo run --release -p rustfs-dst-cli -- verify-determinism --scenario expansion-gates --seed 2026
+cargo run --release -p rustfs-dst-cli -- repro --scenario pool-expansion-gates --seed 2026
+```
+
+Each seed tests startup and paired cold expansion and file-first hot adapter fixtures. Admission follows RustFS STANDARD parity and the documented CLI topology rules. Erasure widths from 2 through 16 must divide the pool drive count. The effective cluster-wide STANDARD parity must fit every pool. The suite covers standalone EC:0, 2- and 3-drive pools at EC:1, 3×2 with width 6 and default EC:3, and expansion from width 8 to width 4 under explicit EC:2. A standalone path cannot be appended as a separate pool through the documented CLI expansion route.
+
+The `--topology` option selects the legacy harness preset. JSON reports record the accepted topologies, semantic manifests and required phase probes as `dst_model` evidence. The release gate obtains live binary evidence from the real-cluster suites.
 
 ## Supported Topologies
 
@@ -86,7 +98,7 @@ cargo run --release -p rustfs-dst-cli -- repro --scenario swizzle-clog-chaos --t
 
 ## Documentation
 
-- [Coverage Matrix (7 Core + 19 Enterprise + 11 Scanner + 4 Composite + 7 Gap)](docs/coverage-matrix.md)
+- [Coverage Matrix](docs/coverage-matrix.md)
 - [Architecture & Upstream Trait Adoption Blueprint (`rustfs/rustfs`)](docs/architecture.md)
 - [Production-Code-Grounded `rustfs/rustfs` ↔ `rustfs/DST` Trait Refactoring & `cargo-fuzz` Engineering Blueprint (中文)](docs/production-dst-and-fuzz-blueprint.zh-CN.md)
 - [Simulation Backends: In-Process, Turmoil, Madsim & Antithesis](docs/antithesis.md)

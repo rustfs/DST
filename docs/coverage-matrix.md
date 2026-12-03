@@ -1,6 +1,6 @@
 # RustFS DST Coverage Matrix
 
-> **Model Scope Note**: All 48 scenarios below execute against standalone deterministic behavioral models (`SimECStore`, `QuorumLockClient`, Turmoil TCP quorum model, and domain simulators in `crates/rustfs-dst-sim`) built over `rustfs-dst-runtime`. Upstream `rustfs/rustfs` production crates are not yet linked into this workspace.
+> All 49 scenarios execute against standalone deterministic behavioral models (`SimECStore`, `QuorumLockClient`, the Turmoil TCP quorum model, and domain simulators in `crates/rustfs-dst-sim`) built over `rustfs-dst-runtime`. Use the live RustFS binary suites for release evidence.
 
 ## Core Storage & Consensus Scenarios (7, `--scenario core`)
 
@@ -60,6 +60,14 @@ Mapped to real `rustfs/rustfs` and `rustfs/backlog` scanner, heal, bitrot, MRF, 
 | C2 | `expansion-rebalance-all-features` | Multi-Pool Composite | Live `3x2`/`4x4` expansion + Cross-Pool Rebalance under concurrent S3 CRUD, Multipart, CAS, WORM, ILM tag expiration, Quota, and source-shard bitrot RS-healing |
 | C3 | `pool-hot-reload-expansion` | Zero-Downtime Hot-Reload Expansion | 4-phase Nginx-style maintenance mode (`flock` config pin, `rebalance`/`decommission` 409 guards, malformed syntax rejection, clean `apply=false` abort), fail-closed preflight (`formats_ready`, foreign `deployment_id`, clock skew, `RLIMIT_NOFILE`), 2PC joining-peer barrier preventing `BootstrapLocalTarget` writes, 3 consecutive expansions on `3x2` (1→4 pools) and 2 on `4x4`/`4x2` with strictly unchanged `MainPID`, synced `HealManager` generation, and converged fleet capability proofs |
 | C4 | `pool-hot-reload-decommission` | Zero-Downtime Hot-Reload Decommission | Decommission maintenance mode, undrained-pool / self-removal / unresolved-entry / write-gate fail-closed guards, live drain under concurrent overwrites, deletes, WORM Compliance+LegalHold, source bitrot, and mid-move crash, atomic RCU removal + physical Pool 0 node retirement with strictly unchanged surviving `MainPID`, 100% SHA-256 durability, and exact `ListObjectsV2` |
+
+## Pool Expansion Admission (1, `--scenario expansion-gates`)
+
+`PoolExpansionGates` is declared beside the composite variants. `CORE` remains the 7 storage and consensus scenarios. `COMPOSITE` remains the 4 `--scenario composite` scenarios.
+
+| # | Scenario Slug | Domain | Chaos States & Key Invariants |
+|---:|---|---|---|
+| C5 | `pool-expansion-gates` | `backlog#3412` | Models RustFS STANDARD parity and documented CLI topology admission, including width 2 and 3, default width 6/EC:3 and compatible mixed widths. Paired cold and file-first hot adapter runs check persisted config, reject a runtime-only update after restart, validate set and shard inventories, exercise node-loss quorum, and resume decommission after a crash in the destination commit window. |
 
 ## Gap Scenarios (7, `--scenario gaps`)
 

@@ -1068,6 +1068,8 @@ pub struct SimCluster {
     multipart_sessions: BTreeMap<String, MultipartSession>,
 }
 
+pub(crate) type ClusterMedia = BTreeMap<String, (Vec<Arc<SimDiskIo>>, Arc<SimDiskIo>)>;
+
 impl SimCluster {
     pub fn new(topology: TopologySpec, seed: u64) -> Self {
         Self::new_with_config(topology, seed, ClusterSimConfig::default())
@@ -1086,6 +1088,43 @@ impl SimCluster {
         clock: SimClock,
         config: ClusterSimConfig,
     ) -> Self {
+        Self::open_with_media(topology, seed, clock, config, None)
+    }
+
+    pub(crate) fn media(&self) -> ClusterMedia {
+        self.nodes
+            .iter()
+            .map(|(id, node)| {
+                (
+                    id.clone(),
+                    (node.disks.clone(), self.lock_services[id].epoch_disk()),
+                )
+            })
+            .collect()
+    }
+
+    /// Start fresh RPC handlers and lock services over a prior process's durable media.
+    pub(crate) fn reopen(topology: TopologySpec, seed: u64, media: &ClusterMedia) -> Self {
+        let config = ClusterSimConfig {
+            buggify_prob: 0.0,
+            ..Default::default()
+        };
+        for (data, lock) in media.values() {
+            for disk in data.iter().chain([lock]) {
+                disk.crash_and_reboot();
+            }
+        }
+        let clock = SimClock::new().with_auto_advance(config.auto_advance_clock);
+        Self::open_with_media(topology, seed, clock, config, Some(media))
+    }
+
+    fn open_with_media(
+        topology: TopologySpec,
+        seed: u64,
+        clock: SimClock,
+        config: ClusterSimConfig,
+        media: Option<&ClusterMedia>,
+    ) -> Self {
         let rng = SimRng::from_seed(seed);
         let network = SimNetwork::new(clock.clone(), rng.fork("network"));
         let crashes = CrashRegistry::new();
@@ -1095,18 +1134,34 @@ impl SimCluster {
         let mut nodes = BTreeMap::new();
         let mut lock_services = BTreeMap::new();
         for node_id in topology.node_ids() {
-            let env = SimNodeEnv::new_with_disk_perf(
-                node_id.clone(),
-                &clock,
-                &rng,
-                network.clone(),
-                topology.drives_per_node,
-                config.disk_perf.clone(),
-            );
-            let lock_disk = Arc::new(SimDiskIo::new(
-                format!("{node_id}:lock"),
-                env.rng.fork("lock-epoch-disk"),
-            ));
+            let (env, lock_disk) = if let Some(media) = media {
+                let (disks, lock_disk) = &media[&node_id];
+                assert_eq!(disks.len(), topology.drives_per_node);
+                (
+                    SimNodeEnv {
+                        node_id: node_id.clone(),
+                        clock: clock.for_node(&node_id),
+                        rng: rng.fork(&format!("node:{node_id}")),
+                        network: network.clone(),
+                        disks: disks.clone(),
+                    },
+                    lock_disk.clone(),
+                )
+            } else {
+                let env = SimNodeEnv::new_with_disk_perf(
+                    node_id.clone(),
+                    &clock,
+                    &rng,
+                    network.clone(),
+                    topology.drives_per_node,
+                    config.disk_perf.clone(),
+                );
+                let lock_disk = Arc::new(SimDiskIo::new(
+                    format!("{node_id}:lock"),
+                    env.rng.fork("lock-epoch-disk"),
+                ));
+                (env, lock_disk)
+            };
             let lock_svc = NodeLockService::with_runtime(
                 env.clock.clone(),
                 lock_disk,
@@ -1450,7 +1505,7 @@ impl SimCluster {
         conditions: PutConditions,
     ) -> Result<PutResult, StoreError> {
         self.commit_object_inner(
-            via_node, bucket, key, payload, false, conditions, false, None,
+            via_node, bucket, key, payload, false, conditions, false, None, None,
         )
         .await
     }
@@ -1471,6 +1526,32 @@ impl SimCluster {
             PutConditions::default(),
             false,
             None,
+            None,
+        )
+        .await
+    }
+
+    /// Copy an existing committed version during modelled pool data movement.
+    pub(crate) async fn copy_live_version(
+        &self,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+        object: &GetResult,
+    ) -> Result<PutResult, StoreError> {
+        self.commit_object_inner(
+            via_node,
+            bucket,
+            key,
+            &object.payload,
+            false,
+            PutConditions {
+                if_none_match_any: true,
+                ..Default::default()
+            },
+            false,
+            None,
+            Some((object.generation, &object.version_id)),
         )
         .await
     }
@@ -1495,6 +1576,7 @@ impl SimCluster {
             PutConditions::default(),
             false,
             Some(fence_token),
+            None,
         )
         .await
     }
@@ -1510,6 +1592,7 @@ impl SimCluster {
         conditions: PutConditions,
         is_multipart_commit: bool,
         explicit_fence: Option<u64>,
+        copied_version: Option<(u64, &str)>,
     ) -> Result<PutResult, StoreError> {
         let resource = format!("{bucket}/{key}");
         let lock_client = self.lock_client(via_node);
@@ -1550,7 +1633,7 @@ impl SimCluster {
         // Enforce S3 conditional write headers (`If-None-Match: *` and `If-Match`).
         if conditions.if_none_match_any
             && let Some(cur) = &current_latest
-            && !cur.is_delete_marker
+            && (!cur.is_delete_marker || copied_version.is_some())
         {
             if let Some(ref lease) = lease_opt {
                 lock_client.release(lease).await;
@@ -1582,11 +1665,15 @@ impl SimCluster {
             }
         }
 
-        let next_gen = current_latest
-            .as_ref()
-            .map(|m| m.generation + 1)
-            .unwrap_or(1);
-        let version_id = self.rng.gen_uuid_v4().to_string();
+        let (next_gen, version_id) = match copied_version {
+            Some((generation, version_id)) => (generation, version_id.to_owned()),
+            None => (
+                current_latest
+                    .as_ref()
+                    .map_or(1, |meta| meta.generation + 1),
+                self.rng.gen_uuid_v4().to_string(),
+            ),
+        };
         let tx_id = self.rng.gen_uuid_v4().to_string();
         let payload_sha256 = sha256_hex(payload);
 
@@ -2434,6 +2521,7 @@ impl SimCluster {
                 false,
                 PutConditions::default(),
                 true,
+                None,
                 None,
             )
             .await?;

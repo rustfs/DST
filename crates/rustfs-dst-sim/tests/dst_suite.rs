@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Integration test suite proving determinism and invariant preservation across
-//! all RustFS DST scenarios (7 core + 19 enterprise + 11 scanner + 4 composite/hot-reload + 7 gap)
+//! all RustFS DST scenarios
 //! and official topologies (`4x4`, `3x2`, `4x2`). Gap scenarios are also run on
 //! `1x1`, `1x4`, and `3x1`. Historical scenarios are not campaign-tested on those
 //! topologies; several of them index a second node.
@@ -23,7 +23,7 @@ use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 48);
+    assert_eq!(ScenarioKind::ALL.len(), 49);
     assert_eq!(ScenarioKind::GAPS.len(), 7);
     assert_eq!(ScenarioKind::CORE.len(), 7);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
@@ -43,6 +43,17 @@ fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
                 report.violations
             );
             assert!(!report.trace_sha256.is_empty());
+            if scenario == ScenarioKind::PoolExpansionGates {
+                assert!(
+                    report.model_trace.iter().any(|event| {
+                        event
+                            .get("admission_policy_commit")
+                            .and_then(|value| value.as_str())
+                            == Some("7aac2a2c5b7c882e68c1ce017d8256be2feea27f")
+                    }),
+                    "pool expansion evidence missing admission_policy_commit"
+                );
+            }
         }
     }
 }

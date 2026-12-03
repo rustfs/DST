@@ -33,6 +33,19 @@ jobs:
       - name: Run workspace test suite
         run: cargo test --workspace
 
+      - name: Run fixed-seed hot and cold expansion model gates
+        run: |
+          mkdir -p dst-artifacts
+          cargo run --release -p rustfs-dst-cli -- run --scenario expansion-gates --start-seed 2026 --seeds 5 --json > dst-artifacts/expansion-gates.json
+          cargo run --release -p rustfs-dst-cli -- verify-determinism --scenario expansion-gates --seed 2026
+
+      - name: Upload model gate evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: expansion-gates-model
+          path: dst-artifacts/expansion-gates.json
+
       - name: Verify bit-exact determinism (4x4, 3x2 & 4x2)
         run: |
           cargo run --release -p rustfs-dst-cli -- verify-determinism --topology 4x4 --seed 2026

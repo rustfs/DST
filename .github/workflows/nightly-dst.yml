@@ -31,7 +31,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run multi-seed DST campaign
+      - name: Run multi-seed DST campaign including hot and cold expansion gates
         env:
           DST_SEEDS: ${{ inputs.seeds || '500' }}
           DST_START_SEED: ${{ inputs.start_seed }}

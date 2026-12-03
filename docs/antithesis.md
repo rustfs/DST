@@ -6,7 +6,7 @@ RustFS DST is structured into four tiers so deterministic invariants can run loc
 
 ## 1. In-Process Trait Simulator (`SimEnv`)
 
-- **Best for**: Fast PR CI gates across all 48 scenarios, exhaustive drive-rotated `CrashPoint` matrices, `SimDiskIo` power-loss/torn-write/fsync-barrier testing, and bit-exact SHA-256 trace verification across `4x4`, `3x2`, and `4x2`.
+- **Best for**: Fast PR CI gates, exhaustive drive-rotated `CrashPoint` matrices, `SimDiskIo` power-loss/torn-write/fsync-barrier testing, and bit-exact SHA-256 trace verification across `4x4`, `3x2`, and `4x2`.
 - **How to run**: `cargo run --release -p rustfs-dst-cli -- run --scenario all --topology 4x4 --seeds 25`.
 
 ## 2. Tokio `turmoil` Virtual TCP (`turmoil-sim`)
