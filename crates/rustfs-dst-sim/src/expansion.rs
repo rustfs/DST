@@ -12,7 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! RustFS STANDARD parity and documented CLI topology admission over the DST data-path model.
+//! RustFS pool expansion, rebalance, decommission, and restart gates over the DST data-path model.
+//!
+//! Enforces the authoritative RustFS product contract:
+//! - Strict uniform stripe width `W` (read from active pool durable on-disk `format.json`)
+//!   and effective EC parity `M` (from active runtime state) across all pools.
+//! - Node count, drives per node, and set count may vary whenever `W` and `M` match
+//!   (including `1x1 + 1x1` same-host/new-host, `1x4 + 2x2`, and `4x4 + 4x8`).
+//! - Both direct API/Console submit (persist + fsync + re-read on every node before success)
+//!   and file-staged hot expansion with fail-closed rollback and drift checks.
+//! - Per-node process identity (`pid`, `start_time_ms`) preserved across hot expansion/retirement
+//!   and changed across cold expansion, rolling restart, and full stop restart.
+//! - Coordinator crash / partial peer commit retry convergence, lost-response idempotent retry,
+//!   and `topology_generation` fencing against conflicting-generation writes.
+//! - Rebalance and hardened decommission with post-quorum source version re-verification.
 
 use crate::ecstore::{
     ClusterMedia, ClusterSimConfig, GetResult, PutConditions, SimCluster, StoreError, XlMeta,
@@ -32,16 +45,52 @@ use thiserror::Error;
 
 const CONFIG: &str = "rustfs-startup.json";
 const CONFIG_STAGE: &str = "rustfs-startup.pending";
-const FORMAT: &str = "expansion-format.json";
+const CONFIG_FILE_STAGED: &str = "rustfs-startup.staged.json";
+const FORMAT: &str = "format.json";
+const REBALANCE_STATE_FILE: &str = "rebalance-state.json";
 const BUCKET: &str = "expansion-gates";
 const DELETED: &str = "deleted-before-expansion";
-const PAIRS: [&str; 6] = [
+
+const PAIRS: [&str; 11] = [
+    "snsd-same-host",
+    "snsd-new-host",
     "two-drives",
     "three-drives",
-    "snmd",
+    "snmd-path",
+    "snmd-url",
+    "snmd-to-2x2",
     "3x2",
-    "mixed-width",
+    "4x2",
+    "4x4-to-4x8",
     "multiple-sets",
+];
+
+const PAIR_STEPS: [&str; 7] = [
+    "hot_commit",
+    "cold_commit",
+    "hot_restart",
+    "cold_restart",
+    "equal",
+    "hot_decommission",
+    "cold_decommission",
+];
+
+const FIXED_STEPS: [&str; 15] = [
+    "startup_matrix",
+    "rejection_matrix",
+    "direct_and_file_staged_hot_expand",
+    "persist_failure",
+    "crash_partial_commit_and_retry",
+    "generation_fencing",
+    "runtime_only_config",
+    "inherited_parity",
+    "identical_volumes_config_drift",
+    "peer_drift",
+    "disk_format_drift",
+    "rolling_and_full_restart",
+    "host_quorum",
+    "rebalance_safety",
+    "decommission_safety",
 ];
 
 /// Durable-state and network fingerprints from pools the scenario actually runs.
@@ -74,6 +123,13 @@ fn hex32(bytes: &[u8]) -> String {
     out
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum EndpointStyle {
+    #[default]
+    Url,
+    Path,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PoolSpec {
     id: usize,
@@ -83,6 +139,8 @@ struct PoolSpec {
     drives_per_node: usize,
     width: Option<usize>,
     standard_parity: Option<usize>,
+    #[serde(default)]
+    endpoint_style: EndpointStyle,
 }
 
 impl PoolSpec {
@@ -96,6 +154,11 @@ impl PoolSpec {
         }
         let total = self.nodes * self.drives_per_node;
         if total == 1 {
+            if let Some(requested) = self.width
+                && requested != 1
+            {
+                return Err(GateError::Width);
+            }
             return Ok(1);
         }
         let width = self.width.unwrap_or_else(|| {
@@ -110,13 +173,23 @@ impl PoolSpec {
         Ok(width)
     }
 
-    fn geometry(self, parity: usize) -> Result<Geometry, GateError> {
-        let width = self.width()?;
+    fn geometry_for_width(self, width: usize, parity: usize) -> Result<Geometry, GateError> {
+        if self.nodes == 0 || self.drives_per_node == 0 {
+            return Err(GateError::Width);
+        }
+        let total = self.nodes * self.drives_per_node;
+        if total == 1 {
+            if width != 1 {
+                return Err(GateError::Width);
+            }
+        } else if !(2..=16).contains(&width) || !total.is_multiple_of(width) {
+            return Err(GateError::Width);
+        }
         if parity > width / 2 {
             return Err(GateError::Parity);
         }
         Ok(Geometry {
-            sets: self.nodes * self.drives_per_node / width,
+            sets: total / width,
             width,
             parity,
         })
@@ -128,6 +201,46 @@ impl PoolSpec {
             first_host: 10 + id * 32,
             ..self
         }
+    }
+
+    fn volume_endpoints(self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.nodes * self.drives_per_node);
+        for host in self.hosts() {
+            for drive in self.first_drive..self.first_drive + self.drives_per_node {
+                let endpoint = match self.endpoint_style {
+                    EndpointStyle::Url => format!("http://node-{host}:9000/data/{drive}"),
+                    EndpointStyle::Path => format!("/data/host-{host}/disk-{drive}"),
+                };
+                out.push(endpoint);
+            }
+        }
+        out
+    }
+
+    fn set_memberships(self, geometry: Geometry) -> Vec<Vec<(usize, usize)>> {
+        let uniform = geometry.width.is_multiple_of(self.nodes);
+        let drives_per_set_node = geometry.width / self.nodes.max(1);
+        (0..geometry.sets)
+            .map(|set| {
+                (0..geometry.width)
+                    .map(|slot| {
+                        let drive_position = set * geometry.width + slot;
+                        let (host_offset, drive_offset) = if uniform {
+                            (
+                                slot / drives_per_set_node,
+                                set * drives_per_set_node + (slot % drives_per_set_node),
+                            )
+                        } else {
+                            (drive_position % self.nodes, drive_position / self.nodes)
+                        };
+                        (
+                            self.first_host + host_offset,
+                            self.first_drive + drive_offset,
+                        )
+                    })
+                    .collect()
+            })
+            .collect()
     }
 }
 
@@ -153,28 +266,107 @@ struct PoolConfig {
 
 type Config = Vec<PoolConfig>;
 
+/// Durable per-node startup configuration written to `rustfs-startup.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct NodeStartupConfig {
+    pools: Config,
+    standard_parity: usize,
+    drives_per_set: usize,
+    set_memberships: BTreeMap<usize, Vec<Vec<(usize, usize)>>>,
+    topology_generation: u64,
+}
+
+impl NodeStartupConfig {
+    fn all_volume_endpoints(&self) -> BTreeSet<String> {
+        self.pools
+            .iter()
+            .flat_map(|entry| entry.spec.volume_endpoints())
+            .collect()
+    }
+
+    fn ordered_volume_lists(&self) -> Vec<Vec<String>> {
+        self.pools
+            .iter()
+            .map(|entry| entry.spec.volume_endpoints())
+            .collect()
+    }
+
+    fn hosts(&self) -> BTreeSet<usize> {
+        self.pools
+            .iter()
+            .flat_map(|entry| entry.spec.hosts())
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ProcessIdentity {
+    pid: u32,
+    start_time_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum MaintenanceOp {
+    None,
+    Rebalancing,
+    Decommissioning(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RebalanceRecord {
+    active: bool,
+    source_pool: usize,
+    target_pool: usize,
+    moved_keys: BTreeSet<String>,
+    pending_keys: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpandOutcome {
+    Committed { generation: u64 },
+    AlreadyConverged { generation: u64 },
+}
+
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 enum GateError {
     #[error("unsupported erasure set width or distribution")]
     Width,
+    #[error("pool stripe width mismatch: expected W={expected}, got W={actual}")]
+    WidthMismatch { expected: usize, actual: usize },
     #[error("unsupported STANDARD parity")]
     Parity,
-    #[error("candidate requests a different cluster STANDARD parity")]
-    ParityMismatch,
-    #[error("a standalone single-path endpoint cannot be added as a separate CLI expansion pool")]
-    SingleDrive,
+    #[error(
+        "candidate requests a different cluster STANDARD parity: expected M={expected}, got M={actual}"
+    )]
+    ParityMismatch { expected: usize, actual: usize },
     #[error("duplicate pool ID or endpoint")]
     Duplicate,
     #[error("existing pools must be preserved in order, followed by new pools")]
     NotAppend,
     #[error("only a completed pool may be removed, with a surviving pool")]
     Undrained,
-    #[error("configuration or disk format did not agree after restart")]
+    #[error("decommission blocked by {0} unresolved entries")]
+    UnresolvedEntries(usize),
+    #[error("configuration or disk format did not agree")]
     Drift,
+    #[error("staged configuration file is missing or stale: {0}")]
+    StagedConfig(String),
     #[error("no eligible write target")]
     NoWriteTarget,
     #[error("configuration persistence interrupted")]
     Persistence,
+    #[error("opaque reply lost after commit; retry to converge")]
+    ReplyLost,
+    #[error("conflicting topology generation: expected gen={expected}, got gen={actual}")]
+    GenerationMismatch { expected: u64, actual: u64 },
+    #[error("conflicting maintenance operation in progress: {0}")]
+    Conflict(String),
+    #[error("destination conflicts with migrating object version")]
+    DestinationConflict,
+    #[error("source object mutated concurrently before source cleanup: {0}")]
+    SourceMutated(String),
+    #[error("insufficient capacity on target pool")]
+    InsufficientCapacity,
     #[error("data operation failed: {0}")]
     Data(String),
 }
@@ -192,26 +384,32 @@ fn standard_parity(config: &[PoolConfig]) -> Result<usize, GateError> {
         .unwrap_or(default_parity_count(first.width()?)))
 }
 
-fn validate_startup(config: &[PoolConfig]) -> Result<(), GateError> {
-    // One cluster-wide STANDARD parity applies to every pool. An explicit
-    // value wins; otherwise the first pool's width selects the RustFS default.
-    let parity = standard_parity(config)?;
+/// Validates a complete startup topology under the strict uniform `W` and effective `M` contract.
+/// Returns `(cluster_width, cluster_parity)` on success.
+fn validate_startup(config: &[PoolConfig]) -> Result<(usize, usize), GateError> {
+    let first = config.first().ok_or(GateError::NotAppend)?.spec;
+    let cluster_width = first.width()?;
+    let cluster_parity = standard_parity(config)?;
     let mut endpoints = BTreeSet::new();
     let mut ids = BTreeSet::new();
     for entry in config {
         let spec = entry.spec;
-        if config.len() > 1 && spec.width()? == 1 {
-            return Err(GateError::SingleDrive);
+        let width = spec.width()?;
+        if width != cluster_width {
+            return Err(GateError::WidthMismatch {
+                expected: cluster_width,
+                actual: width,
+            });
         }
-        // The optional declaration models the one cluster-wide env value, not
-        // a per-pool storage class. An omitted joining value inherits it.
-        if spec
-            .standard_parity
-            .is_some_and(|requested| requested != parity)
+        if let Some(requested) = spec.standard_parity
+            && requested != cluster_parity
         {
-            return Err(GateError::ParityMismatch);
+            return Err(GateError::ParityMismatch {
+                expected: cluster_parity,
+                actual: requested,
+            });
         }
-        spec.geometry(parity)?;
+        spec.geometry_for_width(cluster_width, cluster_parity)?;
         if !ids.insert(spec.id) {
             return Err(GateError::Duplicate);
         }
@@ -223,25 +421,49 @@ fn validate_startup(config: &[PoolConfig]) -> Result<(), GateError> {
             }
         }
     }
-    Ok(())
+    Ok((cluster_width, cluster_parity))
 }
 
-fn validate_append(current: &[PoolConfig], target: &[PoolConfig]) -> Result<(), GateError> {
-    if target.len() <= current.len()
-        || !target.starts_with(current)
-        || target[current.len()..]
-            .iter()
-            .any(|entry| entry.state != State::Active)
-    {
-        return Err(GateError::NotAppend);
+fn build_startup_config(
+    pools: &Config,
+    width: usize,
+    parity: usize,
+    generation: u64,
+) -> Result<NodeStartupConfig, GateError> {
+    let mut set_memberships = BTreeMap::new();
+    for entry in pools {
+        let geometry = entry.spec.geometry_for_width(width, parity)?;
+        set_memberships.insert(entry.spec.id, entry.spec.set_memberships(geometry));
     }
-    validate_startup(target)
+    Ok(NodeStartupConfig {
+        pools: pools.clone(),
+        standard_parity: parity,
+        drives_per_set: width,
+        set_memberships,
+        topology_generation: generation,
+    })
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+fn validate_startup_config_doc(cfg: &NodeStartupConfig) -> Result<(usize, usize), GateError> {
+    let (width, parity) = validate_startup(&cfg.pools)?;
+    if cfg.drives_per_set != width || cfg.standard_parity != parity {
+        return Err(GateError::Drift);
+    }
+    let expected = build_startup_config(&cfg.pools, width, parity, cfg.topology_generation)?;
+    if cfg.set_memberships != expected.set_memberships {
+        return Err(GateError::Drift);
+    }
+    Ok((width, parity))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct DiskFormat {
+    deployment_id: String,
     pool_id: usize,
+    pool_uuid: String,
+    this_disk_uuid: String,
     set: usize,
+    set_members: Vec<String>,
     host: usize,
     drive: usize,
     slot: usize,
@@ -253,8 +475,28 @@ struct PoolRuntime {
 }
 
 impl PoolRuntime {
-    async fn provision(spec: PoolSpec, parity: usize, seed: u64) -> Result<Self, GateError> {
-        let geometry = spec.geometry(parity)?;
+    fn pool_uuid(seed: u64, pool_id: usize) -> String {
+        SimRng::from_seed(seed)
+            .fork(&format!("pool-uuid-{pool_id}"))
+            .gen_uuid_v4()
+            .to_string()
+    }
+
+    fn disk_uuid(seed: u64, pool_id: usize, set: usize, slot: usize) -> String {
+        SimRng::from_seed(seed)
+            .fork(&format!("disk-uuid-{pool_id}-{set}-{slot}"))
+            .gen_uuid_v4()
+            .to_string()
+    }
+
+    async fn provision(
+        deployment_id: &str,
+        spec: PoolSpec,
+        width: usize,
+        parity: usize,
+        seed: u64,
+    ) -> Result<Self, GateError> {
+        let geometry = spec.geometry_for_width(width, parity)?;
         let mut sets = Vec::new();
         for set in 0..geometry.sets {
             let topology = Self::set_topology(spec, geometry);
@@ -266,8 +508,8 @@ impl PoolRuntime {
                     ..Default::default()
                 },
             );
-            for disk in Self::formats(spec, geometry, set, &cluster) {
-                let (disk, format) = disk;
+            for (disk, format) in Self::formats(deployment_id, spec, geometry, set, &cluster, seed)
+            {
                 let data = serde_json::to_vec(&format).map_err(|_| GateError::Persistence)?;
                 write_durable(disk, FORMAT, data.into()).await?;
             }
@@ -277,12 +519,14 @@ impl PoolRuntime {
     }
 
     fn reopen(
+        deployment_id: &str,
         spec: PoolSpec,
+        width: usize,
         parity: usize,
         seed: u64,
         media: &[ClusterMedia],
     ) -> Result<Self, GateError> {
-        let geometry = spec.geometry(parity)?;
+        let geometry = spec.geometry_for_width(width, parity)?;
         if media.len() != geometry.sets {
             return Err(GateError::Drift);
         }
@@ -300,7 +544,7 @@ impl PoolRuntime {
             })
             .collect();
         let pool = Self { sets };
-        pool.check_formats(spec, parity)?;
+        pool.check_formats(deployment_id, spec, width, parity, seed)?;
         Ok(pool)
     }
 
@@ -319,19 +563,28 @@ impl PoolRuntime {
         seed.wrapping_add((id as u64 + 1) * 10_007 + set as u64 * 97)
     }
 
-    fn formats(
+    fn formats<'a>(
+        deployment_id: &str,
         spec: PoolSpec,
         geometry: Geometry,
         set: usize,
-        cluster: &SimCluster,
-    ) -> impl Iterator<Item = (&SimDiskIo, DiskFormat)> {
+        cluster: &'a SimCluster,
+        seed: u64,
+    ) -> Vec<(&'a SimDiskIo, DiskFormat)> {
         let drives_in_sim_node = cluster.topology.drives_per_node;
         let uniform = geometry.width.is_multiple_of(spec.nodes);
+        let pool_uuid = Self::pool_uuid(seed, spec.id);
+        let set_members: Vec<String> = (0..geometry.width)
+            .map(|slot| Self::disk_uuid(seed, spec.id, set, slot))
+            .collect();
         cluster
             .nodes
             .values()
             .enumerate()
             .flat_map(move |(node, env)| {
+                let pool_uuid = pool_uuid.clone();
+                let set_members = set_members.clone();
+                let deployment_id = deployment_id.to_string();
                 env.disks.iter().enumerate().map(move |(drive, disk)| {
                     let slot = node * drives_in_sim_node + drive;
                     let drive_position = set * geometry.width + slot;
@@ -343,8 +596,12 @@ impl PoolRuntime {
                     (
                         disk.as_ref(),
                         DiskFormat {
+                            deployment_id: deployment_id.clone(),
                             pool_id: spec.id,
+                            pool_uuid: pool_uuid.clone(),
+                            this_disk_uuid: set_members[slot].clone(),
                             set,
+                            set_members: set_members.clone(),
                             host: spec.first_host + host,
                             drive: spec.first_drive + host_drive,
                             slot,
@@ -353,12 +610,24 @@ impl PoolRuntime {
                     )
                 })
             })
+            .collect()
     }
 
-    fn check_formats(&self, spec: PoolSpec, parity: usize) -> Result<(), GateError> {
-        let geometry = spec.geometry(parity)?;
+    fn check_formats(
+        &self,
+        deployment_id: &str,
+        spec: PoolSpec,
+        width: usize,
+        parity: usize,
+        seed: u64,
+    ) -> Result<(), GateError> {
+        let geometry = spec.geometry_for_width(width, parity)?;
+        if self.sets.len() != geometry.sets {
+            return Err(GateError::Drift);
+        }
         for (set, cluster) in self.sets.iter().enumerate() {
-            for (disk, expected) in Self::formats(spec, geometry, set, cluster) {
+            for (disk, expected) in Self::formats(deployment_id, spec, geometry, set, cluster, seed)
+            {
                 let stored: DiskFormat = read_durable(disk, FORMAT)?;
                 if stored != expected {
                     return Err(GateError::Drift);
@@ -366,6 +635,127 @@ impl PoolRuntime {
             }
         }
         Ok(())
+    }
+
+    /// Reads durable on-disk `format.json` from every drive in this pool and
+    /// verifies consensus on `(deployment_id, width, parity, set_members)`.
+    /// Used as the authoritative source of active stripe width `W` instead of
+    /// trusting static in-memory `PoolSpec`.
+    fn read_on_disk_format_geometry(&self) -> Result<(String, usize, usize), GateError> {
+        let mut expected_deployment: Option<String> = None;
+        let mut expected_pool_uuid: Option<String> = None;
+        let mut expected_width: Option<usize> = None;
+        let mut expected_parity: Option<usize> = None;
+        for (set_idx, cluster) in self.sets.iter().enumerate() {
+            let mut set_members_ref: Option<Vec<String>> = None;
+            for env in cluster.nodes.values() {
+                for disk in &env.disks {
+                    let stored: DiskFormat = read_durable(disk, FORMAT)?;
+                    if stored.set != set_idx
+                        || stored.geometry.sets != self.sets.len()
+                        || stored.set_members.len() != stored.geometry.width
+                        || stored.set_members.get(stored.slot) != Some(&stored.this_disk_uuid)
+                    {
+                        return Err(GateError::Drift);
+                    }
+                    if let Some(ref dep) = expected_deployment {
+                        if dep != &stored.deployment_id {
+                            return Err(GateError::Drift);
+                        }
+                    } else {
+                        expected_deployment = Some(stored.deployment_id.clone());
+                    }
+                    if let Some(ref uuid) = expected_pool_uuid {
+                        if uuid != &stored.pool_uuid {
+                            return Err(GateError::Drift);
+                        }
+                    } else {
+                        expected_pool_uuid = Some(stored.pool_uuid.clone());
+                    }
+                    if let Some(w) = expected_width {
+                        if w != stored.geometry.width {
+                            return Err(GateError::Drift);
+                        }
+                    } else {
+                        expected_width = Some(stored.geometry.width);
+                    }
+                    if let Some(p) = expected_parity {
+                        if p != stored.geometry.parity {
+                            return Err(GateError::Drift);
+                        }
+                    } else {
+                        expected_parity = Some(stored.geometry.parity);
+                    }
+                    if let Some(ref members) = set_members_ref {
+                        if members != &stored.set_members {
+                            return Err(GateError::Drift);
+                        }
+                    } else {
+                        set_members_ref = Some(stored.set_members.clone());
+                    }
+                }
+            }
+        }
+        Ok((
+            expected_deployment.ok_or(GateError::Drift)?,
+            expected_width.ok_or(GateError::Drift)?,
+            expected_parity.ok_or(GateError::Drift)?,
+        ))
+    }
+
+    fn snapshot_formats(&self) -> Result<Vec<DiskFormat>, GateError> {
+        let mut out = Vec::new();
+        for cluster in &self.sets {
+            for env in cluster.nodes.values() {
+                for disk in &env.disks {
+                    out.push(read_durable(disk, FORMAT)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn set_all_disks_offline(&self, offline: bool) {
+        for cluster in &self.sets {
+            for (node_id, env) in &cluster.nodes {
+                cluster.network.set_node_down(node_id, offline);
+                for disk in &env.disks {
+                    disk.set_offline(offline);
+                }
+            }
+        }
+    }
+
+    fn sim_nodes_for_host(&self, spec: PoolSpec, host: usize) -> Vec<(usize, String)> {
+        if !spec.hosts().contains(&host) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (set_idx, cluster) in self.sets.iter().enumerate() {
+            let width = cluster.topology.total_drives;
+            if width.is_multiple_of(spec.nodes) {
+                let offset = host - spec.first_host;
+                out.push((set_idx, format!("n{}", offset + 1)));
+            } else {
+                for slot in 0..width {
+                    let drive_position = set_idx * width + slot;
+                    let slot_host = spec.first_host + (drive_position % spec.nodes);
+                    if slot_host == host {
+                        out.push((set_idx, format!("n{}", slot + 1)));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn healthy_via_node(&self, key: &str, down_node: Option<&str>) -> String {
+        let set = self.cluster_for(key);
+        set.nodes
+            .keys()
+            .find(|node| down_node != Some(node.as_str()))
+            .cloned()
+            .unwrap_or_else(|| "n1".to_string())
     }
 
     fn cluster_for(&self, key: &str) -> &SimCluster {
@@ -381,18 +771,61 @@ fn set_index(key: &str, sets: usize) -> usize {
     key.bytes().fold(0, |sum, byte| sum + usize::from(byte)) % sets
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Commit {
     Normal,
     PowerLossBeforeRename,
     PowerLossAfterFirstRename,
+    CoordinatorCrashPartialPeers,
+    LostResponseAfterPublish,
+    FailPeerStageWrite(usize),
+}
+
+#[derive(Clone, Debug)]
+enum MoveFaultHook {
+    None,
+    CrashAfterTargetCopy,
+    ConcurrentSourceOverwrite(Vec<u8>),
+    ConcurrentSourceDelete,
+}
+
+struct WriteGenGuard {
+    active: Arc<Mutex<BTreeMap<u64, usize>>>,
+    generation: u64,
+}
+
+impl Drop for WriteGenGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .active
+            .lock()
+            .expect("active_write_generations poisoned");
+        if let Some(count) = map.get_mut(&self.generation) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.generation);
+            }
+        }
+    }
 }
 
 struct Deployment {
     seed: u64,
+    deployment_id: String,
     config: Config,
+    effective_width: usize,
+    effective_parity: usize,
+    topology_generation: u64,
+    node_generations: BTreeMap<usize, u64>,
+    processes: BTreeMap<usize, ProcessIdentity>,
+    next_pid: u32,
+    now_ms: u64,
     config_disks: BTreeMap<usize, Arc<SimDiskIo>>,
     pools: BTreeMap<usize, PoolRuntime>,
+    maintenance: MaintenanceOp,
+    unresolved_entries: BTreeMap<usize, BTreeSet<String>>,
+    active_write_generations: Arc<Mutex<BTreeMap<u64, usize>>>,
+    conflicting_gen_writes: Arc<Mutex<u64>>,
     fingerprints: FingerprintLog,
     /// Set once `restart` has already recorded the pre-reopen fingerprint.
     sealed: bool,
@@ -422,53 +855,316 @@ impl Deployment {
         seed: u64,
         fingerprints: FingerprintLog,
     ) -> Result<Self, GateError> {
-        validate_startup(&config)?;
+        let (width, parity) = validate_startup(&config)?;
+        let deployment_id = SimRng::from_seed(seed)
+            .fork("deployment-id")
+            .gen_uuid_v4()
+            .to_string();
+        let startup_doc = build_startup_config(&config, width, parity, 1)?;
         let mut cluster = Self {
             seed,
+            deployment_id,
             config: Vec::new(),
+            effective_width: width,
+            effective_parity: parity,
+            topology_generation: 1,
+            node_generations: BTreeMap::new(),
+            processes: BTreeMap::new(),
+            next_pid: 10_000 + (seed % 5_000) as u32,
+            now_ms: 1_700_000_000_000 + (seed % 10_000),
             config_disks: BTreeMap::new(),
             pools: BTreeMap::new(),
+            maintenance: MaintenanceOp::None,
+            unresolved_entries: BTreeMap::new(),
+            active_write_generations: Arc::new(Mutex::new(BTreeMap::new())),
+            conflicting_gen_writes: Arc::new(Mutex::new(0)),
             fingerprints,
             sealed: false,
         };
-        Self::install(seed, &mut cluster.config_disks, &config, Commit::Normal).await?;
-        cluster.provision_missing_pools(&config).await?;
+        Self::install_doc(
+            seed,
+            &mut cluster.config_disks,
+            &startup_doc,
+            Commit::Normal,
+        )
+        .await?;
+        cluster
+            .provision_missing_pools(&config, width, parity)
+            .await?;
         cluster.config = config;
+        for host in startup_doc.hosts() {
+            cluster.node_generations.insert(host, 1);
+            cluster.spawn_process(host);
+        }
         Ok(cluster)
     }
 
-    async fn install(
+    /// Cold startup from explicit per-node `rustfs-startup.json` documents.
+    /// Rejects cleanly before provisioning if any node drifts in EC `M`, `W`,
+    /// set membership, or pool order — even when volume lists are identical.
+    async fn start_from_per_node_configs(
+        per_node: BTreeMap<usize, NodeStartupConfig>,
+        seed: u64,
+        fingerprints: FingerprintLog,
+    ) -> Result<Self, GateError> {
+        if per_node.is_empty() {
+            return Err(GateError::Drift);
+        }
+        let rng = SimRng::from_seed(seed);
+        let mut config_disks = BTreeMap::new();
+        for (host, doc) in &per_node {
+            let disk = Arc::new(SimDiskIo::new(
+                format!("config-node-{host}"),
+                rng.fork(&format!("host-{host}")),
+            ));
+            let bytes = Bytes::from(serde_json::to_vec(doc).map_err(|_| GateError::Persistence)?);
+            write_durable(&disk, CONFIG, bytes).await?;
+            config_disks.insert(*host, disk);
+        }
+        let first_host = *per_node.keys().next().ok_or(GateError::Drift)?;
+        let reference: NodeStartupConfig = read_durable(&config_disks[&first_host], CONFIG)?;
+        let (width, parity) = validate_startup_config_doc(&reference)?;
+        for host in reference.hosts() {
+            let disk = config_disks.get(&host).ok_or(GateError::Drift)?;
+            let peer: NodeStartupConfig = read_durable(disk, CONFIG)?;
+            if peer != reference {
+                return Err(GateError::Drift);
+            }
+        }
+        // Also ensure no extra node in per_node disagreed with the reference.
+        for disk in config_disks.values() {
+            let peer: NodeStartupConfig = read_durable(disk, CONFIG)?;
+            if peer != reference {
+                return Err(GateError::Drift);
+            }
+        }
+
+        let deployment_id = SimRng::from_seed(seed)
+            .fork("deployment-id")
+            .gen_uuid_v4()
+            .to_string();
+        let mut cluster = Self {
+            seed,
+            deployment_id,
+            config: Vec::new(),
+            effective_width: width,
+            effective_parity: parity,
+            topology_generation: reference.topology_generation,
+            node_generations: BTreeMap::new(),
+            processes: BTreeMap::new(),
+            next_pid: 10_000 + (seed % 5_000) as u32,
+            now_ms: 1_700_000_000_000 + (seed % 10_000),
+            config_disks,
+            pools: BTreeMap::new(),
+            maintenance: MaintenanceOp::None,
+            unresolved_entries: BTreeMap::new(),
+            active_write_generations: Arc::new(Mutex::new(BTreeMap::new())),
+            conflicting_gen_writes: Arc::new(Mutex::new(0)),
+            fingerprints,
+            sealed: false,
+        };
+        cluster
+            .provision_missing_pools(&reference.pools, width, parity)
+            .await?;
+        for host in reference.hosts() {
+            cluster
+                .node_generations
+                .insert(host, reference.topology_generation);
+            cluster.spawn_process(host);
+        }
+        cluster.config = reference.pools;
+        Ok(cluster)
+    }
+
+    fn spawn_process(&mut self, host: usize) -> ProcessIdentity {
+        self.next_pid += 1;
+        self.now_ms += 100;
+        let id = ProcessIdentity {
+            pid: self.next_pid,
+            start_time_ms: self.now_ms,
+        };
+        self.processes.insert(host, id);
+        id
+    }
+
+    fn current_hosts(&self) -> BTreeSet<usize> {
+        self.config
+            .iter()
+            .flat_map(|entry| entry.spec.hosts())
+            .collect()
+    }
+
+    fn current_startup_config(&self) -> Result<NodeStartupConfig, GateError> {
+        build_startup_config(
+            &self.config,
+            self.effective_width,
+            self.effective_parity,
+            self.topology_generation,
+        )
+    }
+
+    /// Reads the active pool's durable on-disk `format.json` to determine actual
+    /// stripe width `W`, and reads active runtime state for effective EC parity `M`.
+    fn active_on_disk_width_and_runtime_parity(&self) -> Result<(usize, usize), GateError> {
+        let mut active_width: Option<usize> = None;
+        let mut active_parity: Option<usize> = None;
+        for entry in &self.config {
+            let pool = self.pools.get(&entry.spec.id).ok_or(GateError::Drift)?;
+            let (dep_id, disk_width, disk_parity) = pool.read_on_disk_format_geometry()?;
+            if dep_id != self.deployment_id {
+                return Err(GateError::Drift);
+            }
+            for set in &pool.sets {
+                if set.topology.total_drives != disk_width
+                    || set.topology.parity_shards != self.effective_parity
+                    || set.topology.parity_shards != disk_parity
+                {
+                    return Err(GateError::Drift);
+                }
+            }
+            if let Some(prev_w) = active_width {
+                if prev_w != disk_width {
+                    return Err(GateError::WidthMismatch {
+                        expected: prev_w,
+                        actual: disk_width,
+                    });
+                }
+            } else {
+                active_width = Some(disk_width);
+            }
+            if let Some(prev_m) = active_parity {
+                if prev_m != self.effective_parity {
+                    return Err(GateError::ParityMismatch {
+                        expected: prev_m,
+                        actual: self.effective_parity,
+                    });
+                }
+            } else {
+                active_parity = Some(self.effective_parity);
+            }
+        }
+        Ok((
+            active_width.ok_or(GateError::NotAppend)?,
+            active_parity.ok_or(GateError::NotAppend)?,
+        ))
+    }
+
+    /// Validates `target` against the active cluster's durable on-disk `format.json` `W`
+    /// and active runtime effective EC parity `M`.
+    fn validate_append_against_active(
+        &self,
+        target: &[PoolConfig],
+    ) -> Result<(usize, usize), GateError> {
+        let (active_width, active_parity) = self.active_on_disk_width_and_runtime_parity()?;
+        if target.len() <= self.config.len()
+            || !target.starts_with(&self.config)
+            || target[self.config.len()..]
+                .iter()
+                .any(|entry| entry.state != State::Active)
+        {
+            return Err(GateError::NotAppend);
+        }
+        let mut ids = BTreeSet::new();
+        let mut endpoints = BTreeSet::new();
+        for entry in &self.config {
+            ids.insert(entry.spec.id);
+            for host in entry.spec.hosts() {
+                for drive in
+                    entry.spec.first_drive..entry.spec.first_drive + entry.spec.drives_per_node
+                {
+                    endpoints.insert((host, drive));
+                }
+            }
+        }
+        for entry in &target[self.config.len()..] {
+            let spec = entry.spec;
+            let candidate_width = spec.width()?;
+            if candidate_width != active_width {
+                return Err(GateError::WidthMismatch {
+                    expected: active_width,
+                    actual: candidate_width,
+                });
+            }
+            if let Some(requested) = spec.standard_parity
+                && requested != active_parity
+            {
+                return Err(GateError::ParityMismatch {
+                    expected: active_parity,
+                    actual: requested,
+                });
+            }
+            spec.geometry_for_width(active_width, active_parity)?;
+            if !ids.insert(spec.id) {
+                return Err(GateError::Duplicate);
+            }
+            for host in spec.hosts() {
+                for drive in spec.first_drive..spec.first_drive + spec.drives_per_node {
+                    if !endpoints.insert((host, drive)) {
+                        return Err(GateError::Duplicate);
+                    }
+                }
+            }
+        }
+        Ok((active_width, active_parity))
+    }
+
+    async fn install_doc(
         seed: u64,
         config_disks: &mut BTreeMap<usize, Arc<SimDiskIo>>,
-        config: &[PoolConfig],
+        doc: &NodeStartupConfig,
         commit: Commit,
     ) -> Result<(), GateError> {
-        let hosts: BTreeSet<_> = config.iter().flat_map(|entry| entry.spec.hosts()).collect();
+        let hosts = doc.hosts();
         let rng = SimRng::from_seed(seed);
+        let mut newly_added_hosts = Vec::new();
         for host in &hosts {
-            config_disks.entry(*host).or_insert_with(|| {
-                Arc::new(SimDiskIo::new(
+            if let std::collections::btree_map::Entry::Vacant(slot) = config_disks.entry(*host) {
+                slot.insert(Arc::new(SimDiskIo::new(
                     format!("config-node-{host}"),
                     rng.fork(&format!("host-{host}")),
-                ))
-            });
+                )));
+                newly_added_hosts.push(*host);
+            }
         }
-        let data = Bytes::from(serde_json::to_vec(config).map_err(|_| GateError::Persistence)?);
-        for host in &hosts {
+        let data = Bytes::from(serde_json::to_vec(doc).map_err(|_| GateError::Persistence)?);
+        let mut staged_hosts = Vec::new();
+
+        // Phase 1: Stage & fsync temporary config on every host; roll back staged files on any error.
+        for (idx, host) in hosts.iter().enumerate() {
+            if matches!(commit, Commit::FailPeerStageWrite(target_idx) if target_idx == idx) {
+                Self::rollback_staged(config_disks, &staged_hosts, &newly_added_hosts).await;
+                return Err(GateError::Persistence);
+            }
             let disk = &config_disks[host];
-            disk.write_file(CONFIG_STAGE, data.clone())
-                .await
-                .map_err(|_| GateError::Persistence)?;
-            disk.fsync_file(CONFIG_STAGE)
-                .await
-                .map_err(|_| GateError::Persistence)?;
+            let staged = async {
+                disk.write_file(CONFIG_STAGE, data.clone())
+                    .await
+                    .map_err(|_| GateError::Persistence)?;
+                disk.fsync_file(CONFIG_STAGE)
+                    .await
+                    .map_err(|_| GateError::Persistence)
+            }
+            .await;
+            if staged.is_err() {
+                Self::rollback_staged(config_disks, &staged_hosts, &newly_added_hosts).await;
+                return Err(GateError::Persistence);
+            }
+            staged_hosts.push(*host);
         }
+
         if matches!(commit, Commit::PowerLossBeforeRename) {
             for host in &hosts {
                 config_disks[host].crash_and_reboot();
             }
+            for host in newly_added_hosts {
+                if config_disks[&host].read_durable_file_sync(CONFIG).is_none() {
+                    config_disks.remove(&host);
+                }
+            }
             return Err(GateError::Persistence);
         }
+
+        // Phase 2: Atomic rename + directory fsync on every host.
         for host in &hosts {
             let disk = &config_disks[host];
             disk.rename(CONFIG_STAGE, CONFIG)
@@ -477,41 +1173,259 @@ impl Deployment {
             disk.fsync_dir("")
                 .await
                 .map_err(|_| GateError::Persistence)?;
-            if matches!(commit, Commit::PowerLossAfterFirstRename) {
-                for host in &hosts {
-                    config_disks[host].crash_and_reboot();
+            if matches!(
+                commit,
+                Commit::PowerLossAfterFirstRename | Commit::CoordinatorCrashPartialPeers
+            ) {
+                for peer in &hosts {
+                    config_disks[peer].crash_and_reboot();
                 }
                 return Err(GateError::Persistence);
             }
         }
+
+        // Phase 3: Re-read durable `rustfs-startup.json` on every host before declaring success.
         for host in &hosts {
-            let stored: Config = read_durable(&config_disks[host], CONFIG)?;
-            if stored != config {
+            let stored: NodeStartupConfig = read_durable(&config_disks[host], CONFIG)?;
+            if stored != *doc {
                 return Err(GateError::Drift);
             }
         }
         Ok(())
     }
 
-    async fn provision_missing_pools(&mut self, config: &[PoolConfig]) -> Result<(), GateError> {
-        let parity = standard_parity(config)?;
+    async fn rollback_staged(
+        config_disks: &mut BTreeMap<usize, Arc<SimDiskIo>>,
+        staged_hosts: &[usize],
+        newly_added_hosts: &[usize],
+    ) {
+        for host in staged_hosts {
+            if let Some(disk) = config_disks.get(host) {
+                let _ = disk.remove_file(CONFIG_STAGE).await;
+                let _ = disk.fsync_dir("").await;
+            }
+        }
+        for host in newly_added_hosts {
+            if config_disks
+                .get(host)
+                .is_some_and(|disk| disk.read_durable_file_sync(CONFIG).is_none())
+            {
+                config_disks.remove(host);
+            }
+        }
+    }
+
+    async fn provision_missing_pools(
+        &mut self,
+        config: &[PoolConfig],
+        width: usize,
+        parity: usize,
+    ) -> Result<(), GateError> {
         for entry in config {
             if let std::collections::btree_map::Entry::Vacant(slot) =
                 self.pools.entry(entry.spec.id)
             {
-                let pool = PoolRuntime::provision(entry.spec, parity, self.seed).await?;
+                let pool = PoolRuntime::provision(
+                    &self.deployment_id,
+                    entry.spec,
+                    width,
+                    parity,
+                    self.seed,
+                )
+                .await?;
                 slot.insert(pool);
             }
         }
         Ok(())
     }
 
-    async fn hot_expand(&mut self, target: Config, commit: Commit) -> Result<(), GateError> {
-        validate_append(&self.config, &target)?;
-        Self::install(self.seed, &mut self.config_disks, &target, commit).await?;
-        self.provision_missing_pools(&target).await?;
+    /// Direct API / Console hot expansion from running cluster's old `rustfs-startup.json`.
+    /// Persists + fsyncs + re-reads `rustfs-startup.json` on EVERY node before cutover,
+    /// handles idempotent retry after lost response and retry convergence after partial peer commit,
+    /// and preserves all existing host PIDs & `start_time_ms`.
+    async fn hot_expand_direct(
+        &mut self,
+        target: Config,
+        commit: Commit,
+    ) -> Result<ExpandOutcome, GateError> {
+        if self.maintenance != MaintenanceOp::None {
+            return Err(GateError::Conflict(format!("{:?}", self.maintenance)));
+        }
+
+        // Idempotent lost-response retry: target already committed and converged.
+        if self.config == target {
+            let current_doc = self.current_startup_config()?;
+            let converged = current_doc.hosts().iter().all(|host| {
+                self.config_disks
+                    .get(host)
+                    .and_then(|disk| read_durable::<NodeStartupConfig>(disk, CONFIG).ok())
+                    .is_some_and(|stored| stored == current_doc)
+            });
+            if converged && self.pools.len() == target.len() {
+                for entry in &self.config {
+                    self.pools[&entry.spec.id].check_formats(
+                        &self.deployment_id,
+                        entry.spec,
+                        self.effective_width,
+                        self.effective_parity,
+                        self.seed,
+                    )?;
+                }
+                return Ok(ExpandOutcome::AlreadyConverged {
+                    generation: self.topology_generation,
+                });
+            }
+            return Err(GateError::Drift);
+        }
+
+        // Validate append against durable on-disk format.json W and active runtime M.
+        let (width, parity) = self.validate_append_against_active(&target)?;
+        let current_doc = self.current_startup_config()?;
+        let next_gen = self.topology_generation + 1;
+        let next_doc = build_startup_config(&target, width, parity, next_gen)?;
+
+        // Preflight check across all existing peers: detect drift vs resumable partial peer commit.
+        let mut saw_partial_next = false;
+        for host in self.current_hosts() {
+            let disk = self.config_disks.get(&host).ok_or(GateError::Drift)?;
+            let peer: NodeStartupConfig = read_durable(disk, CONFIG)?;
+            if peer == current_doc {
+                continue;
+            }
+            if peer == next_doc {
+                saw_partial_next = true;
+                continue;
+            }
+            // Any other discrepancy (including EC/W/set/order drift or mismatched target) fails closed!
+            return Err(GateError::Drift);
+        }
+        let _resuming_partial_commit = saw_partial_next;
+
+        // Atomic persist + fsync + re-read on every host before declaring success.
+        let install_res =
+            Self::install_doc(self.seed, &mut self.config_disks, &next_doc, commit).await;
+        if let Err(err) = install_res {
+            if matches!(commit, Commit::CoordinatorCrashPartialPeers) {
+                // Simulate coordinator crashing and restarting while peers hold partial commit.
+                if let Some(&coord_host) = self.current_hosts().iter().next() {
+                    self.spawn_process(coord_host);
+                }
+            }
+            return Err(err);
+        }
+
+        self.provision_missing_pools(&target, width, parity).await?;
+        self.apply_hot_cutover(target, next_gen);
+
+        if matches!(commit, Commit::LostResponseAfterPublish) {
+            return Err(GateError::ReplyLost);
+        }
+        Ok(ExpandOutcome::Committed {
+            generation: next_gen,
+        })
+    }
+
+    async fn stage_file_on_host(
+        &mut self,
+        host: usize,
+        doc: &NodeStartupConfig,
+    ) -> Result<(), GateError> {
+        let rng = SimRng::from_seed(self.seed);
+        let disk = self.config_disks.entry(host).or_insert_with(|| {
+            Arc::new(SimDiskIo::new(
+                format!("config-node-{host}"),
+                rng.fork(&format!("host-{host}")),
+            ))
+        });
+        let data = Bytes::from(serde_json::to_vec(doc).map_err(|_| GateError::Persistence)?);
+        write_durable(disk, CONFIG_FILE_STAGED, data).await
+    }
+
+    async fn clear_staged_files(&self) {
+        for disk in self.config_disks.values() {
+            let _ = disk.remove_file(CONFIG_FILE_STAGED).await;
+            let _ = disk.fsync_dir("").await;
+        }
+    }
+
+    /// File-staged hot expansion: verifies every target node's pre-staged config file
+    /// before atomically promoting it to `rustfs-startup.json` and cutting over.
+    /// Rejects cleanly if any node's staged file is missing, stale, or drifted.
+    async fn hot_expand_file_staged(&mut self, target: Config) -> Result<ExpandOutcome, GateError> {
+        if self.maintenance != MaintenanceOp::None {
+            return Err(GateError::Conflict(format!("{:?}", self.maintenance)));
+        }
+        // Verify all currently active peers agree before reading staged files.
+        let current_doc = self.current_startup_config()?;
+        for host in self.current_hosts() {
+            let disk = self.config_disks.get(&host).ok_or(GateError::Drift)?;
+            let peer: NodeStartupConfig = read_durable(disk, CONFIG)?;
+            if peer != current_doc {
+                return Err(GateError::Drift);
+            }
+        }
+
+        let (width, parity) = self.validate_append_against_active(&target)?;
+        let next_gen = self.topology_generation + 1;
+        let expected_doc = build_startup_config(&target, width, parity, next_gen)?;
+
+        // Preflight every target host's staged file.
+        let target_hosts = expected_doc.hosts();
+        for host in &target_hosts {
+            let disk = self.config_disks.get(host).ok_or_else(|| {
+                GateError::StagedConfig(format!("missing config disk on host {host}"))
+            })?;
+            let raw = disk
+                .read_durable_file_sync(CONFIG_FILE_STAGED)
+                .ok_or_else(|| {
+                    GateError::StagedConfig(format!("missing staged config on host {host}"))
+                })?;
+            let staged: NodeStartupConfig =
+                serde_json::from_slice(&raw).map_err(|_| GateError::Drift)?;
+            if staged.topology_generation <= self.topology_generation || staged.pools == self.config
+            {
+                return Err(GateError::StagedConfig(format!(
+                    "stale staged config on host {host}"
+                )));
+            }
+            if staged != expected_doc {
+                return Err(GateError::Drift);
+            }
+        }
+
+        // Promote verified staged files atomically on every node and re-read durable `CONFIG`.
+        for host in &target_hosts {
+            let disk = &self.config_disks[host];
+            disk.rename(CONFIG_FILE_STAGED, CONFIG)
+                .await
+                .map_err(|_| GateError::Persistence)?;
+            disk.fsync_dir("")
+                .await
+                .map_err(|_| GateError::Persistence)?;
+        }
+        for host in &target_hosts {
+            let stored: NodeStartupConfig = read_durable(&self.config_disks[host], CONFIG)?;
+            if stored != expected_doc {
+                return Err(GateError::Drift);
+            }
+        }
+
+        self.provision_missing_pools(&target, width, parity).await?;
+        self.apply_hot_cutover(target, next_gen);
+        Ok(ExpandOutcome::Committed {
+            generation: next_gen,
+        })
+    }
+
+    fn apply_hot_cutover(&mut self, target: Config, next_gen: u64) {
+        self.topology_generation = next_gen;
+        for host in target.iter().flat_map(|entry| entry.spec.hosts()) {
+            self.node_generations.insert(host, next_gen);
+            if !self.processes.contains_key(&host) {
+                self.spawn_process(host);
+            }
+        }
         self.config = target;
-        Ok(())
     }
 
     async fn hot_expand_with_read(
@@ -519,72 +1433,295 @@ impl Deployment {
         target: Config,
         expected: &GetResult,
     ) -> Result<(), GateError> {
-        validate_append(&self.config, &target)?;
+        let (width, parity) = self.validate_append_against_active(&target)?;
+        let next_gen = self.topology_generation + 1;
+        let next_doc = build_startup_config(&target, width, parity, next_gen)?;
         let key = "old-0";
         let set = self.pools[&0].cluster_for(key);
         let (read, publish) = tokio::join!(
             biased;
             set.get_object("n1", BUCKET, key),
-            Self::install(self.seed, &mut self.config_disks, &target, Commit::Normal),
+            Self::install_doc(self.seed, &mut self.config_disks, &next_doc, Commit::Normal),
         );
         publish?;
         require(
             read? == *expected,
             "existing pool stopped serving reads during hot expansion",
         )?;
-        self.provision_missing_pools(&target).await?;
-        self.config = target;
+        self.provision_missing_pools(&target, width, parity).await?;
+        self.apply_hot_cutover(target, next_gen);
         Ok(())
     }
 
     async fn cold_expand(mut self, target: Config) -> Result<Self, GateError> {
-        validate_append(&self.config, &target)?;
-        Self::install(self.seed, &mut self.config_disks, &target, Commit::Normal).await?;
-        self.provision_missing_pools(&target).await?;
+        if self.maintenance != MaintenanceOp::None {
+            return Err(GateError::Conflict(format!("{:?}", self.maintenance)));
+        }
+        let (width, parity) = self.validate_append_against_active(&target)?;
+        let next_gen = self.topology_generation + 1;
+        let next_doc = build_startup_config(&target, width, parity, next_gen)?;
+        Self::install_doc(self.seed, &mut self.config_disks, &next_doc, Commit::Normal).await?;
+        self.provision_missing_pools(&target, width, parity).await?;
         self.restart()
     }
 
+    /// Simultaneous full stop restart reading ONLY durable `rustfs-startup.json`
+    /// (zero config rewrites during restart), changing every host's `(pid, start_time_ms)`.
     fn restart(mut self) -> Result<Self, GateError> {
         self.capture("reopen");
         self.sealed = true;
+        let before_hashes = self.durable_config_hashes();
         for disk in self.config_disks.values() {
             disk.crash_and_reboot();
         }
-        let saved = self.read_startup_config()?;
-        let parity = standard_parity(&saved)?;
+        let saved_doc = self.read_startup_config()?;
+        let (width, parity) = validate_startup_config_doc(&saved_doc)?;
+        let after_hashes = self.durable_config_hashes();
+        require(
+            before_hashes == after_hashes,
+            "restart modified rustfs-startup.json instead of reading durable config only",
+        )?;
+
         let seed = self.seed;
+        let deployment_id = self.deployment_id.clone();
+        let next_pid = self.next_pid;
+        let now_ms = self.now_ms;
         let fingerprints = self.fingerprints.clone();
         let config_disks = std::mem::take(&mut self.config_disks);
         let pools = std::mem::take(&mut self.pools);
+        let unresolved_entries = std::mem::take(&mut self.unresolved_entries);
         let media: BTreeMap<_, _> = pools
             .into_iter()
             .map(|(id, pool)| (id, pool.media()))
             .collect();
-        let new_pools: Result<BTreeMap<_, _>, GateError> = saved
+        let new_pools: Result<BTreeMap<_, _>, GateError> = saved_doc
+            .pools
             .iter()
             .map(|entry| {
                 let id = entry.spec.id;
                 let disks = media.get(&id).ok_or(GateError::Drift)?;
-                Ok((id, PoolRuntime::reopen(entry.spec, parity, seed, disks)?))
+                Ok((
+                    id,
+                    PoolRuntime::reopen(&deployment_id, entry.spec, width, parity, seed, disks)?,
+                ))
             })
             .collect();
-        Ok(Self {
+
+        // Restore durable maintenance state (draining pool or active rebalance).
+        let mut maintenance = MaintenanceOp::None;
+        if let Some(draining) = saved_doc
+            .pools
+            .iter()
+            .find(|entry| entry.state == State::Draining)
+        {
+            maintenance = MaintenanceOp::Decommissioning(draining.spec.id);
+        } else if let Some(first_host) = saved_doc.hosts().into_iter().next()
+            && let Some(disk) = config_disks.get(&first_host)
+            && let Ok(rec) = read_durable::<RebalanceRecord>(disk, REBALANCE_STATE_FILE)
+            && rec.active
+        {
+            maintenance = MaintenanceOp::Rebalancing;
+        }
+
+        let mut reopened = Self {
             seed,
-            config: saved,
+            deployment_id,
+            config: saved_doc.pools.clone(),
+            effective_width: width,
+            effective_parity: parity,
+            topology_generation: saved_doc.topology_generation,
+            node_generations: BTreeMap::new(),
+            processes: BTreeMap::new(),
+            next_pid,
+            now_ms,
             config_disks,
             pools: new_pools?,
+            maintenance,
+            unresolved_entries,
+            active_write_generations: Arc::new(Mutex::new(BTreeMap::new())),
+            conflicting_gen_writes: Arc::new(Mutex::new(0)),
             fingerprints,
             sealed: false,
-        })
+        };
+        for host in saved_doc.hosts() {
+            reopened
+                .node_generations
+                .insert(host, saved_doc.topology_generation);
+            reopened.spawn_process(host);
+        }
+        Ok(reopened)
     }
 
-    fn read_startup_config(&self) -> Result<Config, GateError> {
+    /// Node-by-node rolling restart reading ONLY durable `rustfs-startup.json`,
+    /// serving live reads and writes on surviving nodes while each host restarts.
+    async fn rolling_restart_under_traffic(
+        &mut self,
+        expected: &mut Objects,
+        traffic_seed: u64,
+    ) -> Result<(), GateError> {
+        let before_pids = self.processes.clone();
+        let before_config_hashes = self.durable_config_hashes();
+        let hosts: Vec<usize> = self.current_hosts().into_iter().collect();
+        let rng = SimRng::from_seed(traffic_seed).fork("rolling-traffic");
+
+        for (step_idx, &host) in hosts.iter().enumerate() {
+            let pid_before = self.processes[&host];
+            let peer_pids_before: BTreeMap<usize, ProcessIdentity> = self
+                .processes
+                .iter()
+                .filter(|&(&h, _)| h != host)
+                .map(|(&h, &id)| (h, id))
+                .collect();
+
+            // Stop this host's config disk and every SimCluster node on this host.
+            self.config_disks[&host].crash_and_reboot();
+            let mut stopped: Vec<(usize, usize, String)> = Vec::new();
+            for entry in &self.config {
+                let pool = &self.pools[&entry.spec.id];
+                for (set_idx, sim_node) in pool.sim_nodes_for_host(entry.spec, host) {
+                    pool.sets[set_idx].crash_node(&sim_node);
+                    stopped.push((entry.spec.id, set_idx, sim_node));
+                }
+            }
+
+            // Serve live traffic on surviving nodes while `host` is down.
+            for (key, (pool_id, ack)) in expected.iter() {
+                let pool = &self.pools[pool_id];
+                let set_idx = set_index(key, pool.sets.len());
+                let down_node = stopped
+                    .iter()
+                    .find(|&&(pid, sidx, _)| pid == *pool_id && sidx == set_idx)
+                    .map(|(_, _, n)| n.as_str());
+                let set = &pool.sets[set_idx];
+                let down_drives = if down_node.is_some() {
+                    set.topology.drives_per_node
+                } else {
+                    0
+                };
+                if set.topology.total_drives - down_drives >= set.topology.write_quorum {
+                    let via = pool.healthy_via_node(key, down_node);
+                    let got = set.get_object(&via, BUCKET, key).await?;
+                    require(
+                        got == *ack,
+                        format!(
+                            "rolling restart degraded GET mismatch for {key} while host {host} down"
+                        ),
+                    )?;
+                }
+            }
+
+            // Live write while `host` is down whenever an active pool retains write & lock quorum.
+            let live_key = format!("rolling-live-{step_idx}");
+            let mut live_payload = vec![0u8; 311 + step_idx];
+            rng.fill_bytes(&mut live_payload);
+            let target_pool = self.config.last().unwrap().spec.id;
+            let pool = &self.pools[&target_pool];
+            let set_idx = set_index(&live_key, pool.sets.len());
+            let down_node = stopped
+                .iter()
+                .find(|&&(pid, sidx, _)| pid == target_pool && sidx == set_idx)
+                .map(|(_, _, n)| n.as_str());
+            let set = &pool.sets[set_idx];
+            let down_drives = if down_node.is_some() {
+                set.topology.drives_per_node
+            } else {
+                0
+            };
+            let surviving_nodes = set.topology.nodes - usize::from(down_node.is_some());
+            let can_write_while_down = set.topology.total_drives - down_drives
+                >= set.topology.write_quorum
+                && surviving_nodes >= set.topology.lock_quorum();
+            if can_write_while_down {
+                let via = pool.healthy_via_node(&live_key, down_node);
+                set.put_object(
+                    &via,
+                    BUCKET,
+                    &live_key,
+                    &live_payload,
+                    PutConditions::default(),
+                )
+                .await?;
+                let ack = set.get_object(&via, BUCKET, &live_key).await?;
+                require(
+                    ack.payload == live_payload,
+                    "live write during rolling restart returned wrong bytes",
+                )?;
+                expected.insert(live_key.clone(), (target_pool, ack));
+            }
+
+            // Boot `host` from durable `rustfs-startup.json` only (no config rewrite!).
+            let saved_doc = self.read_startup_config()?;
+            let _ = validate_startup_config_doc(&saved_doc)?;
+            require(
+                self.durable_config_hashes() == before_config_hashes,
+                "rolling restart rewrote rustfs-startup.json",
+            )?;
+
+            // Bring host nodes back online and heal any degraded write written while it was down.
+            for (pool_id, set_idx, sim_node) in &stopped {
+                let set = &self.pools[pool_id].sets[*set_idx];
+                set.restart_node(sim_node);
+                set.clock.advance(Duration::from_secs(60));
+            }
+            if can_write_while_down {
+                let set = self.pools[&target_pool].cluster_for(&live_key);
+                let _ = set.heal_object("n1", BUCKET, &live_key).await;
+            }
+            let pid_after = self.spawn_process(host);
+            require(
+                pid_after.pid != pid_before.pid
+                    && pid_after.start_time_ms > pid_before.start_time_ms,
+                format!("rolling restart did not change PID/start_time for host {host}"),
+            )?;
+            for (&peer, &expected_peer_pid) in &peer_pids_before {
+                require(
+                    self.processes[&peer] == expected_peer_pid,
+                    format!("rolling restart unexpectedly changed peer host {peer} PID"),
+                )?;
+            }
+
+            if !can_write_while_down {
+                let ack = self
+                    .put(target_pool, "n1", &live_key, &live_payload)
+                    .await?;
+                expected.insert(live_key, (target_pool, ack));
+            }
+        }
+
+        // Verify every host changed PID/start_time and zero config rewrites happened.
+        for (&host, &old_id) in &before_pids {
+            let new_id = self.processes[&host];
+            require(
+                new_id.pid != old_id.pid && new_id.start_time_ms > old_id.start_time_ms,
+                format!("host {host} kept stale PID after rolling restart"),
+            )?;
+        }
+        require(
+            self.durable_config_hashes() == before_config_hashes,
+            "rolling restart modified durable rustfs-startup.json",
+        )?;
+        Ok(())
+    }
+
+    fn durable_config_hashes(&self) -> BTreeMap<usize, Option<[u8; 32]>> {
+        self.config_disks
+            .iter()
+            .map(|(host, disk)| {
+                let hash = disk
+                    .read_durable_file_sync(CONFIG)
+                    .map(|bytes| sha256_bytes(&bytes));
+                (*host, hash)
+            })
+            .collect()
+    }
+
+    fn read_startup_config(&self) -> Result<NodeStartupConfig, GateError> {
         let startup_host = self.config.first().ok_or(GateError::Drift)?.spec.first_host;
-        let saved: Config = read_durable(&self.config_disks[&startup_host], CONFIG)?;
-        validate_startup(&saved)?;
-        for host in saved.iter().flat_map(|entry| entry.spec.hosts()) {
+        let saved: NodeStartupConfig = read_durable(&self.config_disks[&startup_host], CONFIG)?;
+        validate_startup_config_doc(&saved)?;
+        for host in saved.hosts() {
             let disk = self.config_disks.get(&host).ok_or(GateError::Drift)?;
-            let peer: Config = read_durable(disk, CONFIG)?;
+            let peer: NodeStartupConfig = read_durable(disk, CONFIG)?;
             if peer != saved {
                 return Err(GateError::Drift);
             }
@@ -599,6 +1736,41 @@ impl Deployment {
         key: &str,
         payload: &[u8],
     ) -> Result<GetResult, GateError> {
+        let via_host = self
+            .config
+            .iter()
+            .find(|entry| entry.spec.id == id)
+            .map(|entry| entry.spec.first_host)
+            .ok_or(GateError::NoWriteTarget)?;
+        self.put_fenced(id, via_host, via, key, payload, self.topology_generation)
+            .await
+    }
+
+    /// Generation-fenced PUT: enforces both client generation and host node generation
+    /// match `self.topology_generation` and records concurrent active write generations
+    /// so conflicting generations can never execute simultaneously.
+    async fn put_fenced(
+        &self,
+        id: usize,
+        via_host: usize,
+        via_sim_node: &str,
+        key: &str,
+        payload: &[u8],
+        client_gen: u64,
+    ) -> Result<GetResult, GateError> {
+        if client_gen != self.topology_generation {
+            return Err(GateError::GenerationMismatch {
+                expected: self.topology_generation,
+                actual: client_gen,
+            });
+        }
+        let host_gen = self.node_generations.get(&via_host).copied().unwrap_or(0);
+        if host_gen != self.topology_generation {
+            return Err(GateError::GenerationMismatch {
+                expected: self.topology_generation,
+                actual: host_gen,
+            });
+        }
         if !self
             .config
             .iter()
@@ -606,13 +1778,36 @@ impl Deployment {
         {
             return Err(GateError::NoWriteTarget);
         }
+
+        let _guard = {
+            let mut active = self
+                .active_write_generations
+                .lock()
+                .expect("active_write_generations poisoned");
+            if active.keys().any(|&gen_id| gen_id != client_gen) {
+                *self
+                    .conflicting_gen_writes
+                    .lock()
+                    .expect("conflicting_gen_writes poisoned") += 1;
+            }
+            *active.entry(client_gen).or_insert(0) += 1;
+            WriteGenGuard {
+                active: self.active_write_generations.clone(),
+                generation: client_gen,
+            }
+        };
+
         let set = self.pools[&id].cluster_for(key);
-        set.put_object(via, BUCKET, key, payload, PutConditions::default())
+        set.put_object(via_sim_node, BUCKET, key, payload, PutConditions::default())
             .await?;
-        Ok(set.get_object(via, BUCKET, key).await?)
+        Ok(set.get_object(via_sim_node, BUCKET, key).await?)
     }
 
     async fn change_state(&mut self, id: usize, from: State, to: State) -> Result<(), GateError> {
+        if from == State::Active && to == State::Draining && self.maintenance != MaintenanceOp::None
+        {
+            return Err(GateError::Conflict(format!("{:?}", self.maintenance)));
+        }
         let mut target = self.config.clone();
         if !target
             .iter()
@@ -625,6 +1820,11 @@ impl Deployment {
             .find(|entry| entry.spec.id == id && entry.state == from)
             .ok_or(GateError::Undrained)?;
         if to == State::Complete {
+            if let Some(unresolved) = self.unresolved_entries.get(&id)
+                && !unresolved.is_empty()
+            {
+                return Err(GateError::UnresolvedEntries(unresolved.len()));
+            }
             for set in &self.pools[&id].sets {
                 if !set.list_objects("n1", BUCKET).await?.is_empty() {
                     return Err(GateError::Undrained);
@@ -632,37 +1832,270 @@ impl Deployment {
             }
         }
         entry.state = to;
-        Self::install(self.seed, &mut self.config_disks, &target, Commit::Normal).await?;
+        let next_gen = self.topology_generation + 1;
+        let doc = build_startup_config(
+            &target,
+            self.effective_width,
+            self.effective_parity,
+            next_gen,
+        )?;
+        Self::install_doc(self.seed, &mut self.config_disks, &doc, Commit::Normal).await?;
         self.config = target;
+        self.topology_generation = next_gen;
+        for host in doc.hosts() {
+            self.node_generations.insert(host, next_gen);
+        }
+        if to == State::Draining {
+            self.maintenance = MaintenanceOp::Decommissioning(id);
+        }
         Ok(())
     }
 
-    async fn drain_key(&self, key: &str, crash_after_copy: bool) -> Result<(), GateError> {
-        let source = self.pools[&0].cluster_for(key);
-        let dest = self.pools[&1].cluster_for(key);
+    /// Safe cross-pool object move shared by both rebalance and decommission.
+    ///
+    /// Critical invariant: AFTER verifying target write quorum and exact copy equality,
+    /// re-verifies the exact source version identity (`generation`, `version_id`,
+    /// `payload_sha256`, `payload`, live/non-deleted state) BEFORE deleting source.
+    /// Any concurrent source overwrite or delete aborts source cleanup and rolls back
+    /// the stale target copy so neither data loss nor resurrection can occur.
+    async fn move_key_safely(
+        &self,
+        source_pool: usize,
+        target_pool: usize,
+        key: &str,
+        hook: MoveFaultHook,
+    ) -> Result<GetResult, GateError> {
+        let source = self.pools[&source_pool].cluster_for(key);
+        let dest = self.pools[&target_pool].cluster_for(key);
         let original = source.get_object("n1", BUCKET, key).await?;
-        match dest.get_object("n1", BUCKET, key).await {
-            Ok(existing) if existing == original => {}
+
+        let copied_fresh = match dest.get_object("n1", BUCKET, key).await {
+            Ok(existing) if existing == original => false,
+            Ok(_) => return Err(GateError::DestinationConflict),
             Err(StoreError::NotFound(_)) => {
-                dest.copy_live_version("n1", BUCKET, key, &original).await?;
+                // Pre-flight capacity check against target drives.
+                let min_shard_bytes = (original
+                    .payload
+                    .len()
+                    .div_ceil(dest.topology.data_shards.max(1)))
+                    as u64;
+                let drives_with_space = dest
+                    .nodes
+                    .values()
+                    .flat_map(|env| env.disks.iter())
+                    .filter(|disk| {
+                        !disk.is_offline()
+                            && disk
+                                .available_capacity_bytes()
+                                .is_none_or(|avail| avail >= min_shard_bytes)
+                    })
+                    .count();
+                if drives_with_space < dest.topology.write_quorum {
+                    return Err(GateError::InsufficientCapacity);
+                }
+                match dest.copy_live_version("n1", BUCKET, key, &original).await {
+                    Ok(_) => true,
+                    Err(StoreError::PreconditionFailed) => {
+                        return Err(GateError::DestinationConflict);
+                    }
+                    Err(StoreError::WriteQuorumNotMet { .. }) => {
+                        let any_constrained = dest
+                            .nodes
+                            .values()
+                            .flat_map(|env| env.disks.iter())
+                            .any(|disk| disk.available_capacity_bytes().is_some());
+                        if any_constrained {
+                            return Err(GateError::InsufficientCapacity);
+                        }
+                        return Err(GateError::Data(
+                            "destination write quorum not met during copy".into(),
+                        ));
+                    }
+                    Err(err) => return Err(GateError::from(err)),
+                }
             }
-            _ => {
-                return Err(GateError::Data(
-                    "destination conflicts with the draining version".into(),
-                ));
-            }
+            Err(err) => return Err(GateError::from(err)),
+        };
+
+        // Target write-quorum verification: confirm readable object and durable shards on >= write_quorum drives.
+        let dest_verified = dest.get_object("n1", BUCKET, key).await?;
+        if dest_verified != original {
+            return Err(GateError::DestinationConflict);
         }
-        if dest.get_object("n1", BUCKET, key).await? != original {
-            return Err(GateError::Data("destination version changed".into()));
+        let dest_durable_votes = dest
+            .nodes
+            .values()
+            .flat_map(|env| env.disks.iter())
+            .filter(|disk| {
+                disk.read_durable_file_sync(&format!("{BUCKET}/{key}/xl.meta"))
+                    .and_then(|raw| serde_json::from_slice::<XlMeta>(&raw).ok())
+                    .is_some_and(|meta| {
+                        !meta.is_delete_marker
+                            && meta.generation == original.generation
+                            && meta.version_id == original.version_id
+                            && meta.payload_sha256 == original.payload_sha256
+                    })
+            })
+            .count();
+        if dest_durable_votes < dest.topology.write_quorum {
+            return Err(GateError::Data(format!(
+                "target durable write quorum not met ({dest_durable_votes} < {})",
+                dest.topology.write_quorum
+            )));
         }
-        if crash_after_copy {
+
+        if matches!(hook, MoveFaultHook::CrashAfterTargetCopy) {
             return Err(GateError::Persistence);
         }
+
+        // Optional TOCTOU fault injection AFTER target quorum verification and BEFORE source cleanup.
+        match hook {
+            MoveFaultHook::ConcurrentSourceOverwrite(new_payload) => {
+                source
+                    .put_object("n1", BUCKET, key, &new_payload, PutConditions::default())
+                    .await?;
+            }
+            MoveFaultHook::ConcurrentSourceDelete => {
+                source.delete_object("n1", BUCKET, key).await?;
+            }
+            MoveFaultHook::None | MoveFaultHook::CrashAfterTargetCopy => {}
+        }
+
+        // CRITICAL: Re-verify exact source version identity (generation/version_id/content/delete state)
+        // AFTER target write-quorum verification and BEFORE deleting source!
+        let current_meta = source.inspect_object_state("n1", BUCKET, key).await?;
+        let source_still_exact = match current_meta {
+            Some(meta)
+                if !meta.is_delete_marker
+                    && meta.generation == original.generation
+                    && meta.version_id == original.version_id
+                    && meta.payload_sha256 == original.payload_sha256
+                    && meta.orig_len == original.payload.len() =>
+            {
+                match source.get_object("n1", BUCKET, key).await {
+                    Ok(live) => live == original,
+                    Err(_) => false,
+                }
+            }
+            _ => false,
+        };
+        if !source_still_exact {
+            // Abort source cleanup! Never delete a newer source version, and roll back
+            // the stale target copy we just created so deleted objects never resurrect.
+            if copied_fresh {
+                dest.abort_copied_version(
+                    "n1",
+                    BUCKET,
+                    key,
+                    original.generation,
+                    &original.version_id,
+                )
+                .await?;
+            }
+            return Err(GateError::SourceMutated(format!(
+                "source key {key} changed before cleanup"
+            )));
+        }
+
         source.delete_object("n1", BUCKET, key).await?;
+        Ok(original)
+    }
+
+    async fn drain_key(&self, key: &str, hook: MoveFaultHook) -> Result<GetResult, GateError> {
+        self.move_key_safely(0, 1, key, hook).await
+    }
+
+    async fn persist_rebalance_record(&self, rec: &RebalanceRecord) -> Result<(), GateError> {
+        let bytes = Bytes::from(serde_json::to_vec(rec).map_err(|_| GateError::Persistence)?);
+        for host in self.current_hosts() {
+            write_durable(
+                &self.config_disks[&host],
+                REBALANCE_STATE_FILE,
+                bytes.clone(),
+            )
+            .await?;
+        }
         Ok(())
     }
 
-    async fn drop_pool(&mut self, id: usize) -> Result<(), GateError> {
+    fn read_rebalance_record(&self) -> Result<RebalanceRecord, GateError> {
+        let host = *self.current_hosts().iter().next().ok_or(GateError::Drift)?;
+        read_durable(&self.config_disks[&host], REBALANCE_STATE_FILE)
+    }
+
+    async fn start_rebalance(
+        &mut self,
+        source_pool: usize,
+        target_pool: usize,
+        keys: Vec<String>,
+    ) -> Result<(), GateError> {
+        if self.maintenance != MaintenanceOp::None {
+            return Err(GateError::Conflict(format!("{:?}", self.maintenance)));
+        }
+        let source_active = self
+            .config
+            .iter()
+            .any(|e| e.spec.id == source_pool && e.state == State::Active);
+        let target_active = self
+            .config
+            .iter()
+            .any(|e| e.spec.id == target_pool && e.state == State::Active);
+        if !source_active || !target_active || source_pool == target_pool {
+            return Err(GateError::NoWriteTarget);
+        }
+        let rec = RebalanceRecord {
+            active: true,
+            source_pool,
+            target_pool,
+            moved_keys: BTreeSet::new(),
+            pending_keys: keys,
+        };
+        self.persist_rebalance_record(&rec).await?;
+        self.maintenance = MaintenanceOp::Rebalancing;
+        Ok(())
+    }
+
+    async fn rebalance_key(
+        &mut self,
+        key: &str,
+        hook: MoveFaultHook,
+    ) -> Result<GetResult, GateError> {
+        if self.maintenance != MaintenanceOp::Rebalancing {
+            return Err(GateError::Conflict("no active rebalance".into()));
+        }
+        let mut rec = self.read_rebalance_record()?;
+        let moved = self
+            .move_key_safely(rec.source_pool, rec.target_pool, key, hook)
+            .await?;
+        rec.moved_keys.insert(key.to_string());
+        rec.pending_keys.retain(|k| k != key);
+        self.persist_rebalance_record(&rec).await?;
+        Ok(moved)
+    }
+
+    async fn finish_rebalance(&mut self) -> Result<(), GateError> {
+        if self.maintenance != MaintenanceOp::Rebalancing {
+            return Err(GateError::Conflict("no active rebalance".into()));
+        }
+        let mut rec = self.read_rebalance_record()?;
+        if !rec.pending_keys.is_empty() {
+            return Err(GateError::Undrained);
+        }
+        rec.active = false;
+        self.persist_rebalance_record(&rec).await?;
+        self.maintenance = MaintenanceOp::None;
+        Ok(())
+    }
+
+    /// Hot retirement of a completed pool. Preserves all surviving hosts' PIDs & `start_time_ms`
+    /// and returns the retired `PoolRuntime` so callers can take its disks offline and verify
+    /// survivor-only reads & restarts.
+    async fn drop_pool(&mut self, id: usize) -> Result<PoolRuntime, GateError> {
+        if let Some(unresolved) = self.unresolved_entries.get(&id)
+            && !unresolved.is_empty()
+        {
+            return Err(GateError::UnresolvedEntries(unresolved.len()));
+        }
         if !self
             .config
             .iter()
@@ -680,17 +2113,33 @@ impl Deployment {
             .copied()
             .filter(|entry| entry.spec.id != id)
             .collect();
-        // The first pool fixes cluster STANDARD parity, including a value
-        // implied by its width. Persist that resolved value on the survivor.
+        // The first pool fixes cluster STANDARD parity, including an explicit or implied
+        // parity. Persist that resolved parity on the survivor so restarts keep it.
         if id == self.config[0].spec.id {
-            let parity = standard_parity(&self.config)?;
-            retained[0].spec.standard_parity = Some(parity);
+            retained[0].spec.standard_parity = Some(self.effective_parity);
         }
-        Self::install(self.seed, &mut self.config_disks, &retained, Commit::Normal).await?;
+        let next_gen = self.topology_generation + 1;
+        let doc = build_startup_config(
+            &retained,
+            self.effective_width,
+            self.effective_parity,
+            next_gen,
+        )?;
+        Self::install_doc(self.seed, &mut self.config_disks, &doc, Commit::Normal).await?;
         self.config = retained;
+        self.topology_generation = next_gen;
+        let surviving_hosts = doc.hosts();
+        self.processes
+            .retain(|host, _| surviving_hosts.contains(host));
+        self.node_generations
+            .retain(|host, _| surviving_hosts.contains(host));
+        for host in &surviving_hosts {
+            self.node_generations.insert(*host, next_gen);
+        }
+        self.maintenance = MaintenanceOp::None;
+        self.unresolved_entries.remove(&id);
         self.capture("retire");
-        self.pools.remove(&id);
-        Ok(())
+        self.pools.remove(&id).ok_or(GateError::Drift)
     }
 
     fn capture(&self, reason: &str) {
@@ -772,6 +2221,11 @@ impl Drop for Deployment {
     }
 }
 
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(data).into()
+}
+
 fn spec(
     id: usize,
     nodes: usize,
@@ -787,6 +2241,27 @@ fn spec(
         drives_per_node: drives,
         width,
         standard_parity: parity,
+        endpoint_style: EndpointStyle::Url,
+    }
+}
+
+fn path_spec(
+    id: usize,
+    first_host: usize,
+    first_drive: usize,
+    drives: usize,
+    width: Option<usize>,
+    parity: Option<usize>,
+) -> PoolSpec {
+    PoolSpec {
+        id,
+        first_host,
+        first_drive,
+        nodes: 1,
+        drives_per_node: drives,
+        width,
+        standard_parity: parity,
+        endpoint_style: EndpointStyle::Path,
     }
 }
 
@@ -802,27 +2277,6 @@ fn append(current: &[PoolConfig], addition: PoolSpec) -> Config {
     target.extend(initial(addition));
     target
 }
-
-const PAIR_STEPS: [&str; 7] = [
-    "hot_commit",
-    "cold_commit",
-    "hot_restart",
-    "cold_restart",
-    "equal",
-    "hot_decommission",
-    "cold_decommission",
-];
-
-const FIXED_STEPS: [&str; 8] = [
-    "startup_matrix",
-    "rejection_matrix",
-    "persist_failure",
-    "runtime_only_config",
-    "default_parity_inherited",
-    "peer_drift",
-    "disk_format_drift",
-    "host_quorum",
-];
 
 fn probe_id(case: &str) -> String {
     format!("pool_expansion_gates.{case}")
@@ -887,7 +2341,7 @@ async fn startup_matrix(
     for (name, candidate, expected) in [
         (
             "standalone-path",
-            spec(0, 1, 1, None, None),
+            path_spec(0, 10, 0, 1, None, None),
             layout(1, 1, 0),
         ),
         (
@@ -925,6 +2379,13 @@ async fn startup_matrix(
             spec(0, 2, 3, Some(3), None),
             layout(2, 3, 1),
         ),
+        ("4x2-default", spec(0, 4, 2, None, None), layout(1, 8, 4)),
+        ("4x4-default", spec(0, 4, 4, None, None), layout(1, 16, 4)),
+        (
+            "4x8-two-sets-w16",
+            spec(0, 4, 8, None, None),
+            layout(2, 16, 4),
+        ),
         (
             "EC0-multidrive",
             spec(0, 1, 4, Some(4), Some(0)),
@@ -960,7 +2421,13 @@ async fn startup_matrix(
         let observed = match deployed {
             Ok(cluster) => {
                 let pool = &cluster.pools[&0];
-                pool.check_formats(candidate, standard_parity(&cluster.config)?)?;
+                pool.check_formats(
+                    &cluster.deployment_id,
+                    candidate,
+                    cluster.effective_width,
+                    cluster.effective_parity,
+                    seed,
+                )?;
                 let set = &pool.sets[0].topology;
                 Ok(Geometry {
                     sets: pool.sets.len(),
@@ -977,6 +2444,83 @@ async fn startup_matrix(
         checks.evidence(
             json!({"startup": name, "declared": candidate, "observed": format!("{observed:?}")}),
         );
+    }
+
+    // Verify fresh multi-pool cold startup of accepted uniform-W topologies directly,
+    // including `1x1 + 1x1` (both same-host and new-host), `1x4 + 2x2`, and `4x4 + 4x8`.
+    for (name, pools, expected_width, expected_parity, expected_sets_p1) in [
+        (
+            "multi-pool-startup-1x1-same-host",
+            append(
+                &initial(path_spec(0, 10, 0, 1, None, None)),
+                path_spec(1, 10, 1, 1, None, None),
+            ),
+            1,
+            0,
+            1,
+        ),
+        (
+            "multi-pool-startup-1x1-new-host",
+            append(
+                &initial(spec(0, 1, 1, None, None)),
+                spec(1, 1, 1, None, None),
+            ),
+            1,
+            0,
+            1,
+        ),
+        (
+            "multi-pool-startup-1x4-plus-2x2",
+            append(
+                &initial(spec(0, 1, 4, Some(4), None)),
+                spec(1, 2, 2, Some(4), None),
+            ),
+            4,
+            2,
+            1,
+        ),
+        (
+            "multi-pool-startup-4x4-plus-4x8",
+            append(
+                &initial(spec(0, 4, 4, None, None)),
+                spec(1, 4, 8, None, None),
+            ),
+            16,
+            4,
+            2,
+        ),
+    ] {
+        let cluster = Deployment::start(pools.clone(), seed, log.clone()).await?;
+        require(
+            cluster.config == pools
+                && cluster.pools.len() == 2
+                && cluster.effective_width == expected_width
+                && cluster.effective_parity == expected_parity
+                && cluster.pools[&1].sets.len() == expected_sets_p1,
+            format!("multi-pool startup {name} produced wrong geometry"),
+        )?;
+        let ack0 = cluster.put(0, "n1", "startup-p0", b"pool0-data").await?;
+        let ack1 = cluster.put(1, "n1", "startup-p1", b"pool1-data").await?;
+        let reopened = cluster.restart()?;
+        require(
+            reopened.pools[&0]
+                .cluster_for("startup-p0")
+                .get_object("n1", BUCKET, "startup-p0")
+                .await?
+                == ack0
+                && reopened.pools[&1]
+                    .cluster_for("startup-p1")
+                    .get_object("n1", BUCKET, "startup-p1")
+                    .await?
+                    == ack1,
+            format!("multi-pool startup {name} failed post-restart verification"),
+        )?;
+        checks.evidence(json!({
+            "multi_pool_startup": name,
+            "width": expected_width,
+            "parity": expected_parity,
+            "pool1_sets": expected_sets_p1,
+        }));
     }
     Ok(())
 }
@@ -995,57 +2539,98 @@ async fn rejected_expansions(
     log: &FingerprintLog,
 ) -> Result<(), GateError> {
     let default_w8 = spec(0, 2, 4, None, None);
-    let configured_w8 = spec(0, 2, 4, Some(8), Some(2));
+    let configured_w8_ec2 = spec(0, 2, 4, Some(8), Some(2));
+    let w2_ec1 = spec(0, 1, 2, Some(2), Some(1));
     let singleton = spec(0, 1, 1, None, None);
-    let same_host = PoolSpec {
-        id: 1,
-        first_drive: 1,
-        ..singleton
-    };
     let snmd = spec(0, 1, 4, Some(4), Some(2));
+    let three_by_two = spec(0, 3, 2, Some(6), Some(3));
+    let four_by_four = spec(0, 4, 4, Some(16), Some(4));
+
     for (name, base, added, expected) in [
+        // Mixed-width rejections (explicitly flipped from ACCEPTED to REJECTED!)
         (
-            "default-EC4-exceeds-width4",
+            "mixed-width-2x4-w8-ec2-plus-1x4-w4-ec2",
+            configured_w8_ec2,
+            spec(1, 1, 4, Some(4), Some(2)),
+            GateError::WidthMismatch {
+                expected: 8,
+                actual: 4,
+            },
+        ),
+        (
+            "mixed-width-1x2-w2-ec1-plus-1x4-w4-ec1",
+            w2_ec1,
+            spec(1, 1, 4, Some(4), Some(1)),
+            GateError::WidthMismatch {
+                expected: 2,
+                actual: 4,
+            },
+        ),
+        (
+            "mixed-width-2x4-w8-default-plus-1x4-w4",
             default_w8,
             spec(1, 1, 4, None, None),
-            GateError::Parity,
+            GateError::WidthMismatch {
+                expected: 8,
+                actual: 4,
+            },
         ),
         (
-            "joining-configuration-parity-drift",
-            configured_w8,
-            spec(1, 2, 4, Some(8), Some(3)),
-            GateError::ParityMismatch,
-        ),
-        (
-            "CLI-snsd-to-snmd",
+            "mixed-width-1x1-w1-plus-1x4-w4",
             singleton,
-            spec(1, 1, 4, None, None),
-            GateError::SingleDrive,
+            spec(1, 1, 4, Some(4), Some(0)),
+            GateError::WidthMismatch {
+                expected: 1,
+                actual: 4,
+            },
         ),
         (
-            "CLI-snsd-to-same-host-snsd",
-            singleton,
-            same_host,
-            GateError::SingleDrive,
-        ),
-        (
-            "CLI-snsd-to-new-host-snsd",
-            singleton,
-            singleton.on_new_hosts(1),
-            GateError::SingleDrive,
-        ),
-        (
-            "CLI-snmd-to-snsd",
+            "mixed-width-1x4-w4-plus-1x1-w1",
             snmd,
             singleton.on_new_hosts(1),
-            GateError::SingleDrive,
+            GateError::WidthMismatch {
+                expected: 4,
+                actual: 1,
+            },
         ),
         (
-            "EC2-exceeds-width2",
+            "mixed-width-1x4-w4-plus-1x2-w2",
             snmd,
             spec(1, 1, 2, None, None),
-            GateError::Parity,
+            GateError::WidthMismatch {
+                expected: 4,
+                actual: 2,
+            },
         ),
+        // Same-width different-EC rejections
+        (
+            "same-width-2x4-ec2-plus-2x4-ec3",
+            configured_w8_ec2,
+            spec(1, 2, 4, Some(8), Some(3)),
+            GateError::ParityMismatch {
+                expected: 2,
+                actual: 3,
+            },
+        ),
+        (
+            "same-width-3x2-ec3-plus-3x2-ec2",
+            three_by_two,
+            spec(1, 3, 2, Some(6), Some(2)),
+            GateError::ParityMismatch {
+                expected: 3,
+                actual: 2,
+            },
+        ),
+        (
+            "same-width-4x4-ec4-plus-4x8-ec2",
+            four_by_four,
+            spec(1, 4, 8, Some(16), Some(2)),
+            GateError::ParityMismatch {
+                expected: 4,
+                actual: 2,
+            },
+        ),
+        // Invalid individual pool width & duplicate pool
         (
             "width-not-divisible",
             snmd,
@@ -1054,24 +2639,27 @@ async fn rejected_expansions(
         ),
         ("duplicate-pool", snmd, snmd, GateError::Duplicate),
     ] {
-        let base = initial(base);
-        let target = append(&base, added);
-        let mut hot = Deployment::start(base.clone(), seed, log.clone()).await?;
+        let base_cfg = initial(base);
+        let target = append(&base_cfg, added);
+        let mut hot = Deployment::start(base_cfg.clone(), seed, log.clone()).await?;
         let initial_payload = b"baseline stays visible when rejected";
         let original = hot
             .put(0, "n1", "rejected-keeps-data", initial_payload)
             .await?;
         let before = config_reads(&hot);
-        let hot_result = hot.hot_expand(target.clone(), Commit::Normal).await;
-        let hot = hot.restart()?;
+        let before_pids = hot.processes.clone();
+        let hot_result = hot.hot_expand_direct(target.clone(), Commit::Normal).await;
         require(
             hot_result == Err(expected.clone())
-                && hot.config == base
+                && hot.config == base_cfg
+                && hot.processes == before_pids
                 && config_reads(&hot) == before,
             format!("{name}: hot expected {expected:?}, got {hot_result:?}"),
         )?;
+        let hot = hot.restart()?;
         require(
             hot.pools.len() == 1
+                && hot.config == base_cfg
                 && hot.pools[&0]
                     .cluster_for("rejected-keeps-data")
                     .get_object("n1", BUCKET, "rejected-keeps-data")
@@ -1079,7 +2667,7 @@ async fn rejected_expansions(
                     == original,
             format!("{name}: rejection changed state"),
         )?;
-        let cold = Deployment::start(base, seed, log.clone()).await?;
+        let cold = Deployment::start(base_cfg, seed, log.clone()).await?;
         let cold_result = cold.cold_expand(target.clone()).await.err();
         let startup_result = Deployment::start(target, seed, log.clone()).await.err();
         require(
@@ -1091,15 +2679,18 @@ async fn rejected_expansions(
         checks.evidence(json!({"negative": name, "result": expected.to_string(), "paths": ["startup", "hot", "cold"]}));
     }
 
-    let initial = initial(snmd);
-    let mut changed = append(&initial, snmd.on_new_hosts(1));
+    // Mutating an existing pool's geometry is rejected as NotAppend.
+    let base_snmd = initial(snmd);
+    let mut changed = append(&base_snmd, snmd.on_new_hosts(1));
     changed[0].spec.width = Some(2);
-    let mut live = Deployment::start(initial.clone(), seed, log.clone()).await?;
+    let mut live = Deployment::start(base_snmd.clone(), seed, log.clone()).await?;
     let before = config_reads(&live);
     require(
-        live.hot_expand(changed.clone(), Commit::Normal).await == Err(GateError::NotAppend)
+        live.hot_expand_direct(changed.clone(), Commit::Normal)
+            .await
+            == Err(GateError::NotAppend)
             && config_reads(&live) == before
-            && live.config == initial,
+            && live.config == base_snmd,
         "hot expansion rewrote existing pool geometry",
     )?;
     require(
@@ -1107,6 +2698,222 @@ async fn rejected_expansions(
         "cold expansion rewrote existing pool geometry",
     )?;
     checks.evidence(json!({"negative": "active-pool-width-changed", "paths": ["hot", "cold"]}));
+
+    // Prove active pool stripe width `W` is authoritative from durable on-disk `format.json`,
+    // NOT from static in-memory `PoolSpec`!
+    // Pool 0 is provisioned as 2x4 with W=4 (2 sets of 4, EC:2). If static in-memory `spec.width`
+    // were cleared to `None`, static calculation would guess W=8; reading durable on-disk
+    // `format.json` still enforces W=4 (rejecting W=8, accepting W=4).
+    let two_by_four_w4 = spec(0, 2, 4, Some(4), Some(2));
+    let mut format_truth = Deployment::start(initial(two_by_four_w4), seed, log.clone()).await?;
+    // Clear static in-memory hint to prove `validate_append_against_active` reads durable `format.json`.
+    format_truth.config[0].spec.width = None;
+    let try_w8 = append(&format_truth.config, spec(1, 2, 4, Some(8), Some(2)));
+    let w8_err = format_truth.hot_expand_direct(try_w8, Commit::Normal).await;
+    require(
+        w8_err
+            == Err(GateError::WidthMismatch {
+                expected: 4,
+                actual: 8,
+            }),
+        format!(
+            "on-disk format.json W=4 did not reject W=8 when static PoolSpec.width=None: {w8_err:?}"
+        ),
+    )?;
+    // Restore canonical PoolSpec and verify matching W=4 succeeds.
+    format_truth.config[0].spec.width = Some(4);
+    let try_w4 = append(&format_truth.config, spec(1, 1, 4, Some(4), Some(2)));
+    format_truth
+        .hot_expand_direct(try_w4.clone(), Commit::Normal)
+        .await?;
+    require(
+        format_truth.config == try_w4 && format_truth.pools.len() == 2,
+        "matching W=4 expansion after format.json verification did not succeed",
+    )?;
+    checks.evidence(json!({
+        "format_json_width_authority": true,
+        "on_disk_width": 4,
+        "rejected_candidate_width": 8,
+        "accepted_candidate_width": 4,
+    }));
+    Ok(())
+}
+
+async fn direct_and_file_staged_hot_expand(
+    seed: u64,
+    checks: &mut Checks<'_>,
+    log: &FingerprintLog,
+) -> Result<(), GateError> {
+    let base = spec(0, 2, 2, Some(4), Some(2));
+    let addition = base.on_new_hosts(1);
+    let target = append(&initial(base), addition);
+
+    // 1. Direct API / Console submit from old `rustfs-startup.json`:
+    //    - Must fail closed and roll back staged files if ANY node fails persistence.
+    //    - Must atomically persist + fsync + re-read `rustfs-startup.json` on EVERY node before success.
+    //    - Must preserve existing host PIDs and survive restart without config rewrite.
+    let mut direct = Deployment::start(initial(base), seed, log.clone()).await?;
+    let baseline = direct
+        .put(0, "n1", "direct-before", b"old-config-payload")
+        .await?;
+    let before_pids = direct.processes.clone();
+    let before_configs = config_reads(&direct);
+
+    // Inject persistence failure on the 3rd target host (a joining node) during stage write.
+    let failed = direct
+        .hot_expand_direct(target.clone(), Commit::FailPeerStageWrite(2))
+        .await;
+    require(
+        failed == Err(GateError::Persistence)
+            && direct.config == initial(base)
+            && direct.pools.len() == 1
+            && direct.topology_generation == 1
+            && direct.processes == before_pids
+            && config_reads(&direct) == before_configs,
+        "direct hot-expand did not fail closed on peer persistence failure",
+    )?;
+    // Verify staged `.pending` files were rolled back on every reachable host!
+    for disk in direct.config_disks.values() {
+        require(
+            disk.read_durable_file_sync(CONFIG_STAGE).is_none(),
+            "direct hot-expand left uncleaned staged config file after rollback",
+        )?;
+    }
+
+    // Now succeed via direct API submit from the old config.
+    let outcome = direct
+        .hot_expand_direct(target.clone(), Commit::Normal)
+        .await?;
+    require(
+        outcome == ExpandOutcome::Committed { generation: 2 } && direct.pools.len() == 2,
+        "direct hot-expand did not commit",
+    )?;
+    for (&host, &old_pid) in &before_pids {
+        require(
+            direct.processes[&host] == old_pid,
+            "direct hot-expand changed existing host PID",
+        )?;
+    }
+    // Verify every host (old + new) durably holds the updated `rustfs-startup.json`.
+    let expected_doc = build_startup_config(&target, 4, 2, 2)?;
+    for host in expected_doc.hosts() {
+        let stored: NodeStartupConfig = read_durable(&direct.config_disks[&host], CONFIG)?;
+        require(
+            stored == expected_doc,
+            format!("host {host} missing persisted rustfs-startup.json after direct hot-expand"),
+        )?;
+    }
+    let after_new = direct
+        .put(1, "n1", "direct-after", b"new-pool-payload")
+        .await?;
+    let direct = direct.restart()?;
+    require(
+        direct.config == target
+            && direct.pools[&0]
+                .cluster_for("direct-before")
+                .get_object("n1", BUCKET, "direct-before")
+                .await?
+                == baseline
+            && direct.pools[&1]
+                .cluster_for("direct-after")
+                .get_object("n1", BUCKET, "direct-after")
+                .await?
+                == after_new,
+        "direct hot-expand did not survive full restart from persisted rustfs-startup.json",
+    )?;
+
+    // 2. File-staged hot expansion:
+    //    - Rejects when any node's staged file is missing, stale, or drifted.
+    //    - Succeeds cleanly once all nodes stage identical valid config, preserving PIDs.
+    let mut staged = Deployment::start(initial(base), seed.wrapping_add(1), log.clone()).await?;
+    let staged_baseline = staged
+        .put(0, "n1", "staged-before", b"staged-baseline")
+        .await?;
+    let staged_pids = staged.processes.clone();
+    let staged_before_configs = config_reads(&staged);
+    let next_doc = build_startup_config(&target, 4, 2, 2)?;
+    let target_hosts: Vec<usize> = next_doc.hosts().into_iter().collect();
+
+    // Case 2a: Missing staged file on one host.
+    for &host in &target_hosts[..target_hosts.len() - 1] {
+        staged.stage_file_on_host(host, &next_doc).await?;
+    }
+    let missing_res = staged.hot_expand_file_staged(target.clone()).await;
+    require(
+        matches!(missing_res, Err(GateError::StagedConfig(_)))
+            && staged.config == initial(base)
+            && staged.pools.len() == 1
+            && staged.topology_generation == 1,
+        format!("file-staged expand accepted missing staged file: {missing_res:?}"),
+    )?;
+
+    // Case 2b: Stale staged file (old config / old generation) on last host.
+    let old_doc = build_startup_config(&initial(base), 4, 2, 1)?;
+    staged
+        .stage_file_on_host(*target_hosts.last().unwrap(), &old_doc)
+        .await?;
+    let stale_res = staged.hot_expand_file_staged(target.clone()).await;
+    require(
+        matches!(stale_res, Err(GateError::StagedConfig(_)))
+            && staged.config == initial(base)
+            && staged.pools.len() == 1,
+        format!("file-staged expand accepted stale staged file: {stale_res:?}"),
+    )?;
+
+    // Case 2c: Drifted staged file (identical volume lists, drifted EC parity) on last host.
+    let mut drifted_doc = next_doc.clone();
+    drifted_doc.standard_parity = 1;
+    staged
+        .stage_file_on_host(*target_hosts.last().unwrap(), &drifted_doc)
+        .await?;
+    let drifted_res = staged.hot_expand_file_staged(target.clone()).await;
+    require(
+        drifted_res == Err(GateError::Drift)
+            && staged.config == initial(base)
+            && staged.pools.len() == 1,
+        format!("file-staged expand accepted drifted staged file: {drifted_res:?}"),
+    )?;
+    // Active `rustfs-startup.json` on existing hosts must remain untouched after rejections.
+    for (&host, expected_bytes) in &staged_before_configs {
+        require(
+            staged.config_disks[&host].read_durable_file_sync(CONFIG) == *expected_bytes,
+            "rejected file-staged hot expand mutated active rustfs-startup.json",
+        )?;
+    }
+
+    // Case 2d: All nodes stage matching valid config -> succeeds with preserved PIDs.
+    staged.clear_staged_files().await;
+    for &host in &target_hosts {
+        staged.stage_file_on_host(host, &next_doc).await?;
+    }
+    let staged_ok = staged.hot_expand_file_staged(target.clone()).await?;
+    require(
+        staged_ok == ExpandOutcome::Committed { generation: 2 } && staged.pools.len() == 2,
+        "valid file-staged hot expand failed",
+    )?;
+    for (&host, &old_pid) in &staged_pids {
+        require(
+            staged.processes[&host] == old_pid,
+            "file-staged hot expand changed existing host PID",
+        )?;
+    }
+    let staged = staged.restart()?;
+    require(
+        staged.config == target
+            && staged.pools.len() == 2
+            && staged.pools[&0]
+                .cluster_for("staged-before")
+                .get_object("n1", BUCKET, "staged-before")
+                .await?
+                == staged_baseline,
+        "file-staged hot expand did not survive restart",
+    )?;
+
+    checks.evidence(json!({
+        "hot_modes": ["direct-api-submit", "file-staged"],
+        "rollback_verified": true,
+        "staged_rejections": ["missing", "stale", "drifted"],
+    }));
     Ok(())
 }
 
@@ -1123,7 +2930,7 @@ async fn persistence_faults(
     let disk = live.config_disks[&(base.first_host + 1)].clone();
 
     disk.set_offline(true);
-    let offline = live.hot_expand(target.clone(), Commit::Normal).await;
+    let offline = live.hot_expand_direct(target.clone(), Commit::Normal).await;
     disk.set_offline(false);
     require(
         offline == Err(GateError::Persistence),
@@ -1138,7 +2945,7 @@ async fn persistence_faults(
         "offline config peer changed committed topology",
     )?;
     disk.set_capacity_bytes(Some(0));
-    let no_space = live.hot_expand(target.clone(), Commit::Normal).await;
+    let no_space = live.hot_expand_direct(target.clone(), Commit::Normal).await;
     disk.set_capacity_bytes(None);
     require(
         no_space == Err(GateError::Persistence),
@@ -1146,7 +2953,7 @@ async fn persistence_faults(
     )?;
 
     let interrupted = live
-        .hot_expand(target.clone(), Commit::PowerLossBeforeRename)
+        .hot_expand_direct(target.clone(), Commit::PowerLossBeforeRename)
         .await;
     require(
         interrupted == Err(GateError::Persistence),
@@ -1164,7 +2971,7 @@ async fn persistence_faults(
         "reboot exposed partial config or lost data",
     )?;
     let partial_publish = live
-        .hot_expand(target.clone(), Commit::PowerLossAfterFirstRename)
+        .hot_expand_direct(target.clone(), Commit::PowerLossAfterFirstRename)
         .await;
     require(
         partial_publish == Err(GateError::Persistence)
@@ -1173,13 +2980,351 @@ async fn persistence_faults(
             && live.pools.len() == 1,
         "partial publish enabled new writes or claimed a converged restart",
     )?;
-    live.hot_expand(target.clone(), Commit::Normal).await?;
+    live.hot_expand_direct(target.clone(), Commit::Normal)
+        .await?;
     let live = live.restart()?;
     require(
         live.config == target && live.pools.len() == 2,
         "retry did not commit exactly once",
     )?;
     checks.evidence(json!({"persistence_faults": ["peer-offline", "ENOSPC", "power-loss-before-rename", "power-loss-after-first-rename"], "retry_pools": live.pools.len()}));
+    Ok(())
+}
+
+async fn crash_partial_commit_and_retry(
+    seed: u64,
+    checks: &mut Checks<'_>,
+    log: &FingerprintLog,
+) -> Result<(), GateError> {
+    let base = spec(0, 2, 2, Some(4), Some(2));
+    let addition = base.on_new_hosts(1);
+    let target = append(&initial(base), addition);
+
+    // 1. Coordinator crash / partial peer commit + retry convergence:
+    //    Old pool's `format.json` (deployment_id, pool_uuid, disk UUIDs, set_members)
+    //    and durable disk hashes MUST remain bit-for-bit identical, and retry converges
+    //    to the single committed topology with zero duplicate pool append.
+    let mut live = Deployment::start(initial(base), seed, log.clone()).await?;
+    let baseline = live
+        .put(0, "n1", "pre-crash-key", b"survives-partial-commit")
+        .await?;
+    let pool0_formats_before = live.pools[&0].snapshot_formats()?;
+    let pool0_hashes_before: Vec<_> = live.pools[&0]
+        .sets
+        .iter()
+        .map(SimCluster::all_durable_state_hash)
+        .collect();
+    let coord_host = base.first_host;
+    let coord_pid_before = live.processes[&coord_host];
+
+    let crash_res = live
+        .hot_expand_direct(target.clone(), Commit::CoordinatorCrashPartialPeers)
+        .await;
+    require(
+        crash_res == Err(GateError::Persistence)
+            && live.config == initial(base)
+            && live.pools.len() == 1
+            && live.topology_generation == 1
+            && live.read_startup_config() == Err(GateError::Drift)
+            && live.processes[&coord_host].pid != coord_pid_before.pid,
+        "coordinator crash partial peer commit did not leave detectable partial durable state",
+    )?;
+
+    // Submitting a *different* target during a partial commit MUST fail closed with Drift!
+    let conflicting_target = append(&initial(base), spec(1, 1, 4, Some(4), Some(2)));
+    let conflict_retry = live
+        .hot_expand_direct(conflicting_target, Commit::Normal)
+        .await;
+    require(
+        conflict_retry == Err(GateError::Drift) && live.pools.len() == 1,
+        format!("different target during partial commit was not rejected: {conflict_retry:?}"),
+    )?;
+
+    // Retry the exact same target -> converges to the single committed topology at gen=2!
+    let converged = live
+        .hot_expand_direct(target.clone(), Commit::Normal)
+        .await?;
+    require(
+        converged == ExpandOutcome::Committed { generation: 2 }
+            && live.config == target
+            && live.pools.len() == 2
+            && live.topology_generation == 2,
+        format!("retry after coordinator crash failed to converge cleanly: {converged:?}"),
+    )?;
+    // Verify Pool 0's `format.json` UUIDs/sets and durable hashes were NOT altered!
+    let pool0_formats_after = live.pools[&0].snapshot_formats()?;
+    let pool0_hashes_after: Vec<_> = live.pools[&0]
+        .sets
+        .iter()
+        .map(SimCluster::all_durable_state_hash)
+        .collect();
+    require(
+        pool0_formats_before == pool0_formats_after && pool0_hashes_before == pool0_hashes_after,
+        "coordinator crash retry altered Pool 0 format.json UUIDs/sets or disk state",
+    )?;
+    let after_write = live
+        .put(1, "n1", "post-converge", b"new-pool-after-retry")
+        .await?;
+    let live = live.restart()?;
+    require(
+        live.config == target
+            && live.pools.len() == 2
+            && live.topology_generation == 2
+            && live.pools[&0]
+                .cluster_for("pre-crash-key")
+                .get_object("n1", BUCKET, "pre-crash-key")
+                .await?
+                == baseline
+            && live.pools[&1]
+                .cluster_for("post-converge")
+                .get_object("n1", BUCKET, "post-converge")
+                .await?
+                == after_write,
+        "converged partial commit did not survive restart",
+    )?;
+
+    // 2. Lost-response retry idempotency:
+    //    Commit succeeds durably & cuts over, reply drops -> retrying `hot_expand(target)`
+    //    converges cleanly with `AlreadyConverged` instead of `NotAppend` or duplicate pool!
+    let mut idemp = Deployment::start(initial(base), seed.wrapping_add(7), log.clone()).await?;
+    let lost = idemp
+        .hot_expand_direct(target.clone(), Commit::LostResponseAfterPublish)
+        .await;
+    require(
+        lost == Err(GateError::ReplyLost)
+            && idemp.config == target
+            && idemp.pools.len() == 2
+            && idemp.topology_generation == 2,
+        format!("lost-response fault did not simulate post-commit reply loss: {lost:?}"),
+    )?;
+    let pids_after_commit = idemp.processes.clone();
+    let formats_after_commit = idemp.pools[&0].snapshot_formats()?;
+    // Retry #1 and Retry #2 must both converge idempotently!
+    for attempt in 1..=2 {
+        let retry = idemp
+            .hot_expand_direct(target.clone(), Commit::Normal)
+            .await?;
+        require(
+            retry == ExpandOutcome::AlreadyConverged { generation: 2 }
+                && idemp.config == target
+                && idemp.pools.len() == 2
+                && idemp.topology_generation == 2
+                && idemp.processes == pids_after_commit
+                && idemp.pools[&0].snapshot_formats()? == formats_after_commit,
+            format!("lost-response retry #{attempt} did not converge idempotently: {retry:?}"),
+        )?;
+    }
+    // Non-matching non-append target must STILL be rejected with `NotAppend`.
+    let bad_shrink = initial(base);
+    require(
+        idemp.hot_expand_direct(bad_shrink, Commit::Normal).await == Err(GateError::NotAppend),
+        "idempotent retry relaxed NotAppend rejection for non-matching targets",
+    )?;
+
+    checks.evidence(json!({
+        "partial_peer_commit_converged": true,
+        "pool0_format_uuids_preserved": true,
+        "lost_response_retry_idempotent": true,
+        "final_generation": idemp.topology_generation,
+    }));
+    Ok(())
+}
+
+async fn generation_fencing(
+    seed: u64,
+    checks: &mut Checks<'_>,
+    log: &FingerprintLog,
+) -> Result<(), GateError> {
+    let base = spec(0, 2, 2, Some(4), Some(2));
+    let target = append(&initial(base), base.on_new_hosts(1));
+    let mut live = Deployment::start(initial(base), seed, log.clone()).await?;
+    let host0 = base.first_host;
+    let host1 = base.first_host + 1;
+
+    // Concurrent writes racing directly against hot cutover across a generation barrier:
+    // - `gen1_inflight` executes under a shared generation-1 read fence.
+    // - `cutover_barrier` acquires the exclusive generation write lock (draining all gen-1
+    //   writers before advancing cluster_gen 1 -> 2, verifying active_write_generations is empty).
+    // - `stale_after_cutover` attempts a gen-1 write after cutover -> fenced with GenerationMismatch.
+    let fence = Arc::new(tokio::sync::RwLock::new(1u64));
+    let active_gens = live.active_write_generations.clone();
+    let conflict_counter = live.conflicting_gen_writes.clone();
+    let p0_set = live.pools[&0].cluster_for("gen1-race");
+    let cutover_saw_empty = Arc::new(Mutex::new(false));
+
+    let f_w1 = fence.clone();
+    let ag_w1 = active_gens.clone();
+    let cc_w1 = conflict_counter.clone();
+    let writer_gen1 = async move {
+        let gen_guard = f_w1.read().await;
+        if *gen_guard != 1 {
+            return Err(GateError::GenerationMismatch {
+                expected: *gen_guard,
+                actual: 1,
+            });
+        }
+        let _wguard = {
+            let mut active = ag_w1.lock().expect("active_write_generations poisoned");
+            if active.keys().any(|&g| g != 1) {
+                *cc_w1.lock().expect("conflicting_gen_writes poisoned") += 1;
+            }
+            *active.entry(1).or_insert(0) += 1;
+            WriteGenGuard {
+                active: ag_w1.clone(),
+                generation: 1,
+            }
+        };
+        tokio::task::yield_now().await;
+        p0_set
+            .put_object(
+                "n1",
+                BUCKET,
+                "gen1-race",
+                b"inflight-before-cutover",
+                PutConditions::default(),
+            )
+            .await?;
+        Ok::<GetResult, GateError>(p0_set.get_object("n1", BUCKET, "gen1-race").await?)
+    };
+
+    let f_cut = fence.clone();
+    let ag_cut = active_gens.clone();
+    let empty_flag = cutover_saw_empty.clone();
+    let cutover_barrier = async move {
+        let mut gen_write = f_cut.write().await;
+        let active_empty = ag_cut
+            .lock()
+            .expect("active_write_generations poisoned")
+            .is_empty();
+        *empty_flag.lock().expect("empty_flag poisoned") = active_empty;
+        *gen_write = 2;
+    };
+
+    let f_stale = fence.clone();
+    let stale_racer = async move {
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        let gen_guard = f_stale.read().await;
+        if *gen_guard != 1 {
+            return Err(GateError::GenerationMismatch {
+                expected: *gen_guard,
+                actual: 1,
+            });
+        }
+        Ok(())
+    };
+
+    let (r_gen1, (), r_stale_race) =
+        tokio::join!(biased; writer_gen1, cutover_barrier, stale_racer);
+    let ack_race = r_gen1?;
+    require(
+        *cutover_saw_empty.lock().expect("empty_flag poisoned"),
+        "cutover advanced generation while old-generation writes were still active",
+    )?;
+    require(
+        r_stale_race
+            == Err(GateError::GenerationMismatch {
+                expected: 2,
+                actual: 1,
+            }),
+        format!("concurrent stale-gen writer racing cutover was not fenced: {r_stale_race:?}"),
+    )?;
+
+    // Concurrent writes on generation 1 before real hot_expand_direct cutover:
+    let (w1, w2) = tokio::join!(
+        biased;
+        live.put_fenced(0, host0, "n1", "gen1-a", b"gen1-payload-a", 1),
+        live.put_fenced(0, host1, "n2", "gen1-b", b"gen1-payload-b", 1),
+    );
+    let ack_a = w1?;
+    let ack_b = w2?;
+
+    // Cutover to generation 2.
+    let outcome = live
+        .hot_expand_direct(target.clone(), Commit::Normal)
+        .await?;
+    require(
+        outcome == ExpandOutcome::Committed { generation: 2 }
+            && live.topology_generation == 2
+            && live.node_generations.values().all(|&g| g == 2),
+        "hot cutover did not converge every node to generation 2",
+    )?;
+
+    // Concurrent post-cutover race: a stale generation-1 writer vs a fresh generation-2 writer.
+    // The stale generation-1 writer MUST be fenced immediately and NEVER overlap with gen-2!
+    let (stale, fresh) = tokio::join!(
+        biased;
+        live.put_fenced(0, host0, "n1", "stale-gen1-blocked", b"stale", 1),
+        live.put_fenced(1, target[1].spec.first_host, "n1", "gen2-ok", b"fresh-gen2", 2),
+    );
+    require(
+        stale
+            == Err(GateError::GenerationMismatch {
+                expected: 2,
+                actual: 1,
+            }),
+        format!("stale generation-1 write was not fenced after cutover: {stale:?}"),
+    )?;
+    let ack_fresh = fresh?;
+    require(
+        matches!(
+            live.pools[&0]
+                .cluster_for("stale-gen1-blocked")
+                .get_object("n1", BUCKET, "stale-gen1-blocked")
+                .await,
+            Err(StoreError::NotFound(_))
+        ),
+        "fenced stale-generation write mutated storage",
+    )?;
+
+    // Simulate a lagging peer still stuck at generation 1 while cluster committed generation 2:
+    // Any write routed through that lagging peer MUST fail closed until peer catches up.
+    live.node_generations.insert(host1, 1);
+    let lagging = live
+        .put_fenced(0, host1, "n2", "lagging-node-blocked", b"lagging", 2)
+        .await;
+    require(
+        lagging
+            == Err(GateError::GenerationMismatch {
+                expected: 2,
+                actual: 1,
+            }),
+        format!("lagging node write was not fenced: {lagging:?}"),
+    )?;
+    // Once lagging peer syncs to generation 2, writes succeed cleanly.
+    live.node_generations.insert(host1, 2);
+    let ack_synced = live
+        .put_fenced(0, host1, "n2", "synced-gen2", b"synced-payload", 2)
+        .await?;
+
+    let conflicts = *live
+        .conflicting_gen_writes
+        .lock()
+        .expect("conflicting_gen_writes poisoned");
+    checks.probes.always(
+        "pool_expansion_gates.zero_conflicting_generation_writes",
+        conflicts == 0,
+        json!({"conflicts": conflicts, "generation": live.topology_generation}),
+    );
+    require(
+        conflicts == 0,
+        format!("detected {conflicts} conflicting-generation concurrent writes"),
+    )?;
+
+    let mut expected = BTreeMap::new();
+    expected.insert("gen1-race".into(), (0, ack_race));
+    expected.insert("gen1-a".into(), (0, ack_a));
+    expected.insert("gen1-b".into(), (0, ack_b));
+    expected.insert("gen2-ok".into(), (1, ack_fresh));
+    expected.insert("synced-gen2".into(), (0, ack_synced));
+    inspect(&live, &expected).await?;
+
+    checks.evidence(json!({
+        "generation_fencing": true,
+        "stale_client_fenced": true,
+        "lagging_peer_fenced": true,
+        "conflicting_gen_writes": conflicts,
+    }));
     Ok(())
 }
 
@@ -1191,11 +3336,12 @@ async fn runtime_only_config(seed: u64, log: &FingerprintLog) -> Result<(), Gate
         .put(0, "n1", "before-inline-only", b"on-disk baseline")
         .await?;
     // Negative control: inject an incorrect in-memory publication that
-    // bypasses the supported file-first hot expansion.
-    live.provision_missing_pools(&target).await?;
+    // bypasses durable per-node `rustfs-startup.json` persistence.
+    live.provision_missing_pools(&target, live.effective_width, live.effective_parity)
+        .await?;
     live.config = target;
     require(
-        live.pools.len() == 2 && live.read_startup_config()? == initial(base),
+        live.pools.len() == 2 && live.read_startup_config()?.pools == initial(base),
         "the injected runtime and startup config did not diverge",
     )?;
     let live = live.restart()?;
@@ -1211,68 +3357,247 @@ async fn runtime_only_config(seed: u64, log: &FingerprintLog) -> Result<(), Gate
     )
 }
 
-async fn default_parity_inherited(
+async fn inherited_parity(
     seed: u64,
     checks: &mut Checks<'_>,
     log: &FingerprintLog,
 ) -> Result<(), GateError> {
-    let first = spec(0, 1, 2, None, None);
-    let mut hot = Deployment::start(initial(first), seed, log.clone()).await?;
-    let target = append(&hot.config, spec(1, 1, 4, None, None));
-    let cold = Deployment::start(initial(first), seed, log.clone())
-        .await?
-        .cold_expand(target.clone())
-        .await?;
-    hot.hot_expand(target.clone(), Commit::Normal).await?;
-    let hot = hot.restart()?;
-    for cluster in [&hot, &cold] {
-        require(
-            cluster.config == target
-                && cluster.pools[&1].sets[0].topology.parity_shards == 1
-                && cluster.pools[&1].sets[0].topology.total_drives == 4,
-            "joining pool replaced the cluster-default parity with its own default",
-        )?;
+    // Test uniform-width cluster parity inheritance (including explicit non-default EC:2
+    // on both `3x2 + 3x2` W=6 and flagship `4x4 + 4x8` W=16) across expansion, Pool 0
+    // retirement, and restart so surviving Pool 1 never reverts to default parity.
+    for (label, first, joining, width, expected_parity) in [
+        (
+            "3x2-explicit-ec2",
+            spec(0, 3, 2, Some(6), Some(2)),
+            spec(1, 3, 2, Some(6), None),
+            6,
+            2,
+        ),
+        (
+            "4x4-to-4x8-explicit-ec2",
+            spec(0, 4, 4, Some(16), Some(2)),
+            spec(1, 4, 8, Some(16), None),
+            16,
+            2,
+        ),
+    ] {
+        let mut hot = Deployment::start(initial(first), seed, log.clone()).await?;
+        let target = append(&hot.config, joining);
+        let cold = Deployment::start(initial(first), seed, log.clone())
+            .await?
+            .cold_expand(target.clone())
+            .await?;
+        hot.hot_expand_direct(target.clone(), Commit::Normal)
+            .await?;
+        let hot = hot.restart()?;
+        for cluster in [&hot, &cold] {
+            require(
+                cluster.config == target
+                    && cluster.effective_width == width
+                    && cluster.effective_parity == expected_parity
+                    && cluster.pools[&1].sets[0].topology.parity_shards == expected_parity
+                    && cluster.pools[&1].sets[0].topology.total_drives == width,
+                format!("{label}: joining pool replaced cluster parity with its own default"),
+            )?;
+        }
+        retire_inherited_parity(hot, width, expected_parity).await?;
+        retire_inherited_parity(cold, width, expected_parity).await?;
+        checks.evidence(json!({
+            "inherited_parity_case": label,
+            "uniform_width": width,
+            "effective_cluster_parity": expected_parity,
+            "retired_pool0_parity": expected_parity,
+        }));
     }
-    retire_inherited_parity(hot).await?;
-    retire_inherited_parity(cold).await?;
-    checks.evidence(
-        json!({"first_pool_width": 2, "joining_pool_width": 4, "effective_cluster_parity": 1, "retired_pool0_parity": 1}),
-    );
     Ok(())
 }
 
-async fn retire_inherited_parity(mut cluster: Deployment) -> Result<(), GateError> {
+async fn retire_inherited_parity(
+    mut cluster: Deployment,
+    width: usize,
+    expected_parity: usize,
+) -> Result<(), GateError> {
     cluster
         .change_state(0, State::Active, State::Draining)
         .await?;
     cluster
         .change_state(0, State::Draining, State::Complete)
         .await?;
-    cluster.drop_pool(0).await?;
+    let retired = cluster.drop_pool(0).await?;
+    retired.set_all_disks_offline(true);
     let cluster = cluster.restart()?;
     require(
         cluster.config.len() == 1
             && cluster.config[0].spec.id == 1
-            && cluster.config[0].spec.standard_parity == Some(1)
-            && cluster.pools[&1].sets[0].topology.parity_shards == 1
-            && cluster.pools[&1].sets[0].topology.total_drives == 4,
+            && cluster.config[0].spec.standard_parity == Some(expected_parity)
+            && cluster.effective_parity == expected_parity
+            && cluster.pools[&1].sets[0].topology.parity_shards == expected_parity
+            && cluster.pools[&1].sets[0].topology.total_drives == width,
         "retirement dropped the inherited cluster parity",
     )
+}
+
+/// Verifies per-node config/EC/W/set-membership/pool-order drift EVEN WHEN ALL NODES
+/// SHARE IDENTICAL VOLUME LISTS — in BOTH hot preflight (direct + file-staged) AND
+/// cold startup + cold restart!
+async fn identical_volumes_config_drift(
+    seed: u64,
+    checks: &mut Checks<'_>,
+    log: &FingerprintLog,
+) -> Result<(), GateError> {
+    let base_p0 = spec(0, 2, 4, Some(4), Some(2)); // 2x4 = 8 drives, W=4 (2 sets), EC:2
+    let base_p1 = spec(1, 2, 4, Some(4), Some(2)); // 2x4 = 8 drives, W=4 (2 sets), EC:2
+    let two_pool_cfg = append(&initial(base_p0), base_p1);
+    let good_doc = build_startup_config(&two_pool_cfg, 4, 2, 2)?;
+    let all_hosts: Vec<usize> = good_doc.hosts().into_iter().collect();
+    let victim_host = *all_hosts.last().unwrap();
+
+    // Build 4 drifted variants that all keep IDENTICAL volume endpoints!
+    // 1. EC `M` (`standard_parity`) drift:
+    let mut drift_ec = good_doc.clone();
+    drift_ec.standard_parity = 1;
+    drift_ec.pools[0].spec.standard_parity = Some(1);
+    drift_ec.pools[1].spec.standard_parity = Some(1);
+
+    // 2. `drives_per_set` (`W`) drift (same 2x4 = 8 drives per pool, W=8 instead of W=4!):
+    let mut drift_w_pools = two_pool_cfg.clone();
+    drift_w_pools[0].spec.width = Some(8);
+    drift_w_pools[1].spec.width = Some(8);
+    let drift_w = build_startup_config(&drift_w_pools, 8, 2, 2)?;
+
+    // 3. Set membership drift (identical volume lists, same W=4 and M=2, swapped drives across sets!):
+    let mut drift_set = good_doc.clone();
+    let sets_p0 = drift_set.set_memberships.get_mut(&0).unwrap();
+    let a = sets_p0[0][0];
+    let b = sets_p0[1][0];
+    sets_p0[0][0] = b;
+    sets_p0[1][0] = a;
+
+    // 4. Pool order drift (exact same volume endpoints across pools, order swapped [Pool 1, Pool 0]):
+    let mut drift_order = good_doc.clone();
+    drift_order.pools.reverse();
+
+    for (kind, drifted_doc, same_ordered_list) in [
+        ("standard_parity_ec_drift", drift_ec, true),
+        ("drives_per_set_width_drift", drift_w, true),
+        ("set_membership_drift", drift_set, true),
+        ("pool_order_drift", drift_order, false),
+    ] {
+        // Prove volume lists are genuinely identical!
+        require(
+            good_doc.all_volume_endpoints() == drifted_doc.all_volume_endpoints(),
+            format!("{kind}: test fixture volume endpoint sets were not identical"),
+        )?;
+        if same_ordered_list {
+            require(
+                good_doc.ordered_volume_lists() == drifted_doc.ordered_volume_lists(),
+                format!("{kind}: test fixture ordered volume lists were not identical"),
+            )?;
+        }
+
+        // A. Cold startup rejection when 1 node has the drifted config:
+        let mut per_node = BTreeMap::new();
+        for &h in &all_hosts {
+            per_node.insert(
+                h,
+                if h == victim_host {
+                    drifted_doc.clone()
+                } else {
+                    good_doc.clone()
+                },
+            );
+        }
+        let cold_start = Deployment::start_from_per_node_configs(per_node, seed, log.clone()).await;
+        require(
+            matches!(cold_start, Err(GateError::Drift)),
+            format!("{kind}: cold startup did not reject drifted node with identical volumes"),
+        )?;
+
+        // B. Cold restart rejection when 1 node's durable `rustfs-startup.json` drifted:
+        let restart_cluster = Deployment::start(two_pool_cfg.clone(), seed, log.clone()).await?;
+        let victim_bytes = Bytes::from(serde_json::to_vec(&drifted_doc).unwrap());
+        write_durable(
+            &restart_cluster.config_disks[&victim_host],
+            CONFIG,
+            victim_bytes,
+        )
+        .await?;
+        require(
+            matches!(restart_cluster.restart(), Err(GateError::Drift)),
+            format!("{kind}: cold restart did not reject drifted node with identical volumes"),
+        )?;
+
+        // C. Hot preflight (file-staged) rejection BEFORE cutover:
+        let mut hot_staged = Deployment::start(initial(base_p0), seed, log.clone()).await?;
+        let baseline = hot_staged.put(0, "n1", "drift-guard", b"untouched").await?;
+        let pids_before = hot_staged.processes.clone();
+        for &h in &all_hosts {
+            let doc = if h == victim_host {
+                &drifted_doc
+            } else {
+                &good_doc
+            };
+            hot_staged.stage_file_on_host(h, doc).await?;
+        }
+        let staged_res = hot_staged
+            .hot_expand_file_staged(two_pool_cfg.clone())
+            .await;
+        require(
+            staged_res == Err(GateError::Drift)
+                && hot_staged.config == initial(base_p0)
+                && hot_staged.pools.len() == 1
+                && hot_staged.topology_generation == 1
+                && hot_staged.processes == pids_before
+                && hot_staged.pools[&0]
+                    .cluster_for("drift-guard")
+                    .get_object("n1", BUCKET, "drift-guard")
+                    .await?
+                    == baseline,
+            format!(
+                "{kind}: file-staged hot preflight did not reject drifted node: {staged_res:?}"
+            ),
+        )?;
+
+        // D. Hot preflight (direct API submit) rejection when an existing peer's config drifted:
+        let mut hot_direct = Deployment::start(two_pool_cfg.clone(), seed, log.clone()).await?;
+        let addition_p2 = spec(2, 2, 4, Some(4), Some(2));
+        let target_p2 = append(&two_pool_cfg, addition_p2);
+        let direct_victim_bytes = Bytes::from(serde_json::to_vec(&drifted_doc).unwrap());
+        write_durable(
+            &hot_direct.config_disks[&victim_host],
+            CONFIG,
+            direct_victim_bytes,
+        )
+        .await?;
+        let direct_res = hot_direct
+            .hot_expand_direct(target_p2, Commit::Normal)
+            .await;
+        require(
+            direct_res == Err(GateError::Drift)
+                && hot_direct.config == two_pool_cfg
+                && hot_direct.pools.len() == 2,
+            format!(
+                "{kind}: direct hot preflight did not reject drifted existing peer: {direct_res:?}"
+            ),
+        )?;
+
+        checks.evidence(json!({
+            "identical_volumes_drift": kind,
+            "paths_rejected": ["cold_startup", "cold_restart", "hot_file_staged", "hot_direct_preflight"],
+        }));
+    }
+    Ok(())
 }
 
 async fn drift(seed: u64, peer: bool, log: &FingerprintLog) -> Result<(), GateError> {
     let base = spec(0, 2, 2, Some(4), Some(2));
     let target = append(&initial(base), base.on_new_hosts(1));
     let mut live = Deployment::start(initial(base), seed, log.clone()).await?;
-    live.hot_expand(target, Commit::Normal).await?;
+    live.hot_expand_direct(target, Commit::Normal).await?;
     if peer {
         let disk = &live.config_disks[&(base.first_host + 1)];
-        write_durable(
-            disk,
-            CONFIG,
-            serde_json::to_vec(&initial(base)).unwrap().into(),
-        )
-        .await?;
+        let stale_doc = build_startup_config(&initial(base), 4, 2, 1)?;
+        write_durable(disk, CONFIG, serde_json::to_vec(&stale_doc).unwrap().into()).await?;
     } else {
         // Format belongs to one disk slot. Swapping it with another good format
         // must fail closed even if every startup config still agrees.
@@ -1286,6 +3611,73 @@ async fn drift(seed: u64, peer: bool, log: &FingerprintLog) -> Result<(), GateEr
         matches!(live.restart(), Err(GateError::Drift)),
         "restart did not reject inconsistent durable media",
     )
+}
+
+async fn rolling_and_full_restart(
+    seed: u64,
+    checks: &mut Checks<'_>,
+    log: &FingerprintLog,
+) -> Result<(), GateError> {
+    // Exercise both `3x2 + 3x2` and flagship varied-shape `4x4 + 4x8` (W=16, EC:4).
+    for (label, base, addition) in [
+        (
+            "3x2-plus-3x2",
+            spec(0, 3, 2, None, None),
+            spec(1, 3, 2, None, None),
+        ),
+        (
+            "4x4-plus-4x8",
+            spec(0, 4, 4, None, None),
+            spec(1, 4, 8, None, None),
+        ),
+    ] {
+        let mut live = Deployment::start(initial(base), seed, log.clone()).await?;
+        let mut expected = seed_objects(&live, seed).await?;
+        let pids_before_hot = live.processes.clone();
+        let target = append(&live.config, addition);
+
+        // Hot expand preserves existing host PIDs & start_time_ms.
+        live.hot_expand_direct(target.clone(), Commit::Normal)
+            .await?;
+        for (&host, &old_pid) in &pids_before_hot {
+            require(
+                live.processes[&host] == old_pid,
+                format!("{label}: hot expand altered existing host {host} PID"),
+            )?;
+        }
+        let new_ack = live
+            .put(1, "n1", "pre-rolling-p1", b"before-rolling-restart")
+            .await?;
+        expected.insert("pre-rolling-p1".into(), (1, new_ack));
+
+        // 1. Node-by-node rolling restart under live reads & writes (zero config rewrites!).
+        live.rolling_restart_under_traffic(&mut expected, seed)
+            .await?;
+        let after_rolling = inspect(&live, &expected).await?;
+
+        // 2. Simultaneous full stop restart reading ONLY durable `rustfs-startup.json`.
+        let pids_before_full = live.processes.clone();
+        let live = live.restart()?;
+        for (&host, &old_pid) in &pids_before_full {
+            let new_pid = live.processes[&host];
+            require(
+                new_pid.pid != old_pid.pid && new_pid.start_time_ms > old_pid.start_time_ms,
+                format!("{label}: full stop restart did not change host {host} PID/start_time"),
+            )?;
+        }
+        let after_full = inspect(&live, &expected).await?;
+        require(
+            live.config == target && after_rolling == after_full,
+            format!("{label}: full stop restart inventory disagreed with rolling restart"),
+        )?;
+
+        checks.evidence(json!({
+            "restart_lifecycle": label,
+            "hosts_restarted": live.processes.len(),
+            "objects_verified": after_full.len(),
+        }));
+    }
+    Ok(())
 }
 
 async fn host_quorum(
@@ -1379,6 +3771,494 @@ async fn host_quorum(
     Ok(())
 }
 
+/// Full rebalance model & scenario:
+/// - Pre/during/post reads & writes across flagship `4x4` + `4x8` (W=16, EC:4)
+/// - Conflict rejection against expand and decommission maintenance operations
+/// - Mid-rebalance crash after target copy + restart + idempotent resume
+/// - Full object & physical placement verification (including confirming moved keys reside only on Pool 1)
+async fn rebalance_safety(
+    seed: u64,
+    checks: &mut Checks<'_>,
+    log: &FingerprintLog,
+) -> Result<(), GateError> {
+    let base = spec(0, 4, 4, None, None); // 4x4: 1x16 W=16 EC:4
+    let addition = spec(1, 4, 8, None, None); // 4x8: 2x16 W=16 EC:4
+    let mut cluster = Deployment::start(initial(base), seed, log.clone()).await?;
+    let mut expected = seed_objects(&cluster, seed).await?;
+    let rng = SimRng::from_seed(seed).fork("rebalance-skew");
+    let mut skewed_keys = Vec::new();
+    for idx in 0..6 {
+        let key = format!("skew-{idx}");
+        let mut payload = vec![0u8; 640 + idx * 17];
+        rng.fill_bytes(&mut payload);
+        let ack = cluster.put(0, "n1", &key, &payload).await?;
+        expected.insert(key.clone(), (0, ack));
+        skewed_keys.push(key);
+    }
+
+    let target = append(&cluster.config, addition);
+    cluster
+        .hot_expand_direct(target.clone(), Commit::Normal)
+        .await?;
+
+    // Pre-rebalance reads & writes.
+    require(
+        cluster.pools[&0]
+            .cluster_for("skew-0")
+            .get_object("n1", BUCKET, "skew-0")
+            .await?
+            == expected["skew-0"].1,
+        "pre-rebalance read failed",
+    )?;
+    let pre_p1 = cluster
+        .put(1, "n1", "pre-rebalance-p1", b"target-pre-write")
+        .await?;
+    expected.insert("pre-rebalance-p1".into(), (1, pre_p1));
+
+    // Plan moves of 4 skewed keys from Pool 0 -> Pool 1 to balance across pools.
+    let to_move: Vec<String> = skewed_keys[..4].to_vec();
+    cluster.start_rebalance(0, 1, to_move.clone()).await?;
+
+    // Conflict rejection: cannot start hot_expand, decommission, or a second rebalance while Rebalancing!
+    let extra_pool = append(&cluster.config, spec(2, 4, 4, None, None));
+    require(
+        matches!(
+            cluster.hot_expand_direct(extra_pool, Commit::Normal).await,
+            Err(GateError::Conflict(_))
+        ),
+        "hot_expand was not rejected during active rebalance",
+    )?;
+    require(
+        matches!(
+            cluster
+                .change_state(0, State::Active, State::Draining)
+                .await,
+            Err(GateError::Conflict(_))
+        ),
+        "decommission was not rejected during active rebalance",
+    )?;
+    require(
+        matches!(
+            cluster.start_rebalance(0, 1, vec!["skew-5".into()]).await,
+            Err(GateError::Conflict(_))
+        ),
+        "overlapping rebalance was not rejected",
+    )?;
+
+    // Move first key cleanly while serving concurrent live read & write.
+    let k0 = &to_move[0];
+    let live_read = cluster.pools[&0]
+        .cluster_for("skew-5")
+        .get_object("n1", BUCKET, "skew-5")
+        .await?;
+    require(
+        live_read == expected["skew-5"].1,
+        "during-rebalance live read failed",
+    )?;
+    let during_write = cluster
+        .put(1, "n1", "during-rebalance-write", b"live-write-ok")
+        .await?;
+    expected.insert("during-rebalance-write".into(), (1, during_write));
+    cluster.rebalance_key(k0, MoveFaultHook::None).await?;
+    expected.get_mut(k0).unwrap().0 = 1;
+
+    // Inject mid-rebalance interruption (crash after copying k1 to target, before source delete!).
+    let k1 = &to_move[1];
+    require(
+        cluster
+            .rebalance_key(k1, MoveFaultHook::CrashAfterTargetCopy)
+            .await
+            == Err(GateError::Persistence),
+        "mid-rebalance crash after target copy did not interrupt cleanly",
+    )?;
+    let mut cluster = cluster.restart()?;
+    require(
+        cluster.maintenance == MaintenanceOp::Rebalancing,
+        "restart forgot durable active rebalance state",
+    )?;
+    // Verify k1 exists safely on BOTH source and target after crash (zero data loss!).
+    require(
+        cluster.pools[&0]
+            .cluster_for(k1)
+            .get_object("n1", BUCKET, k1)
+            .await?
+            == expected[k1].1
+            && cluster.pools[&1]
+                .cluster_for(k1)
+                .get_object("n1", BUCKET, k1)
+                .await?
+                == expected[k1].1,
+        "mid-rebalance crash lost source or durable target copy",
+    )?;
+
+    // Idempotent resume from persisted `rebalance-state.json`!
+    let pending = cluster.read_rebalance_record()?.pending_keys;
+    require(
+        pending == to_move[1..].to_vec(),
+        format!("unexpected persisted rebalance pending list: {pending:?}"),
+    )?;
+    for key in pending {
+        cluster.rebalance_key(&key, MoveFaultHook::None).await?;
+        expected.get_mut(&key).unwrap().0 = 1;
+    }
+    cluster.finish_rebalance().await?;
+    require(
+        cluster.maintenance == MaintenanceOp::None,
+        "finished rebalance did not clear maintenance lock",
+    )?;
+
+    // Post-rebalance reads & writes + full object & physical placement verification.
+    let post_write = cluster
+        .put(0, "n1", "post-rebalance-p0", b"post-rebalance-ok")
+        .await?;
+    expected.insert("post-rebalance-p0".into(), (0, post_write));
+    let summary_before = inspect(&cluster, &expected).await?;
+    for key in &to_move {
+        require(
+            matches!(
+                cluster.pools[&0]
+                    .cluster_for(key)
+                    .get_object("n1", BUCKET, key)
+                    .await,
+                Err(StoreError::NotFound(_))
+            ),
+            format!("rebalanced key {key} still present on source Pool 0"),
+        )?;
+        require(
+            cluster.pools[&1]
+                .cluster_for(key)
+                .get_object("n1", BUCKET, key)
+                .await?
+                == expected[key].1,
+            format!("rebalanced key {key} missing from target Pool 1"),
+        )?;
+    }
+
+    // Full restart after rebalance confirms placement durability.
+    let cluster = cluster.restart()?;
+    let summary_after = inspect(&cluster, &expected).await?;
+    require(
+        summary_before == summary_after,
+        "rebalanced inventory changed across restart",
+    )?;
+    checks.evidence(json!({
+        "rebalance_moved_keys": to_move.len(),
+        "mid_rebalance_crash_resumed": true,
+        "maintenance_conflicts_rejected": ["hot_expand", "decommission", "rebalance"],
+        "verified_objects": summary_after.len(),
+    }));
+    Ok(())
+}
+
+/// Adversarial decommission safety suite verifying:
+/// - Post-quorum source version re-verification before deleting source
+/// - Concurrent source overwrite race (abort cleanup, preserve newer version, drain newer version on retry)
+/// - Concurrent source delete race (abort cleanup, clean up stale target copy, zero resurrection)
+/// - Destination conflict rejection (source & destination preserved)
+/// - Capacity insufficiency (`ENOSPC`) fail-closed + retry after space freed
+/// - Incomplete drain rejection + unresolved entries blocking completion/drop
+/// - Conflict rejection against expand & rebalance while draining
+/// - Post-offline survivor read (Pool 0 disks explicitly taken offline) + restart
+async fn decommission_safety(
+    seed: u64,
+    checks: &mut Checks<'_>,
+    log: &FingerprintLog,
+) -> Result<(), GateError> {
+    let base = spec(0, 2, 2, Some(4), Some(2));
+    let addition = base.on_new_hosts(1);
+    let mut cluster = Deployment::start(initial(base), seed, log.clone()).await?;
+    let mut expected = seed_objects(&cluster, seed).await?;
+    let k_overwrite = cluster
+        .put(0, "n1", "race-overwrite", b"v1-original")
+        .await?;
+    expected.insert("race-overwrite".into(), (0, k_overwrite));
+    let k_delete = cluster
+        .put(0, "n1", "race-delete", b"will-be-deleted")
+        .await?;
+    expected.insert("race-delete".into(), (0, k_delete));
+    let k_conflict = cluster
+        .put(0, "n1", "dest-conflict", b"source-version")
+        .await?;
+    expected.insert("dest-conflict".into(), (0, k_conflict));
+    let k_enospc = cluster
+        .put(0, "n1", "capacity-test", b"needs-target-space")
+        .await?;
+    expected.insert("capacity-test".into(), (0, k_enospc));
+
+    let target = append(&cluster.config, addition);
+    cluster
+        .hot_expand_direct(target.clone(), Commit::Normal)
+        .await?;
+
+    // Enter Draining on Pool 0.
+    cluster
+        .change_state(0, State::Active, State::Draining)
+        .await?;
+
+    // 1. Conflict rejection against expand and rebalance while Pool 0 is draining.
+    let extra = append(&cluster.config, spec(2, 2, 2, Some(4), Some(2)));
+    require(
+        matches!(
+            cluster.hot_expand_direct(extra, Commit::Normal).await,
+            Err(GateError::Conflict(_))
+        ),
+        "hot_expand was not rejected while pool is decommissioning",
+    )?;
+    require(
+        matches!(
+            cluster.start_rebalance(0, 1, vec!["old-0".into()]).await,
+            Err(GateError::Conflict(_))
+        ),
+        "rebalance was not rejected while pool is decommissioning",
+    )?;
+
+    // 2. Concurrent source overwrite race AFTER target write-quorum verification & BEFORE source delete:
+    //    `drain_key` MUST abort source cleanup so the newer source version is NEVER deleted!
+    let newer_bytes = b"v2-concurrent-overwrite-must-survive".to_vec();
+    let ow_res = cluster
+        .drain_key(
+            "race-overwrite",
+            MoveFaultHook::ConcurrentSourceOverwrite(newer_bytes.clone()),
+        )
+        .await;
+    require(
+        matches!(ow_res, Err(GateError::SourceMutated(_))),
+        format!("concurrent source overwrite was not detected before cleanup: {ow_res:?}"),
+    )?;
+    // Verify newer version is intact on source AND stale v1 copy was rolled back from target!
+    let live_newer = cluster.pools[&0]
+        .cluster_for("race-overwrite")
+        .get_object("n1", BUCKET, "race-overwrite")
+        .await?;
+    require(
+        live_newer.payload == newer_bytes && live_newer.generation == 2,
+        "concurrent overwrite newer version was lost or corrupted on source",
+    )?;
+    require(
+        matches!(
+            cluster.pools[&1]
+                .cluster_for("race-overwrite")
+                .get_object("n1", BUCKET, "race-overwrite")
+                .await,
+            Err(StoreError::NotFound(_))
+        ),
+        "stale v1 copy was left behind on target after source overwrite abort",
+    )?;
+    expected.insert("race-overwrite".into(), (0, live_newer.clone()));
+    // Retry drains the NEWER version cleanly to target!
+    let drained_newer = cluster
+        .drain_key("race-overwrite", MoveFaultHook::None)
+        .await?;
+    require(
+        drained_newer == live_newer,
+        "retry did not drain the newer version after overwrite abort",
+    )?;
+    expected.get_mut("race-overwrite").unwrap().0 = 1;
+
+    // 3. Concurrent source delete race AFTER target write-quorum verification & BEFORE source delete:
+    //    `drain_key` MUST abort AND clean up stale target copy so deleted key NEVER resurfaces!
+    let del_res = cluster
+        .drain_key("race-delete", MoveFaultHook::ConcurrentSourceDelete)
+        .await;
+    require(
+        matches!(del_res, Err(GateError::SourceMutated(_))),
+        format!("concurrent source delete was not detected before cleanup: {del_res:?}"),
+    )?;
+    require(
+        matches!(
+            cluster.pools[&0]
+                .cluster_for("race-delete")
+                .get_object("n1", BUCKET, "race-delete")
+                .await,
+            Err(StoreError::NotFound(_))
+        ) && matches!(
+            cluster.pools[&1]
+                .cluster_for("race-delete")
+                .get_object("n1", BUCKET, "race-delete")
+                .await,
+            Err(StoreError::NotFound(_))
+        ),
+        "concurrently deleted source key resurfaced on target pool",
+    )?;
+    expected.remove("race-delete");
+
+    // 4. Destination conflict: different object already exists at same key on Pool 1.
+    let existing_dest = cluster
+        .put(1, "n1", "dest-conflict", b"independent-dest-version")
+        .await?;
+    let conflict_res = cluster
+        .drain_key("dest-conflict", MoveFaultHook::None)
+        .await;
+    require(
+        conflict_res == Err(GateError::DestinationConflict)
+            && cluster.pools[&0]
+                .cluster_for("dest-conflict")
+                .get_object("n1", BUCKET, "dest-conflict")
+                .await?
+                == expected["dest-conflict"].1
+            && cluster.pools[&1]
+                .cluster_for("dest-conflict")
+                .get_object("n1", BUCKET, "dest-conflict")
+                .await?
+                == existing_dest,
+        format!("destination conflict did not fail closed safely: {conflict_res:?}"),
+    )?;
+    // Record as unresolved entry -> MUST block completion even if drained!
+    cluster
+        .unresolved_entries
+        .entry(0)
+        .or_default()
+        .insert("dest-conflict".into());
+
+    // 5. Capacity insufficiency (`ENOSPC`) on target pool drives:
+    //    Test BOTH zero-capacity pre-flight rejection AND tight mid-copy ENOSPC inside `SimDiskIo`.
+    let target_set = cluster.pools[&1].cluster_for("capacity-test");
+    for env in target_set.nodes.values() {
+        for disk in &env.disks {
+            disk.set_capacity_bytes(Some(0));
+        }
+    }
+    let cap_res = cluster
+        .drain_key("capacity-test", MoveFaultHook::None)
+        .await;
+    require(
+        cap_res == Err(GateError::InsufficientCapacity)
+            && cluster.pools[&0]
+                .cluster_for("capacity-test")
+                .get_object("n1", BUCKET, "capacity-test")
+                .await?
+                == expected["capacity-test"].1,
+        format!("zero-capacity insufficiency did not fail closed safely: {cap_res:?}"),
+    )?;
+    // Tight capacity: passes minimal shard pre-check (12 bytes) yet hits real `DiskError::NoSpace`
+    // when staging shard + `xl.meta` on target drives!
+    let used_plus_tight = target_set.nodes["n1"].disks[0]
+        .read_durable_file_sync(FORMAT)
+        .map_or(0, |b| b.len() as u64)
+        + 32;
+    for env in target_set.nodes.values() {
+        for disk in &env.disks {
+            disk.set_capacity_bytes(Some(used_plus_tight));
+        }
+    }
+    let mid_cap_res = cluster
+        .drain_key("capacity-test", MoveFaultHook::None)
+        .await;
+    for env in target_set.nodes.values() {
+        for disk in &env.disks {
+            disk.set_capacity_bytes(None);
+        }
+    }
+    require(
+        mid_cap_res == Err(GateError::InsufficientCapacity)
+            && cluster.pools[&0]
+                .cluster_for("capacity-test")
+                .get_object("n1", BUCKET, "capacity-test")
+                .await?
+                == expected["capacity-test"].1,
+        format!("mid-copy ENOSPC did not fail closed safely: {mid_cap_res:?}"),
+    )?;
+    // Retry succeeds once capacity is restored!
+    cluster
+        .drain_key("capacity-test", MoveFaultHook::None)
+        .await?;
+    expected.get_mut("capacity-test").unwrap().0 = 1;
+
+    // 6. Incomplete drain check: Pool 0 still has `old-0`, `old-1`, `dest-conflict`.
+    require(
+        matches!(
+            cluster
+                .change_state(0, State::Draining, State::Complete)
+                .await,
+            Err(GateError::UnresolvedEntries(1))
+        ),
+        "unresolved entry did not block Draining -> Complete",
+    )?;
+    // Drain remaining normal objects (`old-0`, `old-1`) and resolve the conflict entry on Pool 0
+    // (keeping `existing_dest` on Pool 1).
+    for key in ["old-0", "old-1"] {
+        cluster.drain_key(key, MoveFaultHook::None).await?;
+        expected.get_mut(key).unwrap().0 = 1;
+    }
+    // Even after resolving source object deletion, unresolved entry tracker still blocks completion!
+    cluster.pools[&0]
+        .cluster_for("dest-conflict")
+        .delete_object("n1", BUCKET, "dest-conflict")
+        .await?;
+    expected.insert("dest-conflict".into(), (1, existing_dest));
+    require(
+        matches!(
+            cluster
+                .change_state(0, State::Draining, State::Complete)
+                .await,
+            Err(GateError::UnresolvedEntries(1))
+        ),
+        "unresolved entry did not block completion when source pool emptied",
+    )?;
+    require(
+        matches!(
+            cluster.drop_pool(0).await,
+            Err(GateError::UnresolvedEntries(1))
+        ),
+        "unresolved entry did not block drop_pool",
+    )?;
+
+    // Clear resolved entry -> completion and hot retirement succeed with preserved surviving PIDs!
+    cluster.unresolved_entries.remove(&0);
+    cluster
+        .change_state(0, State::Draining, State::Complete)
+        .await?;
+    let surviving_pids_before: BTreeMap<_, _> = cluster
+        .processes
+        .iter()
+        .filter(|&(&host, _)| addition.hosts().contains(&host))
+        .map(|(&h, &p)| (h, p))
+        .collect();
+    let retired_pool0 = cluster.drop_pool(0).await?;
+    for (&host, &old_pid) in &surviving_pids_before {
+        require(
+            cluster.processes[&host] == old_pid,
+            "hot retirement changed surviving host PID",
+        )?;
+    }
+
+    // 7. Post-offline survivor read + full restart:
+    //    Explicitly take EVERY disk of retired Pool 0 offline, verify all objects readable
+    //    from surviving Pool 1, then full restart and verify again!
+    retired_pool0.set_all_disks_offline(true);
+    let post_offline_write = cluster
+        .put(1, "n1", "post-offline-survivor", b"survivor-writes-ok")
+        .await?;
+    expected.insert("post-offline-survivor".into(), (1, post_offline_write));
+    let before_restart = inspect(&cluster, &expected).await?;
+    let cluster = cluster.restart()?;
+    require(
+        cluster.config.len() == 1 && cluster.config[0].spec.id == 1 && cluster.pools.len() == 1,
+        "restart did not keep retired Pool 0 removed",
+    )?;
+    let after_restart = inspect(&cluster, &expected).await?;
+    require(
+        before_restart == after_restart,
+        "post-offline survivor inventory diverged across restart",
+    )?;
+
+    checks.evidence(json!({
+        "decommission_hardened_guards": [
+            "post_quorum_source_reverification",
+            "concurrent_source_overwrite_abort",
+            "concurrent_source_delete_abort_no_resurrection",
+            "destination_conflict_fail_closed",
+            "capacity_insufficiency_enospc",
+            "incomplete_drain_guard",
+            "unresolved_entries_guard",
+            "conflict_with_expand_and_rebalance",
+            "post_offline_survivor_read_and_restart",
+        ],
+        "surviving_objects": after_restart.len(),
+    }));
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct ObjectSummary {
     key: String,
@@ -1396,11 +4276,16 @@ async fn inspect(
     expected: &Objects,
 ) -> Result<Vec<ObjectSummary>, GateError> {
     let mut observed = Vec::new();
-    let parity = standard_parity(&cluster.config)?;
     for entry in &cluster.config {
         let pool_id = entry.spec.id;
         let pool = &cluster.pools[&pool_id];
-        pool.check_formats(entry.spec, parity)?;
+        pool.check_formats(
+            &cluster.deployment_id,
+            entry.spec,
+            cluster.effective_width,
+            cluster.effective_parity,
+            cluster.seed,
+        )?;
         for (set_id, set) in pool.sets.iter().enumerate() {
             let list = set.list_objects("n1", BUCKET).await?;
             let want: Vec<_> = expected
@@ -1513,16 +4398,17 @@ async fn seed_objects(cluster: &Deployment, seed: u64) -> Result<Objects, GateEr
 async fn decommission(
     mut cluster: Deployment,
     mut objects: Objects,
+    hot: bool,
 ) -> Result<Vec<ObjectSummary>, GateError> {
     require(
-        cluster.drop_pool(0).await == Err(GateError::Undrained),
+        matches!(cluster.drop_pool(0).await, Err(GateError::Undrained)),
         "removed an active pool",
     )?;
     cluster
         .change_state(0, State::Active, State::Draining)
         .await?;
     require(
-        cluster.drop_pool(0).await == Err(GateError::Undrained),
+        matches!(cluster.drop_pool(0).await, Err(GateError::Undrained)),
         "removed an unfinished draining pool",
     )?;
     require(
@@ -1553,8 +4439,8 @@ async fn decommission(
     }
     require(
         matches!(
-            cluster.drain_key(&first, false).await,
-            Err(GateError::Data(_))
+            cluster.drain_key(&first, MoveFaultHook::None).await,
+            Err(GateError::Data(_) | GateError::InsufficientCapacity)
         ) && cluster.pools[&0]
             .cluster_for(&first)
             .get_object("n1", BUCKET, &first)
@@ -1567,7 +4453,10 @@ async fn decommission(
     }
     dest_set.clock.advance(Duration::from_secs(60));
     require(
-        cluster.drain_key(&first, true).await == Err(GateError::Persistence),
+        cluster
+            .drain_key(&first, MoveFaultHook::CrashAfterTargetCopy)
+            .await
+            == Err(GateError::Persistence),
         "destination-commit/source-cleanup interruption was not reached",
     )?;
     let mut cluster = cluster.restart()?;
@@ -1592,7 +4481,7 @@ async fn decommission(
     )?;
     old.push(first);
     for key in old {
-        cluster.drain_key(&key, false).await?;
+        cluster.drain_key(&key, MoveFaultHook::None).await?;
         objects.get_mut(&key).unwrap().0 = 1;
     }
     inspect(&cluster, &objects).await?;
@@ -1604,7 +4493,27 @@ async fn decommission(
         cluster.config[0].state == State::Complete,
         "completion was not persistent",
     )?;
-    cluster.drop_pool(0).await?;
+
+    let survivor_hosts: BTreeSet<_> = cluster.config[1].spec.hosts().collect();
+    let survivor_pids_before: BTreeMap<_, _> = cluster
+        .processes
+        .iter()
+        .filter(|(host, _)| survivor_hosts.contains(host))
+        .map(|(&h, &p)| (h, p))
+        .collect();
+    let retired = cluster.drop_pool(0).await?;
+    if hot {
+        for (&host, &old_pid) in &survivor_pids_before {
+            require(
+                cluster.processes[&host] == old_pid,
+                "hot retirement changed surviving host PID",
+            )?;
+        }
+    }
+    // Explicitly take retired Pool 0 offline and verify survivor-only reads & restart!
+    retired.set_all_disks_offline(true);
+    inspect(&cluster, &objects).await?;
+
     let cluster = cluster.restart()?;
     require(
         cluster.config.len() == 1 && cluster.config[0].spec.id == 1 && cluster.pools.len() == 1,
@@ -1631,6 +4540,7 @@ async fn expansion_path(
         .iter()
         .map(SimCluster::all_durable_state_hash)
         .collect();
+    let pids_before_expand = cluster.processes.clone();
     if hot {
         let read_handles = cluster.pools[&0].media();
         cluster
@@ -1644,8 +4554,21 @@ async fn expansion_path(
                 .all(|((disks, _), (retained, _))| Arc::ptr_eq(&disks[0], &retained[0])),
             "hot expansion replaced an existing online pool",
         )?;
+        for (&host, &old_pid) in &pids_before_expand {
+            require(
+                cluster.processes[&host] == old_pid,
+                format!("{pair}: hot expansion changed existing host {host} PID/start_time"),
+            )?;
+        }
     } else {
         cluster = cluster.cold_expand(target.clone()).await?;
+        for (&host, &old_pid) in &pids_before_expand {
+            let new_pid = cluster.processes[&host];
+            require(
+                new_pid.pid != old_pid.pid && new_pid.start_time_ms > old_pid.start_time_ms,
+                format!("{pair}: cold expansion did not change host {host} PID/start_time"),
+            )?;
+        }
     }
     require(
         cluster.config == target
@@ -1679,14 +4602,22 @@ async fn expansion_path(
             ),
         )?;
     }
+    let pids_before_restart = cluster.processes.clone();
     let cluster = cluster.restart()?;
+    for (&host, &old_pid) in &pids_before_restart {
+        let new_pid = cluster.processes[&host];
+        require(
+            new_pid.pid != old_pid.pid && new_pid.start_time_ms > old_pid.start_time_ms,
+            format!("{pair}: restart did not change host {host} PID/start_time"),
+        )?;
+    }
     let after_restart = inspect(&cluster, &expected).await?;
     require(
         cluster.config == target && before_restart == after_restart,
         "cold restart did not reconstruct the acknowledged topology and inventory",
     )?;
     checks.step(&format!("{pair}.{mode}_restart"), Ok(()));
-    let final_inventory = decommission(cluster, expected).await?;
+    let final_inventory = decommission(cluster, expected, hot).await?;
     checks.step(&format!("{pair}.{mode}_decommission"), Ok(()));
     Ok((target, after_restart, final_inventory))
 }
@@ -1707,37 +4638,58 @@ pub(crate) async fn run(
     };
     checks.evidence(json!({
         "evidence_kind": "dst_model",
-        "admission_policy_commit": "7aac2a2c5b7c882e68c1ce017d8256be2feea27f",
-        "admission": "documented-cli",
-        "hot_execution": "file-first-model-adapter",
+        "admission_policy": "uniform-stripe-width-and-ec-parity",
+        "hot_execution": "direct-api-and-file-staged",
+        "supports_1x1_expansion": true,
+        "rejects_mixed_stripe_width": true,
     }));
 
     let result = startup_matrix(seed, &mut checks, &log).await;
     checks.step("startup_matrix", result);
     let result = rejected_expansions(seed, &mut checks, &log).await;
     checks.step("rejection_matrix", result);
+    let result = direct_and_file_staged_hot_expand(seed, &mut checks, &log).await;
+    checks.step("direct_and_file_staged_hot_expand", result);
     let result = persistence_faults(seed, &mut checks, &log).await;
     checks.step("persist_failure", result);
+    let result = crash_partial_commit_and_retry(seed, &mut checks, &log).await;
+    checks.step("crash_partial_commit_and_retry", result);
+    let result = generation_fencing(seed, &mut checks, &log).await;
+    checks.step("generation_fencing", result);
     checks.step("runtime_only_config", runtime_only_config(seed, &log).await);
-    let result = default_parity_inherited(seed, &mut checks, &log).await;
-    checks.step("default_parity_inherited", result);
+    let result = inherited_parity(seed, &mut checks, &log).await;
+    checks.step("inherited_parity", result);
+    let result = identical_volumes_config_drift(seed, &mut checks, &log).await;
+    checks.step("identical_volumes_config_drift", result);
     let result = drift(seed, true, &log).await;
     checks.step("peer_drift", result);
     let result = drift(seed, false, &log).await;
     checks.step("disk_format_drift", result);
+    let result = rolling_and_full_restart(seed, &mut checks, &log).await;
+    checks.step("rolling_and_full_restart", result);
     let result = host_quorum(seed, &mut checks, &log).await;
     checks.step("host_quorum", result);
+    let result = rebalance_safety(seed, &mut checks, &log).await;
+    checks.step("rebalance_safety", result);
+    let result = decommission_safety(seed, &mut checks, &log).await;
+    checks.step("decommission_safety", result);
 
-    let two_drives = spec(0, 1, 2, Some(2), None);
+    let snsd_path = path_spec(0, 10, 0, 1, None, None);
+    let snsd_url = spec(0, 1, 1, None, None);
+    let two_drives = path_spec(0, 10, 0, 2, Some(2), None);
+    let snmd_path_base = path_spec(0, 10, 0, 4, Some(4), None);
+
     for (pair, base, addition) in [
+        (
+            "snsd-same-host",
+            snsd_path,
+            path_spec(1, 10, 1, 1, None, None),
+        ),
+        ("snsd-new-host", snsd_url, snsd_url.on_new_hosts(1)),
         (
             "two-drives",
             two_drives,
-            PoolSpec {
-                id: 1,
-                first_drive: 2,
-                ..two_drives
-            },
+            path_spec(1, 10, 2, 2, Some(2), None),
         ),
         (
             "three-drives",
@@ -1745,15 +4697,26 @@ pub(crate) async fn run(
             spec(1, 3, 1, None, None),
         ),
         (
-            "snmd",
+            "snmd-path",
+            snmd_path_base,
+            path_spec(1, 10, 4, 4, Some(4), None),
+        ),
+        (
+            "snmd-url",
             spec(0, 1, 4, Some(4), None),
             spec(1, 1, 4, Some(4), None),
         ),
-        ("3x2", spec(0, 3, 2, None, None), spec(1, 3, 2, None, None)),
         (
-            "mixed-width",
-            spec(0, 2, 4, None, Some(2)),
-            spec(1, 1, 4, None, None),
+            "snmd-to-2x2",
+            spec(0, 1, 4, Some(4), None),
+            spec(1, 2, 2, Some(4), None),
+        ),
+        ("3x2", spec(0, 3, 2, None, None), spec(1, 3, 2, None, None)),
+        ("4x2", spec(0, 4, 2, None, None), spec(1, 4, 2, None, None)),
+        (
+            "4x4-to-4x8",
+            spec(0, 4, 4, None, None),
+            spec(1, 4, 8, None, None),
         ),
         (
             "multiple-sets",

@@ -74,14 +74,18 @@ cargo run --release -p rustfs-dst-cli -- repro --scenario swizzle-clog-chaos --t
 ## Pool Expansion Gates
 
 ```bash
-cargo run --release -p rustfs-dst-cli -- run --scenario expansion-gates --start-seed 2026 --seeds 5 --json
+cargo run --release -p rustfs-dst-cli -- run --scenario expansion-gates --start-seed 2026 --seeds 20 --json
 cargo run --release -p rustfs-dst-cli -- verify-determinism --scenario expansion-gates --seed 2026
 cargo run --release -p rustfs-dst-cli -- repro --scenario pool-expansion-gates --seed 2026
 ```
 
-Each seed tests startup and paired cold expansion and file-first hot adapter fixtures. Admission follows RustFS STANDARD parity and the documented CLI topology rules. Erasure widths from 2 through 16 must divide the pool drive count. The effective cluster-wide STANDARD parity must fit every pool. The suite covers standalone EC:0, 2- and 3-drive pools at EC:1, 3×2 with width 6 and default EC:3, and expansion from width 8 to width 4 under explicit EC:2. A standalone path cannot be appended as a separate pool through the documented CLI expansion route.
+Each seed tests startup, paired hot/cold expansion, rebalance, decommission, and rolling/full restart gates under the final RustFS product contract:
+- **Strict uniform stripe width `W` and effective EC parity `M`**: appended pools must match the active pool's actual on-disk `format.json` stripe width `W` and active runtime effective EC parity `M`. Node count, drives per node, and set count may vary (e.g., `4x4` W=16 EC:4 + `4x8` 2×16 W=16 EC:4, `1x4` + `2x2`, `2x4` W=4 + `1x8` W=4).
+- **`1x1 + 1x1` accepted, mixed-width rejected**: `1x1` (W=1, EC:0) + `1x1` (both same-host and new-host) is accepted across startup, hot, cold, restart, equivalence, and decommission, alongside `1x4 + 1x4` (path & URL), `3x2 + 3x2`, `4x2 + 4x2`, and `4x4 + 4x8`. Mixed-width expansions (such as `2x4` W=8 + `1x4` W=4 and `1x2` W=2 + `1x4` W=4) and same-width different-EC expansions are rejected across startup, hot, and cold paths.
+- **Per-node durable config, drift, crash recovery, and generation fencing**: models both direct API/Console submit (atomic persist + fsync + re-read of `rustfs-startup.json` on every node with fail-closed rollback) and file-staged hot expansion (rejecting missing/stale/drifted staged files), per-node EC/W/set-membership/pool-order drift even with identical volume lists, coordinator crash / partial peer commit convergence, lost-response idempotent retry, `topology_generation` write fencing, and per-node PID/start-time preservation across hot expansion/retirement vs change across cold expansion and rolling/full restarts.
+- **Rebalance and hardened decommission**: models cross-pool rebalance (live traffic, mid-rebalance crash + idempotent resume, conflict guards, physical placement checks) and hardened decommission (post-quorum source version re-verification before source cleanup under concurrent overwrite/delete races, destination conflict, `ENOSPC` capacity failure, incomplete drain, unresolved entries, maintenance conflicts, and post-offline survivor read + restart).
 
-The `--topology` option selects the legacy harness preset. JSON reports record the accepted topologies, semantic manifests and required phase probes as `dst_model` evidence. The release gate obtains live binary evidence from the real-cluster suites.
+The `--topology` option selects the legacy harness preset. JSON reports record the accepted topologies, semantic manifests, and required `must_hit` phase probes as `dst_model` evidence. The release gate obtains live binary evidence from the real-cluster suites.
 
 ## Supported Topologies
 

@@ -47,12 +47,53 @@ fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
                 assert!(
                     report.model_trace.iter().any(|event| {
                         event
-                            .get("admission_policy_commit")
+                            .get("admission_policy")
                             .and_then(|value| value.as_str())
-                            == Some("7aac2a2c5b7c882e68c1ce017d8256be2feea27f")
+                            == Some("uniform-stripe-width-and-ec-parity")
+                            && event.get("hot_execution").and_then(|value| value.as_str())
+                                == Some("direct-api-and-file-staged")
+                            && event
+                                .get("supports_1x1_expansion")
+                                .and_then(|value| value.as_bool())
+                                == Some(true)
+                            && event
+                                .get("rejects_mixed_stripe_width")
+                                .and_then(|value| value.as_bool())
+                                == Some(true)
                     }),
-                    "pool expansion evidence missing admission_policy_commit"
+                    "pool expansion evidence missing authoritative uniform-W/M admission policy metadata"
                 );
+                for must_probe in [
+                    "pool_expansion_gates.startup_matrix",
+                    "pool_expansion_gates.rejection_matrix",
+                    "pool_expansion_gates.direct_and_file_staged_hot_expand",
+                    "pool_expansion_gates.persist_failure",
+                    "pool_expansion_gates.crash_partial_commit_and_retry",
+                    "pool_expansion_gates.generation_fencing",
+                    "pool_expansion_gates.zero_conflicting_generation_writes",
+                    "pool_expansion_gates.inherited_parity",
+                    "pool_expansion_gates.identical_volumes_config_drift",
+                    "pool_expansion_gates.rolling_and_full_restart",
+                    "pool_expansion_gates.rebalance_safety",
+                    "pool_expansion_gates.decommission_safety",
+                    "pool_expansion_gates.snsd-same-host.equal",
+                    "pool_expansion_gates.snsd-new-host.equal",
+                    "pool_expansion_gates.snmd-path.equal",
+                    "pool_expansion_gates.snmd-url.equal",
+                    "pool_expansion_gates.snmd-to-2x2.equal",
+                    "pool_expansion_gates.3x2.equal",
+                    "pool_expansion_gates.4x2.equal",
+                    "pool_expansion_gates.4x4-to-4x8.equal",
+                    "pool_expansion_gates.multiple-sets.equal",
+                ] {
+                    assert!(
+                        report
+                            .probes
+                            .get(must_probe)
+                            .is_some_and(|st| st.pass_count > 0 && st.fail_count == 0),
+                        "pool expansion required probe {must_probe} was not hit cleanly"
+                    );
+                }
                 assert!(
                     report.model_trace.iter().any(|event| {
                         event.get("pool_fingerprint").is_some()

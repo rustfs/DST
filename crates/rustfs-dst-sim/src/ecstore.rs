@@ -1556,6 +1556,54 @@ impl SimCluster {
         .await
     }
 
+    /// Roll back an exact copied version on the destination cluster when a pool
+    /// move aborts after detecting a concurrent source overwrite or delete.
+    pub(crate) async fn abort_copied_version(
+        &self,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+        generation: u64,
+        version_id: &str,
+    ) -> Result<(), StoreError> {
+        let resource = format!("{bucket}/{key}");
+        let lock_client = self.lock_client(via_node);
+        let owner = format!("{via_node}-{}", self.rng.gen_uuid_v4());
+        let lease = lock_client
+            .acquire(&resource, &owner, DEFAULT_MAX_LEASE_TTL_MS, false)
+            .await
+            .map_err(|e| StoreError::LockUnavailable(e.to_string()))?;
+
+        let (_responded, found) = self.read_all_metas(via_node, bucket, key, false).await;
+        let matching_slots: BTreeSet<usize> = found
+            .iter()
+            .filter(|(_, meta, _)| meta.generation == generation && meta.version_id == version_id)
+            .map(|(global_idx, _, _)| *global_idx)
+            .collect();
+        for (node_id, drive_idx, global_idx) in self.drive_slots() {
+            if !matching_slots.contains(&global_idx) {
+                continue;
+            }
+            let rb = RollbackMetaReq {
+                drive_idx,
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                failed_generation: generation,
+            };
+            let rb_bytes = serde_json::to_vec(&rb).expect("serialize RollbackMetaReq");
+            let _ = self
+                .network
+                .call(
+                    via_node,
+                    &node_id,
+                    RpcFrame::new(METHOD_DISK_ROLLBACK, rb_bytes),
+                )
+                .await;
+        }
+        lock_client.release(&lease).await;
+        Ok(())
+    }
+
     /// Execute a storage commit carrying an explicit `fence_token` without
     /// acquiring a new lock (used to test storage-node stale-fence rejection
     /// against zombie writers holding an expired lease).
