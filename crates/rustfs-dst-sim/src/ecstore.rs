@@ -2841,9 +2841,12 @@ impl SimCluster {
         }
     }
 
-    /// Verify post-heal convergence: every drive in the erasure set holds the
-    /// identical highest-generation `xl.meta` and valid shard checksum for every
-    /// known key, and zero `.rustfs.sys/tmp/` orphans remain.
+    /// Check that each key has matching generation and version metadata on
+    /// every drive, with valid shard checksums for live objects. Supply keys
+    /// with an expected live object or retained delete marker. Check
+    /// intentionally absent keys through the read or list APIs.
+    ///
+    /// Also report any remaining `.rustfs.sys/tmp/` orphans.
     pub async fn verify_cluster_convergence(&self, bucket: &str, keys: &[String]) -> Vec<String> {
         let mut errors = Vec::new();
         for key in keys {
@@ -2878,7 +2881,7 @@ impl SimCluster {
                     "{bucket}/{key} diverged generations/versions across drives after heal: {versions:?}"
                 ));
             }
-            if !versions.is_empty() && valid_drives != self.topology.total_drives {
+            if valid_drives != self.topology.total_drives {
                 errors.push(format!(
                     "{bucket}/{key} converged only {valid_drives}/{} drives",
                     self.topology.total_drives
@@ -2913,6 +2916,42 @@ mod tests {
     use super::*;
     use crate::topology::TopologyKind;
     use rustfs_dst_runtime::disk::DiskIo;
+
+    #[tokio::test]
+    async fn convergence_requires_metadata_for_live_keys_and_delete_markers() {
+        let cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 42);
+        let keys = ["live".to_owned(), "deleted".to_owned()];
+        for key in &keys {
+            cluster
+                .put_object("n1", "bkt", key, b"payload", PutConditions::default())
+                .await
+                .expect("put object");
+        }
+        cluster
+            .delete_object("n1", "bkt", "deleted")
+            .await
+            .expect("commit delete marker");
+        cluster.sweep_tmp_orphans("n1").await;
+        let errors = cluster.verify_cluster_convergence("bkt", &keys).await;
+        assert!(errors.is_empty(), "{errors:?}");
+
+        for (node_id, drive_idx, _) in cluster.drive_slots() {
+            let disk = &cluster.nodes[&node_id].disks[drive_idx];
+            for key in &keys {
+                disk.remove_file(&format!("bkt/{key}/xl.meta"))
+                    .await
+                    .expect("remove committed metadata");
+            }
+        }
+        let errors = cluster.verify_cluster_convergence("bkt", &keys).await;
+        for key in &keys {
+            let expected = format!(
+                "bkt/{key} converged only 0/{} drives",
+                cluster.topology.total_drives
+            );
+            assert!(errors.contains(&expected), "{errors:?}");
+        }
+    }
 
     async fn plant_meta(cluster: &SimCluster, drives: usize, meta: &XlMeta) {
         let bytes = Bytes::from(serde_json::to_vec(meta).expect("meta"));

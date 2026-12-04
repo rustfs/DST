@@ -6,7 +6,7 @@
 
 | Scenario Slug | Verified Invariants & Fault Modes |
 |---|---|
-| `erasure-quorum` | Quorum PUT/GET/DELETE, concurrent interleaved `tokio::join!` `If-None-Match` / `If-Match` / `DeleteObject` races, single-node crash degraded quorum, minority partition and drive-level sub-quorum write rejection & rollback, `ListObjectsV2` convergence |
+| `erasure-quorum` | Quorum PUT/GET/DELETE, concurrent `If-None-Match` / `If-Match` / `DeleteObject` races, at most one initial `If-Match` winner with exactly one success after a bounded retry on dual lock contention, stale ETag rejection, single-node degraded quorum, minority partition and sub-quorum rollback, `ListObjectsV2` convergence |
 | `crash-consistency` | Exhaustive `xl.meta` commit `CrashPoint` windows rotated across seeded drives + `SimDiskIo::crash_and_reboot` un-fsynced page-cache drop ("old-or-new-never-mixed") |
 | `bitrot-heal` | Silent bitrot up to `parity_shards` drives, SHA-256 detection, GF(2^8) RS reconstruction, online healing |
 | `multipart-commit` | Staged parts, both `MultipartBeforeCommitRename` and `MultipartAfterCommitBeforeCleanup` crash windows on seeded drives, all-or-nothing visibility, abort cleanup |
