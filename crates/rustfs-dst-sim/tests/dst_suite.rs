@@ -82,6 +82,27 @@ fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
 }
 
 #[test]
+fn if_match_recovers_after_transient_contention_in_nightly_seeds() {
+    for (topology, seed) in [
+        (TopologyKind::FourByFour, 3584),
+        (TopologyKind::FourByFour, 3961),
+        (TopologyKind::ThreeByTwo, 3568),
+        (TopologyKind::ThreeByTwo, 3611),
+        (TopologyKind::ThreeByTwo, 3994),
+        (TopologyKind::FourByTwo, 3584),
+    ] {
+        let report = run_scenario(ScenarioKind::ErasureQuorum, topology, seed);
+        assert!(
+            report.passed,
+            "{topology} seed={seed}: {:?}",
+            report.violations
+        );
+        let retry = &report.probes["ecstore.if_match_retried_after_lock_contention"];
+        assert_eq!(retry.pass_count, 1, "{topology} seed={seed}");
+    }
+}
+
+#[test]
 fn gap_scenarios_pass_on_1x1_1x4_and_3x1() {
     for topo in [
         TopologyKind::OneByOne,

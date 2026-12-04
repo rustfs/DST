@@ -1369,34 +1369,25 @@ async fn scenario_erasure_quorum(
     let p_cas_b = deterministic_payload(rng, 256, 768);
     let h_cas_a = oracle.record_submitted_payload(&cas_full, &p_cas_a);
     let h_cas_b = oracle.record_submitted_payload(&cas_full, &p_cas_b);
-    let expected_etag = base_obj.payload_sha256.clone();
-    let (cas_a, cas_b, cas_read) = tokio::join!(
-        cluster.put_object(
-            &nodes[0],
-            bucket,
-            cas_key,
-            &p_cas_a,
-            PutConditions {
-                if_match_sha256: Some(expected_etag.clone()),
-                ..Default::default()
-            },
-        ),
+    let cas_conditions = PutConditions {
+        if_match_sha256: Some(base_obj.payload_sha256),
+        ..Default::default()
+    };
+    let (mut cas_a, cas_b, cas_read) = tokio::join!(
+        cluster.put_object(&nodes[0], bucket, cas_key, &p_cas_a, cas_conditions.clone()),
         cluster.put_object(
             &nodes[1 % nodes.len()],
             bucket,
             cas_key,
             &p_cas_b,
-            PutConditions {
-                if_match_sha256: Some(expected_etag),
-                ..Default::default()
-            },
+            cas_conditions.clone(),
         ),
         cluster.get_object(&nodes[2 % nodes.len()], bucket, cas_key),
     );
     let cas_winners = usize::from(cas_a.is_ok()) + usize::from(cas_b.is_ok());
     cluster.probes.always(
-        "invariant.concurrent_if_match_single_winner",
-        cas_winners == 1,
+        "invariant.concurrent_if_match_at_most_one_winner",
+        cas_winners <= 1,
         json!({"a": format!("{cas_a:?}"), "b": format!("{cas_b:?}")}),
     );
     if let Ok(ref res) = cas_a {
@@ -1418,12 +1409,55 @@ async fn scenario_erasure_quorum(
     if let Ok(got) = cas_read {
         oracle.check_get_result(&cas_full, &got);
     }
-    if let Ok(res) = cas_a {
-        oracle.record_acked_put(&cas_full, res.generation, res.version_id, h_cas_a);
-    } else if let Ok(res) = cas_b {
-        oracle.record_acked_put(&cas_full, res.generation, res.version_id, h_cas_b);
-    }
     ops += 3;
+
+    // A split vote can leave both attempts without a lock. Each failure here
+    // precedes any object write. With the contenders finished and the cluster
+    // healthy, one serial retry with the original ETag must make progress.
+    if matches!(
+        (&cas_a, &cas_b),
+        (
+            Err(StoreError::LockUnavailable(_)),
+            Err(StoreError::LockUnavailable(_))
+        )
+    ) {
+        cluster.probes.reachable(
+            "ecstore.if_match_retried_after_lock_contention",
+            json!({"key": cas_full}),
+        );
+        cas_a = cluster
+            .put_object(&nodes[0], bucket, cas_key, &p_cas_a, cas_conditions.clone())
+            .await;
+        ops += 1;
+    }
+    cluster.probes.always(
+        "invariant.if_match_one_winner_after_retry",
+        usize::from(cas_a.is_ok()) + usize::from(cas_b.is_ok()) == 1,
+        json!({"a": format!("{cas_a:?}"), "b": format!("{cas_b:?}")}),
+    );
+    let winner = match (cas_a, cas_b) {
+        (Ok(res), Err(_)) => Some((res, h_cas_a, &nodes[1 % nodes.len()], &p_cas_b)),
+        (Err(_), Ok(res)) => Some((res, h_cas_b, &nodes[0], &p_cas_a)),
+        _ => None,
+    };
+    if let Some((res, winner_hash, other_node, other_payload)) = winner {
+        oracle.record_acked_put(&cas_full, res.generation, res.version_id, winner_hash);
+        let stale = cluster
+            .put_object(other_node, bucket, cas_key, other_payload, cas_conditions)
+            .await;
+        cluster.probes.always(
+            "invariant.if_match_rejects_original_etag_after_success",
+            matches!(stale, Err(StoreError::PreconditionFailed)),
+            json!({"result": format!("{stale:?}")}),
+        );
+        match cluster.get_object(other_node, bucket, cas_key).await {
+            Ok(got) => oracle.check_get_result(&cas_full, &got),
+            Err(err) => {
+                oracle.record_violation("if_match_winner_readable", &cas_full, err.to_string())
+            }
+        }
+        ops += 2;
+    }
 
     // Concurrent `PutObject` + `DeleteObject` + `GetObject` on `keys[1]`.
     let race_key = &keys[1];
