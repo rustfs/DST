@@ -14,6 +14,7 @@
 
 //! Simulated RustFS distributed storage engine and DST scenario library.
 
+pub mod bulk_delete;
 pub mod ecstore;
 pub mod enterprise_data;
 pub mod erasure;
@@ -22,6 +23,7 @@ pub mod gaps;
 pub mod governance;
 pub mod lock;
 pub mod oracle;
+pub mod overwrite_recovery;
 pub mod pools;
 pub mod replication;
 pub mod scanner;

@@ -24,6 +24,77 @@ use rustfs_dst_sim::topology::TopologyKind;
 use std::ops::RangeInclusive;
 use std::panic::{UnwindSafe, catch_unwind};
 use std::process::ExitCode;
+use std::str::FromStr;
+
+/// Seed specification accepted by `--seeds`: either a sequential count (`20`),
+/// an inclusive range (`1..=20`), or a half-open range (`1..21`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeedSpec {
+    Count(u64),
+    InclusiveRange(u64, u64),
+}
+
+impl FromStr for SeedSpec {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim();
+        if let Some((start, end)) = trimmed.split_once("..=") {
+            let start = start
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("invalid start seed in range '{raw}'"))?;
+            let end = end
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("invalid end seed in range '{raw}'"))?;
+            if start > end {
+                return Err(format!("invalid empty seed range '{raw}'"));
+            }
+            return Ok(Self::InclusiveRange(start, end));
+        }
+        if let Some((start, end)) = trimmed.split_once("..") {
+            let start = start
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("invalid start seed in range '{raw}'"))?;
+            let end = end
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("invalid end seed in range '{raw}'"))?;
+            if start >= end {
+                return Err(format!("invalid empty seed range '{raw}'"));
+            }
+            return Ok(Self::InclusiveRange(start, end - 1));
+        }
+        trimmed
+            .parse::<u64>()
+            .map(Self::Count)
+            .map_err(|_| format!("invalid --seeds value '{raw}' (expected count or start..=end)"))
+    }
+}
+
+fn resolve_seed_spec(
+    start_seed: Option<u64>,
+    spec: SeedSpec,
+) -> Result<(RangeInclusive<u64>, u64), &'static str> {
+    match spec {
+        SeedSpec::Count(count) => {
+            let range = seed_range(start_seed.unwrap_or(1), count)?;
+            Ok((range, count))
+        }
+        SeedSpec::InclusiveRange(start, end) => {
+            if start_seed.is_some() {
+                return Err("cannot combine --start-seed with an explicit --seeds range");
+            }
+            let span = end
+                .checked_sub(start)
+                .ok_or("seed range start must not exceed end")?;
+            let count = span.checked_add(1).ok_or("seed count exceeds u64::MAX")?;
+            Ok((start..=end, count))
+        }
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -46,12 +117,12 @@ enum Command {
         /// RustFS cluster topology: 1x1, 1x4, 3x1, 4x4, 3x2, or 4x2.
         #[arg(long, default_value = "4x4")]
         topology: TopologyKind,
-        /// Starting seed (inclusive).
-        #[arg(long, default_value_t = 1)]
-        start_seed: u64,
-        /// Number of sequential seeds to execute per scenario.
-        #[arg(long, default_value_t = 20)]
-        seeds: u64,
+        /// Starting seed (inclusive, defaults to 1 when --seeds is a count).
+        #[arg(long)]
+        start_seed: Option<u64>,
+        /// Number of sequential seeds (e.g. `20`) or an explicit range (e.g. `1..=20`).
+        #[arg(long, default_value = "20")]
+        seeds: SeedSpec,
         /// Emit machine-readable JSON summary.
         #[arg(long)]
         json: bool,
@@ -143,6 +214,13 @@ fn parse_scenario_token(token: &str) -> Result<Vec<ScenarioKind>, String> {
             ScenarioKind::S3Tables,
             ScenarioKind::CapacityQuota,
             ScenarioKind::OnDemandMigration,
+        ]),
+        "overwrite-recovery" => Ok(vec![ScenarioKind::OverwriteRecoveryFencing]),
+        "bulk-delete" => Ok(vec![ScenarioKind::BulkDeleteWindowedIoAndCoalescing]),
+        "pr-regressions" => Ok(vec![
+            ScenarioKind::OverwriteRecoveryFencing,
+            ScenarioKind::BulkDeleteWindowedIoAndCoalescing,
+            ScenarioKind::BucketReplication,
         ]),
         single => single.parse::<ScenarioKind>().map(|sc| vec![sc]),
     }
@@ -433,8 +511,8 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let range = match seed_range(start_seed, seeds) {
-                Ok(range) => range,
+            let (range, seeds) = match resolve_seed_spec(start_seed, seeds) {
+                Ok(resolved) => resolved,
                 Err(err) => {
                     eprintln!("error: {err}");
                     return ExitCode::FAILURE;
@@ -743,5 +821,36 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn parses_pr_regression_scenarios_and_seed_ranges() {
+        let parsed =
+            parse_scenarios("overwrite-recovery-fencing,bulk-delete-windowed-io").expect("slugs");
+        assert_eq!(
+            parsed,
+            vec![
+                ScenarioKind::OverwriteRecoveryFencing,
+                ScenarioKind::BulkDeleteWindowedIoAndCoalescing,
+            ]
+        );
+        let group = parse_scenarios("pr-regressions").expect("group");
+        assert_eq!(group.len(), 3);
+
+        let (range, count) = resolve_seed_spec(None, "1..=20".parse().expect("inclusive")).unwrap();
+        assert_eq!(range, 1..=20);
+        assert_eq!(count, 20);
+
+        let (half_open, ho_count) =
+            resolve_seed_spec(None, "5..10".parse().expect("half-open")).unwrap();
+        assert_eq!(half_open, 5..=9);
+        assert_eq!(ho_count, 5);
+
+        let (by_count, cnt) = resolve_seed_spec(Some(10), "4".parse().expect("count")).unwrap();
+        assert_eq!(by_count, 10..=13);
+        assert_eq!(cnt, 4);
+
+        assert!("20..=1".parse::<SeedSpec>().is_err());
+        assert!(resolve_seed_spec(Some(1), "1..=20".parse().unwrap()).is_err());
     }
 }

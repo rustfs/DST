@@ -23,8 +23,8 @@ use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 50);
-    assert_eq!(ScenarioKind::GAPS.len(), 8);
+    assert_eq!(ScenarioKind::ALL.len(), 52);
+    assert_eq!(ScenarioKind::GAPS.len(), 10);
     assert_eq!(ScenarioKind::CORE.len(), 7);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
     assert_eq!(ScenarioKind::SCANNER.len(), 11);
@@ -430,5 +430,95 @@ fn multi_seed_swizzle_clog_enterprise_and_scanner_chaos_hold_all_invariants() {
                 rep.violations
             );
         }
+    }
+}
+
+#[test]
+fn overwrite_recovery_fencing_verifies_all_pr9892_probes_deterministically() {
+    let required = [
+        "overwrite.abort_receipt_recovers_committed_predecessor",
+        "overwrite.unwitnessed_clock_skew_never_destroys_v2",
+        "overwrite.consecutive_failures_never_resurrect_sub_wq_v3",
+        "overwrite.delayed_undo_cannot_clobber_newer_put_or_tags",
+        "overwrite.mixed_version_and_incarnation_fenced",
+        "overwrite.mid_rollback_fence_loss_stops_and_invalidates_cache",
+        "ec2.split_2_2_slowtail_waits_for_fourth_reply",
+        "tagging.versioned_get_preserves_tag_count_after_restart",
+    ];
+    for topo in [TopologyKind::ThreeByTwo, TopologyKind::FourByFour] {
+        for seed in 1..=5u64 {
+            let first = run_scenario(ScenarioKind::OverwriteRecoveryFencing, topo, seed);
+            let second = run_scenario(ScenarioKind::OverwriteRecoveryFencing, topo, seed);
+            assert!(
+                first.passed,
+                "OverwriteRecoveryFencing failed on {topo} seed={seed}: {:?}",
+                first.violations
+            );
+            assert_eq!(
+                first, second,
+                "non-determinism in OverwriteRecoveryFencing ({topo} seed={seed})"
+            );
+            for probe_id in required {
+                let stats = first
+                    .probes
+                    .get(probe_id)
+                    .unwrap_or_else(|| panic!("missing probe {probe_id}"));
+                assert!(stats.pass_count > 0, "{probe_id} was not hit");
+                assert_eq!(stats.fail_count, 0, "{probe_id} had failures");
+            }
+        }
+    }
+}
+
+#[test]
+fn bulk_delete_windowed_io_verifies_all_pr9707_pr9893_pr9892_probes_deterministically() {
+    let required = [
+        "bulk_delete.lazy_windows_release_early_for_overlapping_puts",
+        "bulk_delete.linux_unicode_upper_xldir_split_and_overlaps_grouped",
+        "bulk_delete.hotkey_and_alias_coalescing_dedup_cache_inv",
+        "bulk_delete.per_row_preconditions_and_degraded_worm_access_denied",
+        "bulk_delete.shared_per_set_io_budget_16_reads_32_journals",
+        "bulk_delete.s3c1307_deadline_suspended_null_and_post_restart_inventory",
+    ];
+    for topo in [TopologyKind::FourByFour, TopologyKind::ThreeByTwo] {
+        for seed in 1..=5u64 {
+            let first = run_scenario(ScenarioKind::BulkDeleteWindowedIoAndCoalescing, topo, seed);
+            let second = run_scenario(ScenarioKind::BulkDeleteWindowedIoAndCoalescing, topo, seed);
+            assert!(
+                first.passed,
+                "BulkDeleteWindowedIoAndCoalescing failed on {topo} seed={seed}: {:?}",
+                first.violations
+            );
+            assert_eq!(
+                first, second,
+                "non-determinism in BulkDeleteWindowedIoAndCoalescing ({topo} seed={seed})"
+            );
+            for probe_id in required {
+                let stats = first
+                    .probes
+                    .get(probe_id)
+                    .unwrap_or_else(|| panic!("missing probe {probe_id}"));
+                assert!(stats.pass_count > 0, "{probe_id} was not hit");
+                assert_eq!(stats.fail_count, 0, "{probe_id} had failures");
+            }
+        }
+    }
+}
+
+#[test]
+fn bucket_replication_cancelled_delete_admission_probe_passes() {
+    for topo in [TopologyKind::FourByFour, TopologyKind::ThreeByTwo] {
+        let report = run_scenario(ScenarioKind::BucketReplication, topo, 2026);
+        assert!(
+            report.passed,
+            "BucketReplication failed on {topo}: {:?}",
+            report.violations
+        );
+        let probe = report
+            .probes
+            .get("bucket_replication.cancelled_delete_admission_remains_retryable")
+            .expect("missing cancelled delete admission probe");
+        assert_eq!(probe.pass_count, 1);
+        assert_eq!(probe.fail_count, 0);
     }
 }
