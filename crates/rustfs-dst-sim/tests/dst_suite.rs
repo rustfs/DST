@@ -82,6 +82,7 @@ fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
                     "pool_expansion_gates.rsi_bug18_divergent_rollback_and_absence_delete_bucket",
                     "pool_expansion_gates.rsi_bug19_scanner_leader_hot_reload_rebind",
                     "pool_expansion_gates.rsi_bug21_watchdog_nonblocking_movement_gate",
+                    "pool_expansion_gates.rsi_bug22_delete_recovery_runtime_and_delete_bucket",
                     "pool_expansion_gates.snsd-same-host.equal",
                     "pool_expansion_gates.snsd-new-host.equal",
                     "pool_expansion_gates.snmd-path.equal",
@@ -225,6 +226,61 @@ fn pool_expansion_rsi_bug21_watchdog_nonblocking_movement_gate_is_deterministic(
                         == Some(true)
             }),
             "missing model_trace evidence for RSI bug #21 on seed={seed}"
+        );
+    }
+}
+
+#[test]
+fn pool_expansion_rsi_bug22_delete_recovery_runtime_and_delete_bucket_is_deterministic() {
+    let probe = "pool_expansion_gates.rsi_bug22_delete_recovery_runtime_and_delete_bucket";
+    for seed in [2026u64, 2027, 3412] {
+        let first = run_scenario(
+            ScenarioKind::PoolExpansionGates,
+            TopologyKind::FourByFour,
+            seed,
+        );
+        let second = run_scenario(
+            ScenarioKind::PoolExpansionGates,
+            TopologyKind::FourByFour,
+            seed,
+        );
+        assert!(
+            first.passed,
+            "PoolExpansionGates seed={seed} failed: {:?}",
+            first.violations
+        );
+        assert_eq!(
+            first, second,
+            "non-determinism detected in PoolExpansionGates Bug #22 regression seed={seed}"
+        );
+        assert!(
+            first
+                .probes
+                .get(probe)
+                .is_some_and(|st| st.pass_count > 0 && st.fail_count == 0),
+            "RSI regression probe {probe} not hit cleanly on seed={seed}"
+        );
+        assert!(
+            first.model_trace.iter().any(|ev| {
+                ev.get("rsi_bug").and_then(|v| v.as_u64()) == Some(22)
+                    && ev["bug22a_bucket_not_found_dropped"]["pending_keys"].as_u64() == Some(0)
+                    && ev["bug22a_bucket_not_found_dropped"]["failed_spins"].as_u64() == Some(0)
+                    && ev["bug22b_remote_peer_return_wakeup"]["woken_on_affected_set"].as_u64()
+                        == Some(1)
+                    && ev["bug22b_remote_peer_return_wakeup"]["wake_latency_ms"].as_u64() == Some(0)
+                    && ev["bug22c_delete_bucket_recovery_settlement"]["immediate_delete_http_status"]
+                        .as_u64()
+                        == Some(200)
+                    && ev["bug22c_delete_bucket_recovery_settlement"]
+                        ["raw_residue_preserved_http_status"]
+                        .as_u64()
+                        == Some(409)
+                    && ev["bug22d_multi_receipt_adopt_commit"]
+                        ["witness_only_conflict_classified_without_loop"]
+                        .as_bool()
+                        == Some(true)
+            }),
+            "missing model_trace evidence for RSI bug #22 on seed={seed}"
         );
     }
 }

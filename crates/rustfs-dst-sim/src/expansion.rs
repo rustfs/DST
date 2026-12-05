@@ -28,8 +28,10 @@
 //! - Rebalance and hardened decommission with post-quorum source version re-verification.
 
 use crate::ecstore::{
-    ClusterMedia, ClusterSimConfig, DeleteBucketOutcome, DeleteRecoveryOutcome, GetResult,
-    PutConditions, RollbackBackupMeta, SimCluster, StoreError, XlMeta,
+    AdoptCommitSelectionMode, ClusterMedia, ClusterSimConfig, DeleteBucketOutcome, DeleteReceipt,
+    DeleteReceiptKind, DeleteRecoveryOutcome, DeleteRecoveryRuntime, DeleteRecoveryRuntimeMode,
+    DeleteRecoveryStepResult, ErasureSetId, GetResult, PutConditions, RollbackBackupMeta,
+    SimCluster, StoreError, XlMeta,
 };
 use crate::erasure::sha256_hex;
 use crate::topology::{TopologySpec, default_parity_count};
@@ -80,7 +82,7 @@ const PAIR_STEPS: [&str; 7] = [
     "cold_decommission",
 ];
 
-const FIXED_STEPS: [&str; 21] = [
+const FIXED_STEPS: [&str; 22] = [
     "startup_matrix",
     "rejection_matrix",
     "direct_and_file_staged_hot_expand",
@@ -102,6 +104,7 @@ const FIXED_STEPS: [&str; 21] = [
     "rsi_bug18_divergent_rollback_and_absence_delete_bucket",
     "rsi_bug19_scanner_leader_hot_reload_rebind",
     "rsi_bug21_watchdog_nonblocking_movement_gate",
+    "rsi_bug22_delete_recovery_runtime_and_delete_bucket",
 ];
 
 /// Durable-state and network fingerprints from pools the scenario actually runs.
@@ -6748,6 +6751,587 @@ async fn rsi_bug21_watchdog_nonblocking_movement_gate(
     Ok(())
 }
 
+/// Bug #22 regression (`rustfs/rustfs#9942` commit `04a97e686`):
+/// - **22A**: Stale `delete_recovery_runtime` hints for deleted/retired buckets are dropped on
+///   `BucketNotFound` with zero leaked `pending_keys` / zero `failed` spin (while transient
+///   `MissingQuorum` partitions never falsely drop live bucket hints).
+/// - **22B**: Returning partitioned remote peers immediately wake `MissingQuorum` waiters on
+///   the affected erasure set (without waking unrelated sets) instead of waiting for local-only
+///   30s inventory refresh or exponential backoff.
+/// - **22C**: Ordinary `DeleteBucket` immediately after a network partition heals and objects
+///   were quorum-deleted non-destructively settles pending delete-recovery receipts & stale
+///   copies before failing with `409 BucketNotEmpty` (`orphan_directory`), while preserving raw
+///   metadata-less residue untouched.
+/// - **22D**: Multi-receipt `AdoptCommit` selects a per-copy matching receipt authority (with
+///   zero `OutdatedXLMeta` loops) and classifies witness-only / unadoptable null conflicts
+///   cleanly while leaving conflicting live null copies intact.
+async fn rsi_bug22_delete_recovery_runtime_and_delete_bucket(
+    seed: u64,
+    checks: &mut Checks<'_>,
+    log: &FingerprintLog,
+) -> Result<(), GateError> {
+    let p0 = spec(0, 4, 4, None, None);
+    let p1 = spec(1, 4, 4, None, None);
+    let mut cluster = Deployment::start(initial(p0), seed ^ 0xB022, log.clone()).await?;
+    let target = append(&cluster.config, p1);
+    cluster.hot_expand_direct(target, Commit::Normal).await?;
+
+    let set0_id = ErasureSetId {
+        pool_idx: 0,
+        set_idx: 0,
+    };
+    let set1_id = ErasureSetId {
+        pool_idx: 1,
+        set_idx: 0,
+    };
+    let set0 = &cluster.pools[&0].sets[0];
+    let set1 = &cluster.pools[&1].sets[0];
+
+    // --- Part 22C + 22A: Immediate DeleteBucket after partition-healed quorum delete,
+    //     followed by stale hint drop on BucketNotFound ---
+    let bkt_healed = "bug22c-healed-bkt";
+    set0.put_object("n1", bkt_healed, "k1", b"22c-v1", PutConditions::default())
+        .await?;
+    let k2_v1 = set0
+        .put_object(
+            "n1",
+            bkt_healed,
+            "k2",
+            b"22c-k2-v1",
+            PutConditions::default(),
+        )
+        .await?;
+    let k2_v2 = set0
+        .put_object(
+            "n1",
+            bkt_healed,
+            "k2",
+            b"22c-k2-v2",
+            PutConditions::default(),
+        )
+        .await?;
+    let pure_rb = RollbackBackupMeta {
+        bucket: bkt_healed.to_string(),
+        key: "k2".to_string(),
+        old_data_dir: k2_v1.version_id.clone(),
+        old_generation: k2_v1.generation,
+        new_data_dir: k2_v2.version_id.clone(),
+        new_generation: k2_v2.generation,
+        is_pure_write_rollback: true,
+    };
+    set0.write_rollback_backup("n4", 0, bkt_healed, "k2", "rb-22c", &pure_rb)
+        .await?;
+
+    set0.network.isolate_node("n4");
+    let d1 = set0
+        .delete_object_unversioned_absence_with_receipt("n1", bkt_healed, "k1")
+        .await?;
+    let d2 = set0
+        .delete_object_unversioned_absence_with_receipt("n1", bkt_healed, "k2")
+        .await?;
+    require(
+        d1.pending_recovery
+            && d2.pending_recovery
+            && d1.acked_drives == 12
+            && d2.acked_drives == 12,
+        format!("Bug #22C partitioned quorum delete state mismatch: d1={d1:?} d2={d2:?}"),
+    )?;
+
+    let mut rt_22a = DeleteRecoveryRuntime::new(DeleteRecoveryRuntimeMode::Fixed);
+    rt_22a.enqueue_hint(set0_id, bkt_healed, "k1", d1.receipt.delete_generation, 0);
+    rt_22a.enqueue_hint(set0_id, bkt_healed, "k2", d2.receipt.delete_generation, 0);
+    rt_22a.enqueue_hint(set0_id, "bug22a-retired-bucket", "stale", 7, 0);
+
+    // Heal partition and IMMEDIATELY run ordinary DeleteBucket (before background recovery runs).
+    set0.network.heal_all();
+    require(
+        matches!(
+            set0.delete_bucket("n1", bkt_healed).await?,
+            DeleteBucketOutcome::BucketNotEmpty { .. }
+        ),
+        "Bug #22C pre-fix naive delete_bucket did not hit BucketNotEmpty on pending recovery residue",
+    )?;
+    let settled_del = set0
+        .delete_bucket_with_recovery_settlement("n1", bkt_healed)
+        .await?;
+    require(
+        settled_del.http_status == 200
+            && settled_del.outcome == DeleteBucketOutcome::Deleted
+            && settled_del.settled_keys == 2
+            && settled_del.settled_stale_copies == 8
+            && settled_del.cleaned_receipts == 24
+            && settled_del.preserved_raw_residue.is_empty(),
+        format!("Bug #22C immediate DeleteBucket settlement wrong: {settled_del:?}"),
+    )?;
+
+    // Bug #22A: Stale hints for deleted & retired buckets are dropped cleanly on BucketNotFound.
+    let drop_res = rt_22a.poll_due(set0_id, set0, "n1", 0).await;
+    let m_22a = rt_22a.metrics();
+    require(
+        drop_res.len() == 3
+            && drop_res
+                .iter()
+                .all(|r| matches!(r, DeleteRecoveryStepResult::DroppedBucketNotFound { .. }))
+            && m_22a.pending_keys == 0
+            && m_22a.dropped_bucket_not_found == 3
+            && m_22a.failed_spins == 0,
+        format!("Bug #22A failed to drop BucketNotFound hints cleanly: {drop_res:?}, {m_22a:?}"),
+    )?;
+    for tick in 1..=6u64 {
+        require(
+            rt_22a
+                .poll_due(set0_id, set0, "n1", tick * 5_000)
+                .await
+                .is_empty(),
+            "Bug #22A dropped hints resurfaced on subsequent ticks",
+        )?;
+    }
+
+    // Bug #22A negative control: legacy runtime leaks pending_keys and spins failed_spins.
+    let mut legacy_22a = DeleteRecoveryRuntime::new(DeleteRecoveryRuntimeMode::LegacyPreBug22);
+    legacy_22a.enqueue_hint(set0_id, bkt_healed, "k1", d1.receipt.delete_generation, 0);
+    legacy_22a.enqueue_hint(set0_id, "bug22a-retired-bucket", "stale", 7, 0);
+    for t in [0u64, 1_000, 3_000, 7_000, 15_000] {
+        let _ = legacy_22a.poll_due(set0_id, set0, "n1", t).await;
+    }
+    let lm_22a = legacy_22a.metrics();
+    require(
+        lm_22a.pending_keys == 2
+            && lm_22a.dropped_bucket_not_found == 0
+            && lm_22a.failed_spins >= 8,
+        format!("Bug #22A legacy negative control did not reproduce pending_keys leak: {lm_22a:?}"),
+    )?;
+
+    // Bug #22C raw metadata-less residue guard: settle quorum-deleted key while preserving raw
+    // metadata-less directory & top-level file untouched and returning 409 BucketNotEmpty.
+    let bkt_raw = "bug22c-raw-residue";
+    set0.put_object(
+        "n1",
+        bkt_raw,
+        "settled-ok",
+        b"ephemeral",
+        PutConditions::default(),
+    )
+    .await?;
+    set0.network.isolate_node("n4");
+    set0.delete_object_unversioned_absence_with_receipt("n1", bkt_raw, "settled-ok")
+        .await?;
+    set0.network.heal_all();
+
+    let raw_dir_bytes = Bytes::from_static(b"raw-metadata-less-dir-data");
+    let raw_file_bytes = Bytes::from_static(b"raw-top-level-file-data");
+    set0.nodes["n2"].disks[0]
+        .create_dir_all(&format!("{bkt_raw}/raw-orphan-dir"))
+        .await
+        .map_err(|_| GateError::Persistence)?;
+    write_durable(
+        &set0.nodes["n2"].disks[0],
+        &format!("{bkt_raw}/raw-orphan-dir/raw.bin"),
+        raw_dir_bytes.clone(),
+    )
+    .await?;
+    crate::ecstore::fsync_dir_chain(
+        &set0.nodes["n2"].disks[0],
+        &format!("{bkt_raw}/raw-orphan-dir"),
+    )
+    .await
+    .map_err(|_| GateError::Persistence)?;
+    write_durable(
+        &set0.nodes["n3"].disks[1],
+        &format!("{bkt_raw}/raw-top.dat"),
+        raw_file_bytes.clone(),
+    )
+    .await?;
+    crate::ecstore::fsync_dir_chain(&set0.nodes["n3"].disks[1], bkt_raw)
+        .await
+        .map_err(|_| GateError::Persistence)?;
+
+    let raw_res = set0
+        .delete_bucket_with_recovery_settlement("n1", bkt_raw)
+        .await?;
+    require(
+        raw_res.http_status == 409
+            && matches!(raw_res.outcome, DeleteBucketOutcome::BucketNotEmpty { .. })
+            && raw_res.settled_keys == 1
+            && raw_res.preserved_raw_residue
+                == vec!["raw-orphan-dir".to_string(), "raw-top.dat".to_string()],
+        format!("Bug #22C raw residue guard failed: {raw_res:?}"),
+    )?;
+    require(
+        set0.nodes["n2"].disks[0]
+            .read_file(&format!("{bkt_raw}/raw-orphan-dir/raw.bin"))
+            .await
+            .map_err(|_| GateError::Persistence)?
+            == raw_dir_bytes
+            && set0.nodes["n3"].disks[1]
+                .read_file(&format!("{bkt_raw}/raw-top.dat"))
+                .await
+                .map_err(|_| GateError::Persistence)?
+                == raw_file_bytes,
+        "Bug #22C raw metadata-less residue was mutated during DeleteBucket settlement",
+    )?;
+
+    // --- Part 22B: Returning partitioned remote peer immediately wakes MissingQuorum waiters ---
+    let bkt_wake = "bug22b-wake-bkt";
+    set0.put_object("n1", bkt_wake, "obj", b"22b-data", PutConditions::default())
+        .await?;
+    set0.network.isolate_node("n4");
+    let wake_del = set0
+        .delete_object_unversioned_absence_with_receipt("n1", bkt_wake, "obj")
+        .await?;
+    set0.network.isolate_node("n3");
+
+    set1.put_object(
+        "n1",
+        "bug22b-other-set",
+        "obj",
+        b"other-set-data",
+        PutConditions::default(),
+    )
+    .await?;
+    set1.network.isolate_node("n3");
+    set1.network.isolate_node("n4");
+
+    let mut rt_22b = DeleteRecoveryRuntime::new(DeleteRecoveryRuntimeMode::Fixed);
+    rt_22b.enqueue_hint(
+        set0_id,
+        bkt_wake,
+        "obj",
+        wake_del.receipt.delete_generation,
+        0,
+    );
+    rt_22b.enqueue_hint(set1_id, "bug22b-other-set", "obj", 2, 0);
+
+    for t in [0u64, 1_000, 3_000, 7_000, 15_000] {
+        let _ = rt_22b.poll_due(set0_id, set0, "n1", t).await;
+        let _ = rt_22b.poll_due(set1_id, set1, "n1", t).await;
+    }
+    let set0_parked = rt_22b.pending_for_set(set0_id);
+    let set1_parked = rt_22b.pending_for_set(set1_id);
+    require(
+        set0_parked.len() == 1
+            && set0_parked[0].waiting_missing_quorum
+            && set0_parked[0].next_retry_at_ms == 31_000
+            && set1_parked.len() == 1
+            && set1_parked[0].waiting_missing_quorum
+            && set1_parked[0].next_retry_at_ms == 31_000,
+        format!(
+            "Bug #22B MissingQuorum backoff setup wrong: s0={set0_parked:?} s1={set1_parked:?}"
+        ),
+    )?;
+
+    // Remote peers return on Pool 0 Set 0 at t=15_250ms (15.75s before backoff / 30s local refresh).
+    let t_return = 15_250u64;
+    set0.network.heal_all();
+    let woken = rt_22b.on_remote_peer_returned(set0_id, "n4", t_return);
+    require(
+        woken == 1 && rt_22b.pending_for_set(set1_id)[0].next_retry_at_ms == 31_000,
+        format!("Bug #22B remote peer wakeup scoping wrong: woken={woken}"),
+    )?;
+    let wake_step = rt_22b.poll_due(set0_id, set0, "n1", t_return).await;
+    require(
+        wake_step
+            == vec![DeleteRecoveryStepResult::Settled {
+                bucket: bkt_wake.to_string(),
+                key: "obj".to_string(),
+            }]
+            && rt_22b.pending_for_set(set0_id).is_empty()
+            && rt_22b.metrics().remote_peer_wakeups == 1
+            && set0.delete_bucket("n1", bkt_wake).await? == DeleteBucketOutcome::Deleted,
+        format!("Bug #22B prompt wakeup settlement failed: {wake_step:?}"),
+    )?;
+
+    // Bug #22B negative control: legacy runtime ignores remote peer return and stays stalled.
+    let neg_wake_cluster = SimCluster::new(set0.topology, seed ^ 0x22B1);
+    neg_wake_cluster
+        .put_object("n1", bkt_wake, "obj", b"22b-neg", PutConditions::default())
+        .await?;
+    neg_wake_cluster.network.isolate_node("n4");
+    let neg_wake_del = neg_wake_cluster
+        .delete_object_unversioned_absence_with_receipt("n1", bkt_wake, "obj")
+        .await?;
+    neg_wake_cluster.network.isolate_node("n3");
+    let mut legacy_22b = DeleteRecoveryRuntime::new(DeleteRecoveryRuntimeMode::LegacyPreBug22);
+    legacy_22b.enqueue_hint(
+        set0_id,
+        bkt_wake,
+        "obj",
+        neg_wake_del.receipt.delete_generation,
+        0,
+    );
+    for t in [0u64, 1_000, 3_000, 7_000, 15_000] {
+        let _ = legacy_22b
+            .poll_due(set0_id, &neg_wake_cluster, "n1", t)
+            .await;
+    }
+    neg_wake_cluster.network.heal_all();
+    require(
+        legacy_22b.on_remote_peer_returned(set0_id, "n4", t_return) == 0
+            && legacy_22b
+                .poll_due(set0_id, &neg_wake_cluster, "n1", 29_000)
+                .await
+                .is_empty()
+            && legacy_22b.pending_count() == 1,
+        "Bug #22B legacy negative control unexpectedly woke before backoff / 30s local refresh",
+    )?;
+
+    // --- Part 22D: Multi-receipt per-copy authority selection & witness-only null conflict ---
+    set1.network.heal_all();
+    let bkt_multi = "bug22d-multi-receipt";
+    let key_multi = "divergent-copies";
+    let mv1 = set1
+        .put_object("n1", bkt_multi, key_multi, b"mv1", PutConditions::default())
+        .await?;
+    set1.set_drive_offline("n4", 0, true);
+    let mv2 = set1
+        .put_object("n1", bkt_multi, key_multi, b"mv2", PutConditions::default())
+        .await?;
+    set1.set_drive_offline("n4", 1, true);
+    let multi_del_gen = set1
+        .delete_object_unversioned_absence("n1", bkt_multi, key_multi)
+        .await?;
+    require(
+        multi_del_gen == 3,
+        format!("Bug #22D expected multi_del_gen=3, got {multi_del_gen}"),
+    )?;
+    set1.set_drive_offline("n4", 0, false);
+    set1.set_drive_offline("n4", 1, false);
+
+    let rcpt_n1 = DeleteReceipt {
+        receipt_id: "rcpt-01-v1".to_string(),
+        authority_peer: "n1".to_string(),
+        bucket: bkt_multi.to_string(),
+        key: key_multi.to_string(),
+        delete_generation: 2,
+        target_version_id: Some(mv1.version_id.clone()),
+        kind: DeleteReceiptKind::CommitAuthority,
+    };
+    let rcpt_n2 = DeleteReceipt {
+        receipt_id: "rcpt-02-v2".to_string(),
+        authority_peer: "n2".to_string(),
+        bucket: bkt_multi.to_string(),
+        key: key_multi.to_string(),
+        delete_generation: 3,
+        target_version_id: Some(mv2.version_id.clone()),
+        kind: DeleteReceiptKind::CommitAuthority,
+    };
+    for drive_idx in 0..4 {
+        set1.plant_delete_receipt("n1", drive_idx, bkt_multi, key_multi, &rcpt_n1)
+            .await?;
+        set1.plant_delete_receipt("n2", drive_idx, bkt_multi, key_multi, &rcpt_n2)
+            .await?;
+        set1.plant_delete_receipt("n3", drive_idx, bkt_multi, key_multi, &rcpt_n2)
+            .await?;
+    }
+
+    let adopted = set1
+        .recover_unversioned_delete_multi_receipt(
+            "n1",
+            bkt_multi,
+            key_multi,
+            None,
+            AdoptCommitSelectionMode::PerCopyMatchingAuthority,
+        )
+        .await?;
+    require(
+        adopted
+            == DeleteRecoveryOutcome::MultiReceiptAdoptedAndSettled {
+                superseded_drives_adopted: 2,
+                rollback_backups_settled: 1,
+                receipts_cleaned: 12,
+                selected_authorities: vec![
+                    (12, "n1".to_string(), "rcpt-01-v1".to_string()),
+                    (13, "n2".to_string(), "rcpt-02-v2".to_string()),
+                ],
+            }
+            && set1.delete_bucket("n1", bkt_multi).await? == DeleteBucketOutcome::Deleted,
+        format!("Bug #22D per-copy multi-receipt authority selection failed: {adopted:?}"),
+    )?;
+
+    // Bug #22D negative control A: legacy single-receipt selection hits OutdatedXLMeta.
+    let neg_multi = SimCluster::new(set1.topology, seed ^ 0x22D1);
+    let nmv1 = neg_multi
+        .put_object("n1", bkt_multi, key_multi, b"mv1", PutConditions::default())
+        .await?;
+    neg_multi.set_drive_offline("n4", 0, true);
+    let nmv2 = neg_multi
+        .put_object("n1", bkt_multi, key_multi, b"mv2", PutConditions::default())
+        .await?;
+    neg_multi.set_drive_offline("n4", 1, true);
+    neg_multi
+        .delete_object_unversioned_absence("n1", bkt_multi, key_multi)
+        .await?;
+    neg_multi.set_drive_offline("n4", 0, false);
+    neg_multi.set_drive_offline("n4", 1, false);
+    let neg_r1 = DeleteReceipt {
+        target_version_id: Some(nmv1.version_id),
+        ..rcpt_n1
+    };
+    let neg_r2 = DeleteReceipt {
+        target_version_id: Some(nmv2.version_id),
+        ..rcpt_n2
+    };
+    for drive_idx in 0..4 {
+        neg_multi
+            .plant_delete_receipt("n1", drive_idx, bkt_multi, key_multi, &neg_r1)
+            .await?;
+        neg_multi
+            .plant_delete_receipt("n2", drive_idx, bkt_multi, key_multi, &neg_r2)
+            .await?;
+        neg_multi
+            .plant_delete_receipt("n3", drive_idx, bkt_multi, key_multi, &neg_r2)
+            .await?;
+    }
+    require(
+        matches!(
+            neg_multi
+                .recover_unversioned_delete_multi_receipt(
+                    "n1",
+                    bkt_multi,
+                    key_multi,
+                    None,
+                    AdoptCommitSelectionMode::LegacySingleReceipt,
+                )
+                .await,
+            Err(StoreError::OutdatedXLMeta {
+                drive_slot: 13,
+                local_generation: 2,
+                receipt_delete_generation: 2,
+                receipt_kind: DeleteReceiptKind::CommitAuthority,
+            })
+        ),
+        "Bug #22D legacy single-receipt negative control did not hit OutdatedXLMeta",
+    )?;
+
+    // Bug #22D witness-only / unadoptable null conflict classification (vs OutdatedXLMeta loop).
+    let bkt_witness = "bug22d-witness-conflict";
+    let key_witness = "live-null";
+    let wv1 = set1
+        .put_object(
+            "n1",
+            bkt_witness,
+            key_witness,
+            b"preserve-me",
+            PutConditions::default(),
+        )
+        .await?;
+    set1.set_drive_offline("n4", 0, true);
+    set1.delete_object_unversioned_absence("n1", bkt_witness, key_witness)
+        .await?;
+    set1.set_drive_offline("n4", 0, false);
+    let witness_rcpt = DeleteReceipt {
+        receipt_id: "witness-01-n1".to_string(),
+        authority_peer: "n1".to_string(),
+        bucket: bkt_witness.to_string(),
+        key: key_witness.to_string(),
+        delete_generation: 2,
+        target_version_id: Some(wv1.version_id.clone()),
+        kind: DeleteReceiptKind::WitnessOnly,
+    };
+    for node in ["n1", "n2", "n3"] {
+        for drive_idx in 0..4 {
+            set1.plant_delete_receipt(node, drive_idx, bkt_witness, key_witness, &witness_rcpt)
+                .await?;
+        }
+    }
+
+    let mut rt_22d = DeleteRecoveryRuntime::new(DeleteRecoveryRuntimeMode::Fixed);
+    rt_22d.enqueue_hint(set1_id, bkt_witness, key_witness, 2, 0);
+    let witness_step = rt_22d.poll_due(set1_id, set1, "n1", 0).await;
+    let m_22d = rt_22d.metrics();
+    require(
+        witness_step
+            == vec![DeleteRecoveryStepResult::ParkedUnadoptableConflict {
+                bucket: bkt_witness.to_string(),
+                key: key_witness.to_string(),
+                outcome: DeleteRecoveryOutcome::UnadoptableNullConflict {
+                    drive_slot: 12,
+                    copy_generation: 1,
+                    copy_version_id: wv1.version_id.clone(),
+                    witness_only_receipts: 1,
+                    outdated_xl_meta_retries: 0,
+                },
+            }]
+            && m_22d.pending_keys == 0
+            && m_22d.unadoptable_conflicts_parked == 1
+            && m_22d.outdated_xl_meta_errors == 0
+            && m_22d.failed_spins == 0
+            && set1.nodes["n4"].disks[0]
+                .read_file(&format!("{bkt_witness}/{key_witness}/xl.meta"))
+                .await
+                .is_ok(),
+        format!(
+            "Bug #22D witness-only conflict classification failed: {witness_step:?}, {m_22d:?}"
+        ),
+    )?;
+
+    let mut legacy_22d = DeleteRecoveryRuntime::new(DeleteRecoveryRuntimeMode::LegacyPreBug22);
+    legacy_22d.enqueue_hint(set1_id, bkt_witness, key_witness, 2, 0);
+    for t in [0u64, 1_000, 3_000, 7_000] {
+        let _ = legacy_22d.poll_due(set1_id, set1, "n1", t).await;
+    }
+    let lm_22d = legacy_22d.metrics();
+    require(
+        lm_22d.pending_keys == 1
+            && lm_22d.unadoptable_conflicts_parked == 0
+            && lm_22d.outdated_xl_meta_errors == 4
+            && lm_22d.failed_spins == 4,
+        format!("Bug #22D legacy witness-only OutdatedXLMeta loop control failed: {lm_22d:?}"),
+    )?;
+
+    // Full cluster restart durability verification: deleted bucket stays deleted and raw
+    // metadata-less residue remains durably intact.
+    let reopened = cluster.restart()?;
+    require(
+        !reopened.pools[&0].sets[0]
+            .bucket_exists("n1", bkt_healed)
+            .await?
+            && reopened.pools[&0].sets[0].nodes["n2"].disks[0]
+                .read_file(&format!("{bkt_raw}/raw-orphan-dir/raw.bin"))
+                .await
+                .map_err(|_| GateError::Persistence)?
+                == raw_dir_bytes
+            && reopened.pools[&0].sets[0].nodes["n3"].disks[1]
+                .read_file(&format!("{bkt_raw}/raw-top.dat"))
+                .await
+                .map_err(|_| GateError::Persistence)?
+                == raw_file_bytes,
+        "Bug #22 post-restart durability verification failed",
+    )?;
+
+    checks.evidence(json!({
+        "rsi_bug": 22,
+        "bug22a_bucket_not_found_dropped": {
+            "dropped_hints": 3,
+            "pending_keys": 0,
+            "failed_spins": 0,
+            "legacy_leaked_pending_keys": lm_22a.pending_keys,
+        },
+        "bug22b_remote_peer_return_wakeup": {
+            "woken_on_affected_set": woken,
+            "wake_latency_ms": 0,
+            "unrelated_set_untouched": true,
+            "legacy_stalled_until_backoff": true,
+        },
+        "bug22c_delete_bucket_recovery_settlement": {
+            "immediate_delete_http_status": 200,
+            "settled_keys": 2,
+            "settled_stale_copies": 8,
+            "cleaned_receipts": 24,
+            "raw_residue_preserved_http_status": 409,
+        },
+        "bug22d_multi_receipt_adopt_commit": {
+            "per_copy_authorities_selected": [
+                {"slot": 12, "peer": "n1", "receipt_id": "rcpt-01-v1"},
+                {"slot": 13, "peer": "n2", "receipt_id": "rcpt-02-v2"},
+            ],
+            "witness_only_conflict_classified_without_loop": true,
+            "legacy_outdated_xl_meta_loop_count": lm_22d.outdated_xl_meta_errors,
+        },
+    }));
+    Ok(())
+}
+
 pub(crate) async fn run(
     seed: u64,
     probes: &ProbeRegistry,
@@ -6815,6 +7399,11 @@ pub(crate) async fn run(
     checks.step("rsi_bug19_scanner_leader_hot_reload_rebind", result);
     let result = rsi_bug21_watchdog_nonblocking_movement_gate(seed, &mut checks, &log).await;
     checks.step("rsi_bug21_watchdog_nonblocking_movement_gate", result);
+    let result = rsi_bug22_delete_recovery_runtime_and_delete_bucket(seed, &mut checks, &log).await;
+    checks.step(
+        "rsi_bug22_delete_recovery_runtime_and_delete_bucket",
+        result,
+    );
 
     let snsd_path = path_spec(0, 10, 0, 1, None, None);
     let snsd_url = spec(0, 1, 1, None, None);
@@ -7107,5 +7696,24 @@ mod tests {
             .expect("legacy writer join")
             .expect("legacy writer ok");
         starved_reader.await.expect("starved reader unblocked");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rsi_bug22_full_gate_step_passes_deterministically() {
+        let probes = ProbeRegistry::new();
+        let mut trace = Vec::new();
+        let log = FingerprintLog::default();
+        let mut checks = Checks {
+            probes: &probes,
+            trace: &mut trace,
+            operations: 0,
+        };
+        rsi_bug22_delete_recovery_runtime_and_delete_bucket(2026, &mut checks, &log)
+            .await
+            .expect("Bug #22 gate step must succeed");
+        assert!(
+            trace.iter().any(|entry| entry.contains("\"rsi_bug\":22")),
+            "expected Bug #22 evidence in trace"
+        );
     }
 }
