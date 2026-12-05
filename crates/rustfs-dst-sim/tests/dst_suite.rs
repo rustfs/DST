@@ -47,12 +47,60 @@ fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
                 assert!(
                     report.model_trace.iter().any(|event| {
                         event
-                            .get("admission_policy_commit")
+                            .get("admission_policy")
                             .and_then(|value| value.as_str())
-                            == Some("7aac2a2c5b7c882e68c1ce017d8256be2feea27f")
+                            == Some("uniform-stripe-width-and-ec-parity")
+                            && event.get("hot_execution").and_then(|value| value.as_str())
+                                == Some("direct-api-and-file-staged")
+                            && event
+                                .get("supports_1x1_expansion")
+                                .and_then(|value| value.as_bool())
+                                == Some(true)
+                            && event
+                                .get("rejects_mixed_stripe_width")
+                                .and_then(|value| value.as_bool())
+                                == Some(true)
                     }),
-                    "pool expansion evidence missing admission_policy_commit"
+                    "pool expansion evidence missing authoritative uniform-W/M admission policy metadata"
                 );
+                for must_probe in [
+                    "pool_expansion_gates.startup_matrix",
+                    "pool_expansion_gates.rejection_matrix",
+                    "pool_expansion_gates.direct_and_file_staged_hot_expand",
+                    "pool_expansion_gates.persist_failure",
+                    "pool_expansion_gates.crash_partial_commit_and_retry",
+                    "pool_expansion_gates.generation_fencing",
+                    "pool_expansion_gates.zero_conflicting_generation_writes",
+                    "pool_expansion_gates.inherited_parity",
+                    "pool_expansion_gates.identical_volumes_config_drift",
+                    "pool_expansion_gates.rolling_and_full_restart",
+                    "pool_expansion_gates.rebalance_safety",
+                    "pool_expansion_gates.decommission_safety",
+                    "pool_expansion_gates.rsi_bug15_superseded_null_delete_recovery",
+                    "pool_expansion_gates.rsi_bug16_heterogeneous_three_pool_w16",
+                    "pool_expansion_gates.rsi_bug17_standby_format_init_retryable_preflight",
+                    "pool_expansion_gates.rsi_bug18_divergent_rollback_and_absence_delete_bucket",
+                    "pool_expansion_gates.rsi_bug19_scanner_leader_hot_reload_rebind",
+                    "pool_expansion_gates.rsi_bug21_watchdog_nonblocking_movement_gate",
+                    "pool_expansion_gates.rsi_bug22_delete_recovery_runtime_and_delete_bucket",
+                    "pool_expansion_gates.snsd-same-host.equal",
+                    "pool_expansion_gates.snsd-new-host.equal",
+                    "pool_expansion_gates.snmd-path.equal",
+                    "pool_expansion_gates.snmd-url.equal",
+                    "pool_expansion_gates.snmd-to-2x2.equal",
+                    "pool_expansion_gates.3x2.equal",
+                    "pool_expansion_gates.4x2.equal",
+                    "pool_expansion_gates.4x4-to-4x8.equal",
+                    "pool_expansion_gates.multiple-sets.equal",
+                ] {
+                    assert!(
+                        report
+                            .probes
+                            .get(must_probe)
+                            .is_some_and(|st| st.pass_count > 0 && st.fail_count == 0),
+                        "pool expansion required probe {must_probe} was not hit cleanly"
+                    );
+                }
                 assert!(
                     report.model_trace.iter().any(|event| {
                         event.get("pool_fingerprint").is_some()
@@ -78,6 +126,162 @@ fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn pool_expansion_rsi_regressions_bug15_through_bug19_are_deterministic() {
+    let rsi_probes = [
+        "pool_expansion_gates.rsi_bug15_superseded_null_delete_recovery",
+        "pool_expansion_gates.rsi_bug16_heterogeneous_three_pool_w16",
+        "pool_expansion_gates.rsi_bug17_standby_format_init_retryable_preflight",
+        "pool_expansion_gates.rsi_bug18_divergent_rollback_and_absence_delete_bucket",
+        "pool_expansion_gates.rsi_bug19_scanner_leader_hot_reload_rebind",
+    ];
+    for seed in [2026u64, 2027, 3412] {
+        let first = run_scenario(
+            ScenarioKind::PoolExpansionGates,
+            TopologyKind::FourByFour,
+            seed,
+        );
+        let second = run_scenario(
+            ScenarioKind::PoolExpansionGates,
+            TopologyKind::FourByFour,
+            seed,
+        );
+        assert!(
+            first.passed,
+            "PoolExpansionGates seed={seed} failed: {:?}",
+            first.violations
+        );
+        assert_eq!(
+            first, second,
+            "non-determinism detected in PoolExpansionGates RSI regressions seed={seed}"
+        );
+        for probe in rsi_probes {
+            assert!(
+                first
+                    .probes
+                    .get(probe)
+                    .is_some_and(|st| st.pass_count > 0 && st.fail_count == 0),
+                "RSI regression probe {probe} not hit cleanly on seed={seed}"
+            );
+        }
+        for bug_num in 15u64..=19 {
+            assert!(
+                first
+                    .model_trace
+                    .iter()
+                    .any(|ev| ev.get("rsi_bug").and_then(|v| v.as_u64()) == Some(bug_num)),
+                "missing model_trace evidence for RSI bug #{bug_num} on seed={seed}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pool_expansion_rsi_bug21_watchdog_nonblocking_movement_gate_is_deterministic() {
+    let probe = "pool_expansion_gates.rsi_bug21_watchdog_nonblocking_movement_gate";
+    for seed in [2026u64, 2027, 3412] {
+        let first = run_scenario(
+            ScenarioKind::PoolExpansionGates,
+            TopologyKind::FourByFour,
+            seed,
+        );
+        let second = run_scenario(
+            ScenarioKind::PoolExpansionGates,
+            TopologyKind::FourByFour,
+            seed,
+        );
+        assert!(
+            first.passed,
+            "PoolExpansionGates seed={seed} failed: {:?}",
+            first.violations
+        );
+        assert_eq!(
+            first, second,
+            "non-determinism detected in PoolExpansionGates Bug #21 regression seed={seed}"
+        );
+        assert!(
+            first
+                .probes
+                .get(probe)
+                .is_some_and(|st| st.pass_count > 0 && st.fail_count == 0),
+            "RSI regression probe {probe} not hit cleanly on seed={seed}"
+        );
+        assert!(
+            first.model_trace.iter().any(|ev| {
+                ev.get("rsi_bug").and_then(|v| v.as_u64()) == Some(21)
+                    && ev
+                        .get("idle_busy_noop_without_starvation")
+                        .and_then(|v| v.as_bool())
+                        == Some(true)
+                    && ev
+                        .get("active_decommission_retryable_deferral")
+                        .and_then(|v| v.as_bool())
+                        == Some(true)
+                    && ev
+                        .get("recovery_admitted_after_lease_release")
+                        .and_then(|v| v.as_bool())
+                        == Some(true)
+            }),
+            "missing model_trace evidence for RSI bug #21 on seed={seed}"
+        );
+    }
+}
+
+#[test]
+fn pool_expansion_rsi_bug22_delete_recovery_runtime_and_delete_bucket_is_deterministic() {
+    let probe = "pool_expansion_gates.rsi_bug22_delete_recovery_runtime_and_delete_bucket";
+    for seed in [2026u64, 2027, 3412] {
+        let first = run_scenario(
+            ScenarioKind::PoolExpansionGates,
+            TopologyKind::FourByFour,
+            seed,
+        );
+        let second = run_scenario(
+            ScenarioKind::PoolExpansionGates,
+            TopologyKind::FourByFour,
+            seed,
+        );
+        assert!(
+            first.passed,
+            "PoolExpansionGates seed={seed} failed: {:?}",
+            first.violations
+        );
+        assert_eq!(
+            first, second,
+            "non-determinism detected in PoolExpansionGates Bug #22 regression seed={seed}"
+        );
+        assert!(
+            first
+                .probes
+                .get(probe)
+                .is_some_and(|st| st.pass_count > 0 && st.fail_count == 0),
+            "RSI regression probe {probe} not hit cleanly on seed={seed}"
+        );
+        assert!(
+            first.model_trace.iter().any(|ev| {
+                ev.get("rsi_bug").and_then(|v| v.as_u64()) == Some(22)
+                    && ev["bug22a_bucket_not_found_dropped"]["pending_keys"].as_u64() == Some(0)
+                    && ev["bug22a_bucket_not_found_dropped"]["failed_spins"].as_u64() == Some(0)
+                    && ev["bug22b_remote_peer_return_wakeup"]["woken_on_affected_set"].as_u64()
+                        == Some(1)
+                    && ev["bug22b_remote_peer_return_wakeup"]["wake_latency_ms"].as_u64() == Some(0)
+                    && ev["bug22c_delete_bucket_recovery_settlement"]["immediate_delete_http_status"]
+                        .as_u64()
+                        == Some(200)
+                    && ev["bug22c_delete_bucket_recovery_settlement"]
+                        ["raw_residue_preserved_http_status"]
+                        .as_u64()
+                        == Some(409)
+                    && ev["bug22d_multi_receipt_adopt_commit"]
+                        ["witness_only_conflict_classified_without_loop"]
+                        .as_bool()
+                        == Some(true)
+            }),
+            "missing model_trace evidence for RSI bug #22 on seed={seed}"
+        );
     }
 }
 

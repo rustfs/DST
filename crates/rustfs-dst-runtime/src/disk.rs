@@ -1210,6 +1210,15 @@ impl SimDiskIo {
         inner.faults.capacity_bytes = capacity_bytes;
     }
 
+    /// Return remaining byte capacity when a quota is configured, or `None` if unlimited.
+    pub fn available_capacity_bytes(&self) -> Option<u64> {
+        let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        inner
+            .faults
+            .capacity_bytes
+            .map(|cap| cap.saturating_sub(inner.total_volatile_bytes()))
+    }
+
     pub fn is_offline(&self) -> bool {
         self.inner
             .lock()

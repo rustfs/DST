@@ -169,7 +169,7 @@ pub enum ScenarioKind {
     PoolHotReloadDecommission,
 
     // Declared beside the composite variants. `CORE` remains 7 and `COMPOSITE` remains 4.
-    /// [C5] Hot and cold pool expansion admission under RustFS STANDARD parity and documented CLI topology rules (`backlog#3412`).
+    /// [C5] Hot and cold pool expansion, rebalance, decommission, and restart gates under strict uniform stripe width W and effective EC parity M (`backlog#3412`).
     PoolExpansionGates,
 
     // --- Gap scenarios. Issue numbers are intent, not a product pass. ---
@@ -532,7 +532,7 @@ impl ScenarioKind {
                 "[C4] Zero-downtime 4-phase live pool decommission removal with maintenance guards, drain safety, physical Pool 0 retirement, and preserved surviving PIDs"
             }
             Self::PoolExpansionGates => {
-                "[C5] Hot and cold pool expansion admission under RustFS STANDARD parity and documented CLI topology rules"
+                "[C5] Hot and cold pool expansion, rebalance, decommission, and restart gates under strict uniform stripe width W and effective EC parity M"
             }
             Self::Ec0FailClosed => {
                 "[G01/G20] SimECStore EC:0 and 1x1: a missing data shard must fail GET and Range GET, never 206 (intent: rustfs#9764)"
