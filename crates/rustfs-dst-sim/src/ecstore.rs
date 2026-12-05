@@ -63,13 +63,17 @@ const METHOD_DISK_CLEANUP_MP: &str = "rustfs.disk.CleanupMultipart";
 const METHOD_DISK_CLEANUP_PART: &str = "rustfs.disk.CleanupPart";
 const METHOD_DISK_SWEEP_TMP: &str = "rustfs.disk.SweepTmp";
 const METHOD_DISK_ABSENCE_DELETE: &str = "rustfs.disk.AbsenceDelete";
+const METHOD_DISK_PREPARE_ABSENCE_DELETE: &str = "rustfs.disk.PrepareAbsenceDelete";
+const METHOD_DISK_ROLLBACK_ABSENCE_DELETE: &str = "rustfs.disk.RollbackAbsenceDelete";
 const METHOD_DISK_INSPECT_KEY_DIR: &str = "rustfs.disk.InspectKeyDir";
 const METHOD_DISK_SETTLE_ABSENCE: &str = "rustfs.disk.SettleAbsence";
 const METHOD_DISK_RECLAIM_ROLLBACK: &str = "rustfs.disk.ReclaimRollback";
 const METHOD_DISK_DELETE_BUCKET: &str = "rustfs.disk.DeleteBucket";
+const METHOD_DISK_DISCOVER_BUCKET_ENTRIES: &str = "rustfs.disk.DiscoverBucketEntries";
 const METHOD_DISK_BUCKET_EXISTS: &str = "rustfs.disk.BucketExists";
 const METHOD_DISK_ADOPT_COMMIT: &str = "rustfs.disk.AdoptCommit";
 const DELETE_RECEIPT_PREFIX: &str = ".delete-receipt-";
+const DELETE_WATERMARKS_ROOT: &str = ".rustfs.sys/delete-watermarks";
 
 pub const DELETE_RECOVERY_LOCAL_INVENTORY_REFRESH_MS: u64 = 30_000;
 pub const DELETE_RECOVERY_INITIAL_BACKOFF_MS: u64 = 1_000;
@@ -91,6 +95,201 @@ pub(crate) async fn fsync_dir_chain(disk: &SimDiskIo, dir: &str) -> Result<(), D
         };
     }
     Ok(())
+}
+
+fn delete_watermark_dir(bucket: &str) -> String {
+    format!("{DELETE_WATERMARKS_ROOT}/{bucket}")
+}
+
+fn delete_watermark_path(bucket: &str, key: &str) -> String {
+    format!(
+        "{}/{}.json",
+        delete_watermark_dir(bucket),
+        sha256_hex(key.as_bytes())
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct DeleteWatermark {
+    bucket: String,
+    key: String,
+    delete_generation: u64,
+    #[serde(default)]
+    previous_generation: Option<u64>,
+    #[serde(default)]
+    pending_tx_id: Option<String>,
+}
+
+async fn read_file_optional(disk: &SimDiskIo, path: &str) -> Result<Option<Bytes>, NetError> {
+    match disk.read_file(path).await {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(DiskError::NotFound(_)) => Ok(None),
+        Err(e) => Err(NetError::Io(e.to_string())),
+    }
+}
+
+async fn remove_file_idempotent(disk: &SimDiskIo, path: &str) -> Result<(), NetError> {
+    match disk.remove_file(path).await {
+        Ok(()) | Err(DiskError::NotFound(_)) => Ok(()),
+        Err(e) => Err(NetError::Io(e.to_string())),
+    }
+}
+
+async fn remove_dir_all_idempotent(disk: &SimDiskIo, path: &str) -> Result<(), NetError> {
+    match disk.remove_dir_all(path).await {
+        Ok(()) | Err(DiskError::NotFound(_)) => Ok(()),
+        Err(e) => Err(NetError::Io(e.to_string())),
+    }
+}
+
+async fn list_dir_optional(disk: &SimDiskIo, path: &str) -> Result<Option<Vec<String>>, NetError> {
+    match disk.list_dir(path).await {
+        Ok(entries) => Ok(Some(entries)),
+        Err(DiskError::NotFound(_)) => Ok(None),
+        Err(e) => Err(NetError::Io(e.to_string())),
+    }
+}
+
+/// Remove `bucket/key` if empty, prune any empty nested prefix directories strictly
+/// below `bucket`, and durably `fsync_dir` the surviving parent directory (or `obj_dir`
+/// if non-empty). Also fsyncs the nearest existing ancestor when `obj_dir` was already
+/// unlinked in volatile state so retried removals become crash-durable.
+async fn prune_empty_obj_dir_and_fsync(
+    disk: &SimDiskIo,
+    bucket: &str,
+    key: &str,
+) -> Result<(), NetError> {
+    let bucket = bucket.trim_matches('/');
+    let key = key.trim_matches('/');
+    let obj_dir = format!("{bucket}/{key}");
+    if let Some(entries) = list_dir_optional(disk, &obj_dir).await? {
+        if !entries.is_empty() {
+            disk.fsync_dir(&obj_dir)
+                .await
+                .map_err(|e| NetError::Io(e.to_string()))?;
+            return Ok(());
+        }
+        remove_dir_all_idempotent(disk, &obj_dir).await?;
+    }
+
+    let bucket_prefix = format!("{bucket}/");
+    let mut cur = match obj_dir.rfind('/') {
+        Some(idx) => obj_dir[..idx].to_string(),
+        None => bucket.to_string(),
+    };
+    while cur.starts_with(&bucket_prefix) {
+        match list_dir_optional(disk, &cur).await? {
+            Some(rem) if rem.is_empty() => {
+                remove_dir_all_idempotent(disk, &cur).await?;
+                cur = match cur.rfind('/') {
+                    Some(idx) => cur[..idx].to_string(),
+                    None => bucket.to_string(),
+                };
+            }
+            Some(_) => {
+                disk.fsync_dir(&cur)
+                    .await
+                    .map_err(|e| NetError::Io(e.to_string()))?;
+                return Ok(());
+            }
+            None => {
+                cur = match cur.rfind('/') {
+                    Some(idx) => cur[..idx].to_string(),
+                    None => bucket.to_string(),
+                };
+            }
+        }
+    }
+
+    match disk.fsync_dir(bucket).await {
+        Ok(()) | Err(DiskError::NotFound(_)) => Ok(()),
+        Err(e) => Err(NetError::Io(e.to_string())),
+    }
+}
+
+async fn read_delete_watermark(
+    disk: &SimDiskIo,
+    bucket: &str,
+    key: &str,
+) -> Result<Option<DeleteWatermark>, NetError> {
+    if disk.is_offline() {
+        return Err(NetError::Io(DiskError::Offline.to_string()));
+    }
+    let wm_path = delete_watermark_path(bucket, key);
+    if disk.read_durable_file_sync(&wm_path).is_none() {
+        return Ok(None);
+    }
+    match read_file_optional(disk, &wm_path).await? {
+        None => Ok(None),
+        Some(raw) => {
+            let wm: DeleteWatermark = serde_json::from_slice(&raw)
+                .map_err(|e| NetError::Io(format!("corrupt delete watermark: {e}")))?;
+            Ok(Some(wm))
+        }
+    }
+}
+
+async fn write_delete_watermark_atomic(
+    disk: &SimDiskIo,
+    wm: &DeleteWatermark,
+) -> Result<(), NetError> {
+    let dir = delete_watermark_dir(&wm.bucket);
+    let path = delete_watermark_path(&wm.bucket, &wm.key);
+    let tmp = format!("{path}.tmp");
+    let bytes = Bytes::from(serde_json::to_vec(wm).map_err(|e| NetError::Io(e.to_string()))?);
+    disk.create_dir_all(&dir)
+        .await
+        .map_err(|e| NetError::Io(e.to_string()))?;
+    disk.write_file(&tmp, bytes)
+        .await
+        .map_err(|e| NetError::Io(e.to_string()))?;
+    disk.fsync_file(&tmp)
+        .await
+        .map_err(|e| NetError::Io(e.to_string()))?;
+    disk.rename(&tmp, &path)
+        .await
+        .map_err(|e| NetError::Io(e.to_string()))?;
+    disk.fsync_file(&path)
+        .await
+        .map_err(|e| NetError::Io(e.to_string()))?;
+    fsync_dir_chain(disk, &dir)
+        .await
+        .map_err(|e| NetError::Io(e.to_string()))?;
+    Ok(())
+}
+
+async fn persist_finalized_delete_watermark(
+    disk: &SimDiskIo,
+    bucket: &str,
+    key: &str,
+    delete_generation: u64,
+) -> Result<(), NetError> {
+    let existing = read_delete_watermark(disk, bucket, key).await?;
+    let effective_gen = existing.as_ref().map_or(delete_generation, |w| {
+        w.delete_generation.max(delete_generation)
+    });
+    if existing.as_ref().is_some_and(|w| {
+        w.delete_generation == effective_gen
+            && w.pending_tx_id.is_none()
+            && w.previous_generation.is_none()
+    }) {
+        let path = delete_watermark_path(bucket, key);
+        disk.fsync_file(&path)
+            .await
+            .map_err(|e| NetError::Io(e.to_string()))?;
+        fsync_dir_chain(disk, &delete_watermark_dir(bucket))
+            .await
+            .map_err(|e| NetError::Io(e.to_string()))?;
+        return Ok(());
+    }
+    let wm = DeleteWatermark {
+        bucket: bucket.to_string(),
+        key: key.to_string(),
+        delete_generation: effective_gen,
+        previous_generation: None,
+        pending_tx_id: None,
+    };
+    write_delete_watermark_atomic(disk, &wm).await
 }
 
 type ShardReadEntry = (usize, XlMeta, Option<Vec<u8>>);
@@ -460,6 +659,8 @@ struct RollbackMetaReq {
     bucket: String,
     key: String,
     failed_generation: u64,
+    #[serde(default)]
+    expected_version_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -476,16 +677,26 @@ struct ReadShardReq {
     bucket: String,
     key: String,
     include_data: bool,
+    #[serde(default)]
+    include_watermark: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum ReadShardResp {
-    NotFound,
+    NotFound {
+        #[serde(default)]
+        delete_watermark: u64,
+    },
     /// `xl.meta` exists on an online drive but failed CRC/JSON decode (`rustfs#5837`).
-    CorruptMeta,
+    CorruptMeta {
+        #[serde(default)]
+        delete_watermark: u64,
+    },
     Found {
         meta: XlMeta,
         shard_bytes: Option<Vec<u8>>,
+        #[serde(default)]
+        delete_watermark: u64,
     },
 }
 
@@ -563,6 +774,23 @@ fn multipart_part_path(upload_id: &str, part_number: u32, attempt_id: &str) -> S
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SweepTmpReq {
     drive_idx: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PrepareAbsenceDeleteReq {
+    drive_idx: usize,
+    bucket: String,
+    key: String,
+    delete_generation: u64,
+    tx_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RollbackAbsenceDeleteReq {
+    drive_idx: usize,
+    bucket: String,
+    key: String,
+    tx_id: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -671,6 +899,18 @@ struct DeleteBucketResp {
     remaining: Vec<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DiscoverBucketEntriesReq {
+    drive_idx: usize,
+    bucket: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DiscoverBucketEntriesResp {
+    object_keys: Vec<String>,
+    raw_entries: Vec<String>,
+}
+
 /// Combined per-node RPC router hosting local drives and local lock table.
 struct NodeRpcServer {
     node_id: String,
@@ -746,6 +986,14 @@ impl NodeRpcServer {
                 req.meta.generation,
                 existing,
             )?;
+        }
+        if let Some(wm) = read_delete_watermark(disk, &req.meta.bucket, &req.meta.key).await?
+            && wm.delete_generation >= req.meta.generation
+        {
+            return Err(NetError::Io(format!(
+                "stale generation {} <= delete watermark {}",
+                req.meta.generation, wm.delete_generation
+            )));
         }
 
         let meta_bytes =
@@ -860,6 +1108,15 @@ impl NodeRpcServer {
         {
             let _ = disk.remove_dir_all(&tmp_dir).await;
             return Err(err);
+        }
+        if let Some(wm) = read_delete_watermark(disk, &req.meta.bucket, &req.meta.key).await?
+            && wm.delete_generation >= req.meta.generation
+        {
+            let _ = disk.remove_dir_all(&tmp_dir).await;
+            return Err(NetError::Io(format!(
+                "stale generation {} <= delete watermark {}",
+                req.meta.generation, wm.delete_generation
+            )));
         }
 
         // Step 2: Publish staged data shard into versioned directory.
@@ -995,23 +1252,52 @@ impl NodeRpcServer {
         let dst_meta = format!("{obj_dir}/xl.meta");
         let bkp_meta = format!("{obj_dir}/xl.meta.bkp");
 
-        if let Ok(cur_bytes) = disk.read_file(&dst_meta).await
-            && let Ok(cur_meta) = serde_json::from_slice::<XlMeta>(&cur_bytes)
-            && cur_meta.generation == req.failed_generation
-        {
-            if let Ok(bkp_bytes) = disk.read_file(&bkp_meta).await {
-                let _ = disk.write_file(&dst_meta, bkp_bytes).await;
-                let _ = disk.fsync_file(&dst_meta).await;
-                let _ = disk.remove_file(&bkp_meta).await;
-            } else {
-                // Unconditionally remove `dst_meta` even when `failed_generation > 1`
-                // on a drive that missed earlier generations ([D-03]).
-                let _ = disk.remove_file(&dst_meta).await;
+        match read_file_optional(disk, &dst_meta).await? {
+            Some(cur_bytes) => {
+                if let Ok(cur_meta) = serde_json::from_slice::<XlMeta>(&cur_bytes)
+                    && cur_meta.generation == req.failed_generation
+                    && req
+                        .expected_version_id
+                        .as_deref()
+                        .is_none_or(|expected| expected == cur_meta.version_id)
+                {
+                    if let Some(bkp_bytes) = read_file_optional(disk, &bkp_meta).await? {
+                        disk.write_file(&dst_meta, bkp_bytes)
+                            .await
+                            .map_err(|e| NetError::Io(e.to_string()))?;
+                        disk.fsync_file(&dst_meta)
+                            .await
+                            .map_err(|e| NetError::Io(e.to_string()))?;
+                        remove_file_idempotent(disk, &bkp_meta).await?;
+                        if !cur_meta.version_id.is_empty() {
+                            remove_dir_all_idempotent(
+                                disk,
+                                &format!("{obj_dir}/{}", cur_meta.version_id),
+                            )
+                            .await?;
+                        }
+                        disk.fsync_dir(&obj_dir)
+                            .await
+                            .map_err(|e| NetError::Io(e.to_string()))?;
+                    } else {
+                        // Unconditionally remove `dst_meta` even when `failed_generation > 1`
+                        // on a drive that missed earlier generations ([D-03]).
+                        remove_file_idempotent(disk, &dst_meta).await?;
+                        if !cur_meta.version_id.is_empty() {
+                            remove_dir_all_idempotent(
+                                disk,
+                                &format!("{obj_dir}/{}", cur_meta.version_id),
+                            )
+                            .await?;
+                        }
+                        prune_empty_obj_dir_and_fsync(disk, &req.bucket, &req.key).await?;
+                    }
+                }
             }
-            let _ = disk
-                .remove_dir_all(&format!("{obj_dir}/{}", cur_meta.version_id))
-                .await;
-            let _ = disk.fsync_dir(&obj_dir).await;
+            None => {
+                // Ensure a prior volatile unlink whose fsync failed becomes durable on retry.
+                prune_empty_obj_dir_and_fsync(disk, &req.bucket, &req.key).await?;
+            }
         }
         Ok(RpcFrame::new(METHOD_DISK_ROLLBACK, Vec::new()))
     }
@@ -1043,12 +1329,19 @@ impl NodeRpcServer {
 
     async fn handle_read(&self, req: ReadShardReq) -> Result<RpcFrame, NetError> {
         let disk = self.disk(req.drive_idx)?;
+        let delete_watermark = if req.include_watermark {
+            read_delete_watermark(disk, &req.bucket, &req.key)
+                .await?
+                .map_or(0, |wm| wm.delete_generation)
+        } else {
+            0
+        };
         let dst_meta = format!("{}/{}/xl.meta", req.bucket, req.key);
         let resp = match disk.read_file(&dst_meta).await {
-            Err(DiskError::NotFound(_)) => ReadShardResp::NotFound,
+            Err(DiskError::NotFound(_)) => ReadShardResp::NotFound { delete_watermark },
             Err(e) => return Err(NetError::Io(e.to_string())),
             Ok(bytes) => match serde_json::from_slice::<XlMeta>(&bytes) {
-                Err(_) => ReadShardResp::CorruptMeta,
+                Err(_) => ReadShardResp::CorruptMeta { delete_watermark },
                 Ok(meta) => {
                     let shard_bytes = if req.include_data && !meta.is_delete_marker {
                         let part_path =
@@ -1060,7 +1353,11 @@ impl NodeRpcServer {
                     } else {
                         None
                     };
-                    ReadShardResp::Found { meta, shard_bytes }
+                    ReadShardResp::Found {
+                        meta,
+                        shard_bytes,
+                        delete_watermark,
+                    }
                 }
             },
         };
@@ -1070,18 +1367,37 @@ impl NodeRpcServer {
 
     async fn handle_list_bucket(&self, req: ListBucketReq) -> Result<RpcFrame, NetError> {
         let disk = self.disk(req.drive_idx)?;
-        let keys = match disk.list_dir(&req.bucket).await {
-            Ok(list) => list,
+        let mut metas = Vec::new();
+        let mut stack = match disk.list_dir(&req.bucket).await {
+            Ok(entries) => entries
+                .into_iter()
+                .map(|e| format!("{}/{e}", req.bucket))
+                .collect::<Vec<_>>(),
             Err(DiskError::NotFound(_)) => Vec::new(),
             Err(e) => return Err(NetError::Io(e.to_string())),
         };
-        let mut metas = Vec::new();
-        for key in keys {
-            let meta_path = format!("{}/{key}/xl.meta", req.bucket);
-            if let Ok(bytes) = disk.read_file(&meta_path).await
-                && let Ok(meta) = serde_json::from_slice::<XlMeta>(&bytes)
-            {
-                metas.push(meta);
+        while let Some(dir) = stack.pop() {
+            let entries = match disk.list_dir(&dir).await {
+                Ok(entries) => entries,
+                Err(DiskError::NotFound(_) | DiskError::InvalidPath(_)) => continue,
+                Err(e) => return Err(NetError::Io(e.to_string())),
+            };
+            if entries.iter().any(|e| e == "xl.meta") {
+                let meta_path = format!("{dir}/xl.meta");
+                if let Some(bytes) = read_file_optional(disk, &meta_path).await?
+                    && let Ok(meta) = serde_json::from_slice::<XlMeta>(&bytes)
+                {
+                    metas.push(meta);
+                }
+                continue;
+            }
+            for child in entries {
+                if child == "xl.meta.bkp"
+                    || (child.starts_with(DELETE_RECEIPT_PREFIX) && child.ends_with(".json"))
+                {
+                    continue;
+                }
+                stack.push(format!("{dir}/{child}"));
             }
         }
         let payload = serde_json::to_vec(&ListBucketResp { metas })
@@ -1237,45 +1553,150 @@ impl NodeRpcServer {
         Ok(RpcFrame::new(METHOD_DISK_SWEEP_TMP, Vec::new()))
     }
 
+    async fn handle_prepare_absence_delete(
+        &self,
+        req: PrepareAbsenceDeleteReq,
+    ) -> Result<RpcFrame, NetError> {
+        let disk = self.disk(req.drive_idx)?;
+        let obj_dir = format!("{}/{}", req.bucket, req.key);
+        let dst_meta = format!("{obj_dir}/xl.meta");
+        if let Some(raw) = read_file_optional(disk, &dst_meta).await? {
+            let meta: XlMeta = serde_json::from_slice(&raw).map_err(|e| {
+                NetError::Io(format!("corrupt xl.meta during absence prepare: {e}"))
+            })?;
+            if meta.generation >= req.delete_generation {
+                return Err(NetError::Io(format!(
+                    "stale absence delete_generation {} <= existing {}",
+                    req.delete_generation, meta.generation
+                )));
+            }
+        }
+        let flat_bkp = format!("{obj_dir}/xl.meta.bkp");
+        if let Some(raw) = read_file_optional(disk, &flat_bkp).await? {
+            let bkp: XlMeta = serde_json::from_slice(&raw).map_err(|e| {
+                NetError::Io(format!("corrupt xl.meta.bkp during absence prepare: {e}"))
+            })?;
+            if bkp.generation >= req.delete_generation {
+                return Err(NetError::Io(format!(
+                    "stale absence delete_generation {} <= flat xl.meta.bkp {}",
+                    req.delete_generation, bkp.generation
+                )));
+            }
+        }
+        let existing_wm = read_delete_watermark(disk, &req.bucket, &req.key).await?;
+        let previous_generation = if let Some(ref wm) = existing_wm {
+            if wm.delete_generation >= req.delete_generation {
+                return Err(NetError::Io(format!(
+                    "stale absence delete_generation {} <= delete watermark {}",
+                    req.delete_generation, wm.delete_generation
+                )));
+            }
+            Some(wm.delete_generation)
+        } else {
+            None
+        };
+        let wm = DeleteWatermark {
+            bucket: req.bucket,
+            key: req.key,
+            delete_generation: req.delete_generation,
+            previous_generation,
+            pending_tx_id: Some(req.tx_id),
+        };
+        write_delete_watermark_atomic(disk, &wm).await?;
+        Ok(RpcFrame::new(
+            METHOD_DISK_PREPARE_ABSENCE_DELETE,
+            Vec::new(),
+        ))
+    }
+
+    async fn handle_rollback_absence_delete(
+        &self,
+        req: RollbackAbsenceDeleteReq,
+    ) -> Result<RpcFrame, NetError> {
+        let disk = self.disk(req.drive_idx)?;
+        if let Some(wm) = read_delete_watermark(disk, &req.bucket, &req.key).await?
+            && wm.pending_tx_id.as_deref() == Some(req.tx_id.as_str())
+        {
+            if let Some(prev) = wm.previous_generation {
+                let restored = DeleteWatermark {
+                    bucket: req.bucket,
+                    key: req.key,
+                    delete_generation: prev,
+                    previous_generation: None,
+                    pending_tx_id: None,
+                };
+                write_delete_watermark_atomic(disk, &restored).await?;
+            } else {
+                let path = delete_watermark_path(&req.bucket, &req.key);
+                remove_file_idempotent(disk, &path).await?;
+                match disk.fsync_dir(&delete_watermark_dir(&req.bucket)).await {
+                    Ok(()) | Err(DiskError::NotFound(_)) => {}
+                    Err(e) => return Err(NetError::Io(e.to_string())),
+                }
+            }
+        }
+        Ok(RpcFrame::new(
+            METHOD_DISK_ROLLBACK_ABSENCE_DELETE,
+            Vec::new(),
+        ))
+    }
+
     async fn handle_absence_delete(&self, req: AbsenceDeleteReq) -> Result<RpcFrame, NetError> {
         let disk = self.disk(req.drive_idx)?;
         let obj_dir = format!("{}/{}", req.bucket, req.key);
-        let dir_existed = match disk.list_dir(&obj_dir).await {
-            Ok(_) => true,
-            Err(DiskError::NotFound(_)) => false,
-            Err(e) => return Err(NetError::Io(e.to_string())),
-        };
+        let dir_existed = list_dir_optional(disk, &obj_dir).await?.is_some();
+
+        let mut meta_to_remove: Option<XlMeta> = None;
+        let mut flat_bkp_to_remove: Option<XlMeta> = None;
         if dir_existed {
             let dst_meta = format!("{obj_dir}/xl.meta");
-            if let Ok(raw) = disk.read_file(&dst_meta).await
-                && let Ok(meta) = serde_json::from_slice::<XlMeta>(&raw)
-            {
+            if let Some(raw) = read_file_optional(disk, &dst_meta).await? {
+                let meta: XlMeta = serde_json::from_slice(&raw).map_err(|e| {
+                    NetError::Io(format!("corrupt xl.meta during absence delete: {e}"))
+                })?;
                 if meta.generation >= req.delete_generation {
                     return Err(NetError::Io(format!(
                         "stale absence delete_generation {} <= existing {}",
                         req.delete_generation, meta.generation
                     )));
                 }
-                let _ = disk.remove_file(&dst_meta).await;
-                if !meta.version_id.is_empty() {
-                    let _ = disk
-                        .remove_dir_all(&format!("{obj_dir}/{}", meta.version_id))
-                        .await;
-                }
+                meta_to_remove = Some(meta);
             }
             let flat_bkp = format!("{obj_dir}/xl.meta.bkp");
-            if let Ok(raw) = disk.read_file(&flat_bkp).await
-                && let Ok(bkp) = serde_json::from_slice::<XlMeta>(&raw)
-                && bkp.generation < req.delete_generation
-            {
-                let _ = disk.remove_file(&flat_bkp).await;
-                if !bkp.version_id.is_empty() {
-                    let _ = disk
-                        .remove_dir_all(&format!("{obj_dir}/{}", bkp.version_id))
-                        .await;
+            if let Some(raw) = read_file_optional(disk, &flat_bkp).await? {
+                let bkp: XlMeta = serde_json::from_slice(&raw).map_err(|e| {
+                    NetError::Io(format!("corrupt xl.meta.bkp during absence delete: {e}"))
+                })?;
+                if bkp.generation >= req.delete_generation {
+                    return Err(NetError::Io(format!(
+                        "stale absence delete_generation {} <= flat xl.meta.bkp {}",
+                        req.delete_generation, bkp.generation
+                    )));
                 }
+                flat_bkp_to_remove = Some(bkp);
             }
         }
+
+        // Persist durable delete watermark before unlinking metadata/shards so
+        // subsequent PUTs after reboot always allocate generation > delete_generation.
+        persist_finalized_delete_watermark(disk, &req.bucket, &req.key, req.delete_generation)
+            .await?;
+
+        if let Some(meta) = meta_to_remove {
+            let dst_meta = format!("{obj_dir}/xl.meta");
+            remove_file_idempotent(disk, &dst_meta).await?;
+            if !meta.version_id.is_empty() {
+                remove_dir_all_idempotent(disk, &format!("{obj_dir}/{}", meta.version_id)).await?;
+            }
+        }
+        if let Some(bkp) = flat_bkp_to_remove {
+            let flat_bkp = format!("{obj_dir}/xl.meta.bkp");
+            remove_file_idempotent(disk, &flat_bkp).await?;
+            if !bkp.version_id.is_empty() {
+                remove_dir_all_idempotent(disk, &format!("{obj_dir}/{}", bkp.version_id)).await?;
+            }
+        }
+
         if let Some(receipt) = req.receipt {
             disk.create_dir_all(&obj_dir)
                 .await
@@ -1295,14 +1716,8 @@ impl NodeRpcServer {
             fsync_dir_chain(disk, &obj_dir)
                 .await
                 .map_err(|e| NetError::Io(e.to_string()))?;
-        } else if dir_existed {
-            let remaining = disk.list_dir(&obj_dir).await.unwrap_or_default();
-            if remaining.is_empty() {
-                let _ = disk.remove_dir_all(&obj_dir).await;
-                let _ = disk.fsync_dir(&req.bucket).await;
-            } else {
-                let _ = disk.fsync_dir(&obj_dir).await;
-            }
+        } else {
+            prune_empty_obj_dir_and_fsync(disk, &req.bucket, &req.key).await?;
         }
         Ok(RpcFrame::new(METHOD_DISK_ABSENCE_DELETE, Vec::new()))
     }
@@ -1358,6 +1773,8 @@ impl NodeRpcServer {
                     Ok(m) => meta = Some(m),
                     Err(_) => corrupt_meta = true,
                 },
+                Err(DiskError::NotFound(_)) => {}
+                Err(DiskError::InvalidPath(_)) => corrupt_meta = true,
                 Err(e) => return Err(NetError::Io(e.to_string())),
             }
         }
@@ -1367,6 +1784,8 @@ impl NodeRpcServer {
                     Ok(m) => flat_bkp_meta = Some(m),
                     Err(_) => other_entries.push("xl.meta.bkp".to_string()),
                 },
+                Err(DiskError::NotFound(_)) => {}
+                Err(DiskError::InvalidPath(_)) => other_entries.push("xl.meta.bkp".to_string()),
                 Err(e) => return Err(NetError::Io(e.to_string())),
             }
         }
@@ -1384,19 +1803,26 @@ impl NodeRpcServer {
                         }
                         Err(_) => other_entries.push(entry.clone()),
                     },
+                    Err(DiskError::NotFound(_)) => {}
+                    Err(DiskError::InvalidPath(_)) => other_entries.push(entry.clone()),
                     Err(e) => return Err(NetError::Io(e.to_string())),
                 }
                 continue;
             }
             let nested_bkp = format!("{obj_dir}/{entry}/xl.meta.bkp");
-            if let Ok(raw) = disk.read_file(&nested_bkp).await {
-                match serde_json::from_slice::<RollbackBackupMeta>(&raw) {
+            match disk.read_file(&nested_bkp).await {
+                Ok(raw) => match serde_json::from_slice::<RollbackBackupMeta>(&raw) {
                     Ok(rb) => {
                         rollback_dirs.insert(entry.clone());
                         rollback_backups.push((entry.clone(), rb));
                     }
                     Err(_) => other_entries.push(format!("{entry}/xl.meta.bkp")),
+                },
+                Err(DiskError::NotFound(_)) => {}
+                Err(DiskError::InvalidPath(_)) => {
+                    other_entries.push(format!("{entry}/xl.meta.bkp"));
                 }
+                Err(e) => return Err(NetError::Io(e.to_string())),
             }
         }
 
@@ -1443,82 +1869,119 @@ impl NodeRpcServer {
     async fn handle_settle_absence(&self, req: SettleAbsenceReq) -> Result<RpcFrame, NetError> {
         let disk = self.disk(req.drive_idx)?;
         let obj_dir = format!("{}/{}", req.bucket, req.key);
-        let entries = match disk.list_dir(&obj_dir).await {
-            Ok(entries) => entries,
-            Err(DiskError::NotFound(_)) => {
-                let resp = SettleAbsenceResp {
-                    adopted_superseded_meta: false,
-                    settled_rollback_backups: 0,
-                };
-                let payload = serde_json::to_vec(&resp).map_err(|e| NetError::Io(e.to_string()))?;
-                return Ok(RpcFrame::new(METHOD_DISK_SETTLE_ABSENCE, payload));
-            }
-            Err(e) => return Err(NetError::Io(e.to_string())),
+        let Some(entries) = list_dir_optional(disk, &obj_dir).await? else {
+            persist_finalized_delete_watermark(disk, &req.bucket, &req.key, req.delete_generation)
+                .await?;
+            prune_empty_obj_dir_and_fsync(disk, &req.bucket, &req.key).await?;
+            let resp = SettleAbsenceResp {
+                adopted_superseded_meta: false,
+                settled_rollback_backups: 0,
+            };
+            let payload = serde_json::to_vec(&resp).map_err(|e| NetError::Io(e.to_string()))?;
+            return Ok(RpcFrame::new(METHOD_DISK_SETTLE_ABSENCE, payload));
         };
 
-        let mut adopted_superseded_meta = false;
-        let mut settled_rollback_backups = 0usize;
-
+        // Validate every metadata and rollback backup entry BEFORE mutating disk (fail closed).
         let dst_meta = format!("{obj_dir}/xl.meta");
-        if let Ok(raw) = disk.read_file(&dst_meta).await
-            && let Ok(meta) = serde_json::from_slice::<XlMeta>(&raw)
-            && meta.generation < req.delete_generation
-        {
-            let _ = disk.remove_file(&dst_meta).await;
-            if !meta.version_id.is_empty() {
-                let _ = disk
-                    .remove_dir_all(&format!("{obj_dir}/{}", meta.version_id))
-                    .await;
+        let meta_to_settle = match read_file_optional(disk, &dst_meta).await? {
+            None => None,
+            Some(raw) => {
+                let meta: XlMeta = serde_json::from_slice(&raw).map_err(|e| {
+                    NetError::Io(format!("corrupt xl.meta during settle_absence: {e}"))
+                })?;
+                if meta.generation >= req.delete_generation {
+                    return Err(NetError::Io(format!(
+                        "refusing to settle xl.meta generation {} >= delete_generation {}",
+                        meta.generation, req.delete_generation
+                    )));
+                }
+                Some(meta)
             }
-            adopted_superseded_meta = true;
-        }
+        };
 
         let flat_bkp = format!("{obj_dir}/xl.meta.bkp");
-        if let Ok(raw) = disk.read_file(&flat_bkp).await
-            && let Ok(bkp) = serde_json::from_slice::<XlMeta>(&raw)
-            && bkp.generation < req.delete_generation
-        {
-            let _ = disk.remove_file(&flat_bkp).await;
-            if !bkp.version_id.is_empty() {
-                let _ = disk
-                    .remove_dir_all(&format!("{obj_dir}/{}", bkp.version_id))
-                    .await;
+        let flat_bkp_to_settle = match read_file_optional(disk, &flat_bkp).await? {
+            None => None,
+            Some(raw) => {
+                let bkp: XlMeta = serde_json::from_slice(&raw).map_err(|e| {
+                    NetError::Io(format!("corrupt xl.meta.bkp during settle_absence: {e}"))
+                })?;
+                if bkp.generation >= req.delete_generation {
+                    return Err(NetError::Io(format!(
+                        "refusing to settle flat xl.meta.bkp generation {} >= delete_generation {}",
+                        bkp.generation, req.delete_generation
+                    )));
+                }
+                Some(bkp)
             }
-            settled_rollback_backups += 1;
-        }
+        };
 
+        let mut nested_to_settle = Vec::new();
         for entry in entries {
             if entry == "xl.meta" || entry == "xl.meta.bkp" {
                 continue;
             }
             let nested_bkp = format!("{obj_dir}/{entry}/xl.meta.bkp");
-            if let Ok(raw) = disk.read_file(&nested_bkp).await
-                && let Ok(rb) = serde_json::from_slice::<RollbackBackupMeta>(&raw)
-                && rb.is_pure_write_rollback
-                && rb.old_generation < req.delete_generation
-            {
-                let _ = disk.remove_dir_all(&format!("{obj_dir}/{entry}")).await;
-                if !rb.old_data_dir.is_empty() {
-                    let _ = disk
-                        .remove_dir_all(&format!("{obj_dir}/{}", rb.old_data_dir))
-                        .await;
+            match disk.read_file(&nested_bkp).await {
+                Ok(raw) => {
+                    let rb: RollbackBackupMeta = serde_json::from_slice(&raw).map_err(|e| {
+                        NetError::Io(format!(
+                            "corrupt rollback backup {entry}/xl.meta.bkp during settle_absence: {e}"
+                        ))
+                    })?;
+                    if !rb.is_pure_write_rollback
+                        || rb.old_generation >= req.delete_generation
+                        || rb.new_generation >= req.delete_generation
+                    {
+                        return Err(NetError::Io(format!(
+                            "refusing to settle rollback backup {entry} (pure={}, old_gen={}, new_gen={}) against delete_generation {}",
+                            rb.is_pure_write_rollback,
+                            rb.old_generation,
+                            rb.new_generation,
+                            req.delete_generation
+                        )));
+                    }
+                    nested_to_settle.push((entry, rb));
                 }
-                if rb.new_generation < req.delete_generation && !rb.new_data_dir.is_empty() {
-                    let _ = disk
-                        .remove_dir_all(&format!("{obj_dir}/{}", rb.new_data_dir))
-                        .await;
-                }
-                settled_rollback_backups += 1;
+                Err(DiskError::NotFound(_)) => {}
+                Err(e) => return Err(NetError::Io(e.to_string())),
             }
         }
 
-        let remaining = disk.list_dir(&obj_dir).await.unwrap_or_default();
-        if remaining.is_empty() {
-            let _ = disk.remove_dir_all(&obj_dir).await;
-            let _ = disk.fsync_dir(&req.bucket).await;
-        } else {
-            let _ = disk.fsync_dir(&obj_dir).await;
+        persist_finalized_delete_watermark(disk, &req.bucket, &req.key, req.delete_generation)
+            .await?;
+
+        let mut adopted_superseded_meta = false;
+        let mut settled_rollback_backups = 0usize;
+
+        if let Some(meta) = meta_to_settle {
+            remove_file_idempotent(disk, &dst_meta).await?;
+            if !meta.version_id.is_empty() {
+                remove_dir_all_idempotent(disk, &format!("{obj_dir}/{}", meta.version_id)).await?;
+            }
+            adopted_superseded_meta = true;
         }
+
+        if let Some(bkp) = flat_bkp_to_settle {
+            remove_file_idempotent(disk, &flat_bkp).await?;
+            if !bkp.version_id.is_empty() {
+                remove_dir_all_idempotent(disk, &format!("{obj_dir}/{}", bkp.version_id)).await?;
+            }
+            settled_rollback_backups += 1;
+        }
+
+        for (entry, rb) in nested_to_settle {
+            remove_dir_all_idempotent(disk, &format!("{obj_dir}/{entry}")).await?;
+            if !rb.old_data_dir.is_empty() {
+                remove_dir_all_idempotent(disk, &format!("{obj_dir}/{}", rb.old_data_dir)).await?;
+            }
+            if !rb.new_data_dir.is_empty() {
+                remove_dir_all_idempotent(disk, &format!("{obj_dir}/{}", rb.new_data_dir)).await?;
+            }
+            settled_rollback_backups += 1;
+        }
+
+        prune_empty_obj_dir_and_fsync(disk, &req.bucket, &req.key).await?;
 
         let resp = SettleAbsenceResp {
             adopted_superseded_meta,
@@ -1531,32 +1994,29 @@ impl NodeRpcServer {
     async fn handle_reclaim_rollback(&self, req: ReclaimRollbackReq) -> Result<RpcFrame, NetError> {
         let disk = self.disk(req.drive_idx)?;
         let obj_dir = format!("{}/{}", req.bucket, req.key);
-        let entries = match disk.list_dir(&obj_dir).await {
-            Ok(entries) => entries,
-            Err(DiskError::NotFound(_)) => {
-                let resp = ReclaimRollbackResp {
-                    reclaimed_backups: 0,
-                };
-                let payload = serde_json::to_vec(&resp).map_err(|e| NetError::Io(e.to_string()))?;
-                return Ok(RpcFrame::new(METHOD_DISK_RECLAIM_ROLLBACK, payload));
-            }
-            Err(e) => return Err(NetError::Io(e.to_string())),
+        let Some(entries) = list_dir_optional(disk, &obj_dir).await? else {
+            let resp = ReclaimRollbackResp {
+                reclaimed_backups: 0,
+            };
+            let payload = serde_json::to_vec(&resp).map_err(|e| NetError::Io(e.to_string()))?;
+            return Ok(RpcFrame::new(METHOD_DISK_RECLAIM_ROLLBACK, payload));
         };
 
         let mut reclaimed_backups = 0usize;
 
         let flat_bkp = format!("{obj_dir}/xl.meta.bkp");
-        if let Ok(raw) = disk.read_file(&flat_bkp).await
-            && let Ok(bkp) = serde_json::from_slice::<XlMeta>(&raw)
-            && bkp.generation < req.quorum_generation
-        {
-            let _ = disk.remove_file(&flat_bkp).await;
-            if !bkp.version_id.is_empty() && bkp.version_id != req.quorum_data_dir {
-                let _ = disk
-                    .remove_dir_all(&format!("{obj_dir}/{}", bkp.version_id))
-                    .await;
+        if let Some(raw) = read_file_optional(disk, &flat_bkp).await? {
+            let bkp: XlMeta = serde_json::from_slice(&raw).map_err(|e| {
+                NetError::Io(format!("corrupt xl.meta.bkp during reclaim_rollback: {e}"))
+            })?;
+            if bkp.generation < req.quorum_generation {
+                remove_file_idempotent(disk, &flat_bkp).await?;
+                if !bkp.version_id.is_empty() && bkp.version_id != req.quorum_data_dir {
+                    remove_dir_all_idempotent(disk, &format!("{obj_dir}/{}", bkp.version_id))
+                        .await?;
+                }
+                reclaimed_backups += 1;
             }
-            reclaimed_backups += 1;
         }
 
         for entry in entries {
@@ -1564,24 +2024,37 @@ impl NodeRpcServer {
                 continue;
             }
             let nested_bkp = format!("{obj_dir}/{entry}/xl.meta.bkp");
-            if let Ok(raw) = disk.read_file(&nested_bkp).await
-                && let Ok(rb) = serde_json::from_slice::<RollbackBackupMeta>(&raw)
-                && rb.is_pure_write_rollback
-                && rb.old_generation < req.quorum_generation
-                && rb.old_data_dir != req.quorum_data_dir
-            {
-                let _ = disk.remove_dir_all(&format!("{obj_dir}/{entry}")).await;
-                if !rb.old_data_dir.is_empty() {
-                    let _ = disk
-                        .remove_dir_all(&format!("{obj_dir}/{}", rb.old_data_dir))
-                        .await;
+            match disk.read_file(&nested_bkp).await {
+                Ok(raw) => {
+                    let rb: RollbackBackupMeta = serde_json::from_slice(&raw).map_err(|e| {
+                        NetError::Io(format!(
+                            "corrupt rollback backup {entry}/xl.meta.bkp during reclaim_rollback: {e}"
+                        ))
+                    })?;
+                    if rb.is_pure_write_rollback
+                        && rb.old_generation < req.quorum_generation
+                        && rb.old_data_dir != req.quorum_data_dir
+                    {
+                        remove_dir_all_idempotent(disk, &format!("{obj_dir}/{entry}")).await?;
+                        if !rb.old_data_dir.is_empty() {
+                            remove_dir_all_idempotent(
+                                disk,
+                                &format!("{obj_dir}/{}", rb.old_data_dir),
+                            )
+                            .await?;
+                        }
+                        reclaimed_backups += 1;
+                    }
                 }
-                reclaimed_backups += 1;
+                Err(DiskError::NotFound(_)) => {}
+                Err(e) => return Err(NetError::Io(e.to_string())),
             }
         }
 
         if reclaimed_backups > 0 {
-            let _ = disk.fsync_dir(&obj_dir).await;
+            disk.fsync_dir(&obj_dir)
+                .await
+                .map_err(|e| NetError::Io(e.to_string()))?;
         }
         let resp = ReclaimRollbackResp { reclaimed_backups };
         let payload = serde_json::to_vec(&resp).map_err(|e| NetError::Io(e.to_string()))?;
@@ -1603,12 +2076,121 @@ impl NodeRpcServer {
                 Vec::new()
             }
             Ok(entries) => entries,
-            Err(DiskError::NotFound(_)) => Vec::new(),
+            Err(DiskError::NotFound(_)) => {
+                if !req.dry_run {
+                    // Ensure a prior volatile bucket removal whose root fsync failed
+                    // becomes crash-durable on retry instead of resurrecting on reboot.
+                    disk.fsync_dir("")
+                        .await
+                        .map_err(|e| NetError::Io(e.to_string()))?;
+                }
+                Vec::new()
+            }
             Err(e) => return Err(NetError::Io(e.to_string())),
         };
         let resp = DeleteBucketResp { remaining };
         let payload = serde_json::to_vec(&resp).map_err(|e| NetError::Io(e.to_string()))?;
         Ok(RpcFrame::new(METHOD_DISK_DELETE_BUCKET, payload))
+    }
+
+    async fn handle_discover_bucket_entries(
+        &self,
+        req: DiscoverBucketEntriesReq,
+    ) -> Result<RpcFrame, NetError> {
+        enum WalkFrame {
+            Visit(String),
+            FinalizeDir {
+                rel_path: String,
+                start_obj_len: usize,
+                start_raw_len: usize,
+            },
+        }
+
+        let disk = self.disk(req.drive_idx)?;
+        let Some(top_entries) = list_dir_optional(disk, &req.bucket).await? else {
+            let resp = DiscoverBucketEntriesResp {
+                object_keys: Vec::new(),
+                raw_entries: Vec::new(),
+            };
+            let payload = serde_json::to_vec(&resp).map_err(|e| NetError::Io(e.to_string()))?;
+            return Ok(RpcFrame::new(METHOD_DISK_DISCOVER_BUCKET_ENTRIES, payload));
+        };
+
+        let mut object_keys = Vec::new();
+        let mut raw_entries = Vec::new();
+        let mut stack: Vec<WalkFrame> = top_entries
+            .into_iter()
+            .rev()
+            .map(WalkFrame::Visit)
+            .collect();
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                WalkFrame::Visit(rel) => {
+                    let full = format!("{}/{rel}", req.bucket);
+                    let children = match disk.list_dir(&full).await {
+                        Ok(children) => children,
+                        Err(DiskError::NotFound(_)) => continue,
+                        Err(DiskError::InvalidPath(_)) => {
+                            raw_entries.push(rel);
+                            continue;
+                        }
+                        Err(e) => return Err(NetError::Io(e.to_string())),
+                    };
+
+                    let mut is_obj_dir = children.iter().any(|c| {
+                        c == "xl.meta"
+                            || c == "xl.meta.bkp"
+                            || (c.starts_with(DELETE_RECEIPT_PREFIX) && c.ends_with(".json"))
+                    });
+                    if !is_obj_dir {
+                        for child in &children {
+                            let nested_bkp = format!("{full}/{child}/xl.meta.bkp");
+                            match disk.read_file(&nested_bkp).await {
+                                Ok(_) | Err(DiskError::InvalidPath(_)) => {
+                                    is_obj_dir = true;
+                                    break;
+                                }
+                                Err(DiskError::NotFound(_)) => {}
+                                Err(e) => return Err(NetError::Io(e.to_string())),
+                            }
+                        }
+                    }
+
+                    if is_obj_dir {
+                        object_keys.push(rel);
+                    } else if children.is_empty() {
+                        raw_entries.push(rel);
+                    } else {
+                        stack.push(WalkFrame::FinalizeDir {
+                            rel_path: rel.clone(),
+                            start_obj_len: object_keys.len(),
+                            start_raw_len: raw_entries.len(),
+                        });
+                        for child in children.into_iter().rev() {
+                            stack.push(WalkFrame::Visit(format!("{rel}/{child}")));
+                        }
+                    }
+                }
+                WalkFrame::FinalizeDir {
+                    rel_path,
+                    start_obj_len,
+                    start_raw_len,
+                } => {
+                    if object_keys.len() == start_obj_len {
+                        raw_entries.truncate(start_raw_len);
+                        raw_entries.push(rel_path);
+                    }
+                }
+            }
+        }
+
+        let resp = DiscoverBucketEntriesResp {
+            object_keys,
+            raw_entries,
+        };
+        let payload = serde_json::to_vec(&resp).map_err(|e| NetError::Io(e.to_string()))?;
+        Ok(RpcFrame::new(METHOD_DISK_DISCOVER_BUCKET_ENTRIES, payload))
     }
 
     async fn handle_bucket_exists(&self, req: BucketExistsReq) -> Result<RpcFrame, NetError> {
@@ -1626,113 +2208,158 @@ impl NodeRpcServer {
     async fn handle_adopt_commit(&self, req: AdoptCommitReq) -> Result<RpcFrame, NetError> {
         let disk = self.disk(req.drive_idx)?;
         let obj_dir = format!("{}/{}", req.bucket, req.key);
-        let entries = match disk.list_dir(&obj_dir).await {
-            Ok(entries) => entries,
-            Err(DiskError::NotFound(_)) => {
-                let status = AdoptCommitStatus::Adopted {
-                    adopted_superseded_meta: false,
-                    settled_rollback_backups: 0,
-                    removed_receipts: 0,
-                };
-                let payload =
-                    serde_json::to_vec(&status).map_err(|e| NetError::Io(e.to_string()))?;
-                return Ok(RpcFrame::new(METHOD_DISK_ADOPT_COMMIT, payload));
-            }
-            Err(e) => return Err(NetError::Io(e.to_string())),
-        };
-
-        let mut adopted_superseded_meta = false;
-        let mut settled_rollback_backups = 0usize;
-        let mut removed_receipts = 0usize;
-
-        let dst_meta = format!("{obj_dir}/xl.meta");
-        if let Ok(raw) = disk.read_file(&dst_meta).await
-            && let Ok(meta) = serde_json::from_slice::<XlMeta>(&raw)
-            && !meta.is_delete_marker
-        {
-            if req.receipt.kind == DeleteReceiptKind::WitnessOnly
-                || meta.generation >= req.receipt.delete_generation
-            {
-                let status = AdoptCommitStatus::OutdatedXLMeta {
-                    local_generation: meta.generation,
-                    local_version_id: meta.version_id,
-                    receipt_delete_generation: req.receipt.delete_generation,
-                    receipt_kind: req.receipt.kind,
-                };
-                let payload =
-                    serde_json::to_vec(&status).map_err(|e| NetError::Io(e.to_string()))?;
-                return Ok(RpcFrame::new(METHOD_DISK_ADOPT_COMMIT, payload));
-            }
-            let _ = disk.remove_file(&dst_meta).await;
-            if !meta.version_id.is_empty() {
-                let _ = disk
-                    .remove_dir_all(&format!("{obj_dir}/{}", meta.version_id))
-                    .await;
-            }
-            adopted_superseded_meta = true;
-        }
-
         let settle_max_gen = req
             .cleanup_max_delete_generation
             .max(req.receipt.delete_generation);
+        let Some(entries) = list_dir_optional(disk, &obj_dir).await? else {
+            if req.receipt.kind == DeleteReceiptKind::CommitAuthority && settle_max_gen > 0 {
+                persist_finalized_delete_watermark(disk, &req.bucket, &req.key, settle_max_gen)
+                    .await?;
+            }
+            prune_empty_obj_dir_and_fsync(disk, &req.bucket, &req.key).await?;
+            let status = AdoptCommitStatus::Adopted {
+                adopted_superseded_meta: false,
+                settled_rollback_backups: 0,
+                removed_receipts: 0,
+            };
+            let payload = serde_json::to_vec(&status).map_err(|e| NetError::Io(e.to_string()))?;
+            return Ok(RpcFrame::new(METHOD_DISK_ADOPT_COMMIT, payload));
+        };
+
+        // Validate xl.meta, flat xl.meta.bkp, receipts, and nested rollback backups BEFORE mutating disk.
+        let dst_meta = format!("{obj_dir}/xl.meta");
+        let meta_to_adopt = match read_file_optional(disk, &dst_meta).await? {
+            None => None,
+            Some(raw) => {
+                let meta: XlMeta = serde_json::from_slice(&raw).map_err(|e| {
+                    NetError::Io(format!("corrupt xl.meta during adopt_commit: {e}"))
+                })?;
+                if req.receipt.kind == DeleteReceiptKind::WitnessOnly
+                    || meta.generation >= req.receipt.delete_generation
+                {
+                    let status = AdoptCommitStatus::OutdatedXLMeta {
+                        local_generation: meta.generation,
+                        local_version_id: meta.version_id,
+                        receipt_delete_generation: req.receipt.delete_generation,
+                        receipt_kind: req.receipt.kind,
+                    };
+                    let payload =
+                        serde_json::to_vec(&status).map_err(|e| NetError::Io(e.to_string()))?;
+                    return Ok(RpcFrame::new(METHOD_DISK_ADOPT_COMMIT, payload));
+                }
+                Some(meta)
+            }
+        };
 
         let flat_bkp = format!("{obj_dir}/xl.meta.bkp");
-        if let Ok(raw) = disk.read_file(&flat_bkp).await
-            && let Ok(bkp) = serde_json::from_slice::<XlMeta>(&raw)
-            && bkp.generation < settle_max_gen
-        {
-            let _ = disk.remove_file(&flat_bkp).await;
-            if !bkp.version_id.is_empty() {
-                let _ = disk
-                    .remove_dir_all(&format!("{obj_dir}/{}", bkp.version_id))
-                    .await;
+        let flat_bkp_to_settle = match read_file_optional(disk, &flat_bkp).await? {
+            None => None,
+            Some(raw) => {
+                let bkp: XlMeta = serde_json::from_slice(&raw).map_err(|e| {
+                    NetError::Io(format!("corrupt xl.meta.bkp during adopt_commit: {e}"))
+                })?;
+                if req.receipt.kind != DeleteReceiptKind::CommitAuthority
+                    || bkp.generation >= settle_max_gen
+                {
+                    return Err(NetError::Io(format!(
+                        "refusing to settle flat xl.meta.bkp generation {} against receipt kind {:?} / gen {}",
+                        bkp.generation, req.receipt.kind, settle_max_gen
+                    )));
+                }
+                Some(bkp)
             }
-            settled_rollback_backups += 1;
-        }
+        };
 
+        let mut receipts_to_remove = Vec::new();
+        let mut nested_to_settle = Vec::new();
         for entry in entries {
             if entry == "xl.meta" || entry == "xl.meta.bkp" {
                 continue;
             }
             if entry.starts_with(DELETE_RECEIPT_PREFIX) && entry.ends_with(".json") {
                 let rcpt_path = format!("{obj_dir}/{entry}");
-                if let Ok(raw) = disk.read_file(&rcpt_path).await
-                    && let Ok(rcpt) = serde_json::from_slice::<DeleteReceipt>(&raw)
-                    && rcpt.delete_generation <= settle_max_gen
-                {
-                    let _ = disk.remove_file(&rcpt_path).await;
-                    removed_receipts += 1;
+                if let Some(raw) = read_file_optional(disk, &rcpt_path).await? {
+                    let rcpt: DeleteReceipt = serde_json::from_slice(&raw).map_err(|e| {
+                        NetError::Io(format!(
+                            "corrupt delete receipt {entry} during adopt_commit: {e}"
+                        ))
+                    })?;
+                    if rcpt.delete_generation <= settle_max_gen {
+                        receipts_to_remove.push(rcpt_path);
+                    }
                 }
                 continue;
             }
             let nested_bkp = format!("{obj_dir}/{entry}/xl.meta.bkp");
-            if let Ok(raw) = disk.read_file(&nested_bkp).await
-                && let Ok(rb) = serde_json::from_slice::<RollbackBackupMeta>(&raw)
-                && rb.is_pure_write_rollback
-                && rb.old_generation < settle_max_gen
-            {
-                let _ = disk.remove_dir_all(&format!("{obj_dir}/{entry}")).await;
-                if !rb.old_data_dir.is_empty() {
-                    let _ = disk
-                        .remove_dir_all(&format!("{obj_dir}/{}", rb.old_data_dir))
-                        .await;
+            match disk.read_file(&nested_bkp).await {
+                Ok(raw) => {
+                    let rb: RollbackBackupMeta = serde_json::from_slice(&raw).map_err(|e| {
+                        NetError::Io(format!(
+                            "corrupt rollback backup {entry}/xl.meta.bkp during adopt_commit: {e}"
+                        ))
+                    })?;
+                    if req.receipt.kind != DeleteReceiptKind::CommitAuthority
+                        || !rb.is_pure_write_rollback
+                        || rb.old_generation >= settle_max_gen
+                        || rb.new_generation >= settle_max_gen
+                    {
+                        return Err(NetError::Io(format!(
+                            "refusing to settle rollback backup {entry} (pure={}, old_gen={}, new_gen={}) against receipt kind {:?} / gen {}",
+                            rb.is_pure_write_rollback,
+                            rb.old_generation,
+                            rb.new_generation,
+                            req.receipt.kind,
+                            settle_max_gen
+                        )));
+                    }
+                    nested_to_settle.push((entry, rb));
                 }
-                if rb.new_generation < settle_max_gen && !rb.new_data_dir.is_empty() {
-                    let _ = disk
-                        .remove_dir_all(&format!("{obj_dir}/{}", rb.new_data_dir))
-                        .await;
-                }
-                settled_rollback_backups += 1;
+                Err(DiskError::NotFound(_)) => {}
+                Err(e) => return Err(NetError::Io(e.to_string())),
             }
         }
 
-        let remaining = disk.list_dir(&obj_dir).await.unwrap_or_default();
-        if remaining.is_empty() {
-            let _ = disk.remove_dir_all(&obj_dir).await;
-            let _ = disk.fsync_dir(&req.bucket).await;
-        } else {
-            let _ = disk.fsync_dir(&obj_dir).await;
+        if req.receipt.kind == DeleteReceiptKind::CommitAuthority && settle_max_gen > 0 {
+            persist_finalized_delete_watermark(disk, &req.bucket, &req.key, settle_max_gen).await?;
         }
+
+        let mut adopted_superseded_meta = false;
+        let mut settled_rollback_backups = 0usize;
+        let mut removed_receipts = 0usize;
+
+        if let Some(meta) = meta_to_adopt {
+            remove_file_idempotent(disk, &dst_meta).await?;
+            if !meta.version_id.is_empty() {
+                remove_dir_all_idempotent(disk, &format!("{obj_dir}/{}", meta.version_id)).await?;
+            }
+            adopted_superseded_meta = true;
+        }
+
+        if let Some(bkp) = flat_bkp_to_settle {
+            remove_file_idempotent(disk, &flat_bkp).await?;
+            if !bkp.version_id.is_empty() {
+                remove_dir_all_idempotent(disk, &format!("{obj_dir}/{}", bkp.version_id)).await?;
+            }
+            settled_rollback_backups += 1;
+        }
+
+        for rcpt_path in receipts_to_remove {
+            remove_file_idempotent(disk, &rcpt_path).await?;
+            removed_receipts += 1;
+        }
+
+        for (entry, rb) in nested_to_settle {
+            remove_dir_all_idempotent(disk, &format!("{obj_dir}/{entry}")).await?;
+            if !rb.old_data_dir.is_empty() {
+                remove_dir_all_idempotent(disk, &format!("{obj_dir}/{}", rb.old_data_dir)).await?;
+            }
+            if !rb.new_data_dir.is_empty() {
+                remove_dir_all_idempotent(disk, &format!("{obj_dir}/{}", rb.new_data_dir)).await?;
+            }
+            settled_rollback_backups += 1;
+        }
+
+        prune_empty_obj_dir_and_fsync(disk, &req.bucket, &req.key).await?;
 
         let status = AdoptCommitStatus::Adopted {
             adopted_superseded_meta,
@@ -1822,6 +2449,16 @@ impl RpcHandler for NodeRpcServer {
                     .map_err(|e| NetError::Io(e.to_string()))?;
                 self.handle_sweep_tmp(req).await
             }
+            METHOD_DISK_PREPARE_ABSENCE_DELETE => {
+                let req: PrepareAbsenceDeleteReq = serde_json::from_slice(&request.payload)
+                    .map_err(|e| NetError::Io(e.to_string()))?;
+                self.handle_prepare_absence_delete(req).await
+            }
+            METHOD_DISK_ROLLBACK_ABSENCE_DELETE => {
+                let req: RollbackAbsenceDeleteReq = serde_json::from_slice(&request.payload)
+                    .map_err(|e| NetError::Io(e.to_string()))?;
+                self.handle_rollback_absence_delete(req).await
+            }
             METHOD_DISK_ABSENCE_DELETE => {
                 let req: AbsenceDeleteReq = serde_json::from_slice(&request.payload)
                     .map_err(|e| NetError::Io(e.to_string()))?;
@@ -1846,6 +2483,11 @@ impl RpcHandler for NodeRpcServer {
                 let req: DeleteBucketReq = serde_json::from_slice(&request.payload)
                     .map_err(|e| NetError::Io(e.to_string()))?;
                 self.handle_delete_bucket(req).await
+            }
+            METHOD_DISK_DISCOVER_BUCKET_ENTRIES => {
+                let req: DiscoverBucketEntriesReq = serde_json::from_slice(&request.payload)
+                    .map_err(|e| NetError::Io(e.to_string()))?;
+                self.handle_discover_bucket_entries(req).await
             }
             METHOD_DISK_BUCKET_EXISTS => {
                 let req: BucketExistsReq = serde_json::from_slice(&request.payload)
@@ -1936,6 +2578,8 @@ pub struct SimCluster {
     pub probes: ProbeRegistry,
     pub mrf_intents: Arc<Mutex<Vec<MrfIntent>>>,
     pub read_repair_intents: Arc<Mutex<Vec<MrfIntent>>>,
+    pub delete_recovery_set_id: ErasureSetId,
+    pub delete_recovery: Arc<Mutex<DeleteRecoveryRuntime>>,
     multipart_sessions: BTreeMap<String, MultipartSession>,
 }
 
@@ -2053,7 +2697,11 @@ impl SimCluster {
             nodes.insert(node_id, env);
         }
 
-        Self {
+        let default_set_id = ErasureSetId {
+            pool_idx: 0,
+            set_idx: 0,
+        };
+        let cluster = Self {
             topology,
             clock,
             rng,
@@ -2065,8 +2713,161 @@ impl SimCluster {
             probes,
             mrf_intents: Arc::new(Mutex::new(Vec::new())),
             read_repair_intents: Arc::new(Mutex::new(Vec::new())),
+            delete_recovery_set_id: default_set_id,
+            delete_recovery: Arc::new(Mutex::new(DeleteRecoveryRuntime::new(
+                DeleteRecoveryRuntimeMode::Fixed,
+            ))),
             multipart_sessions: BTreeMap::new(),
+        };
+        if media.is_some() {
+            cluster.rehydrate_delete_recovery_from_durable_media(0);
         }
+        cluster
+    }
+
+    /// Assign the `(pool_idx, set_idx)` identity of this erasure set and re-scope
+    /// any pending delete-recovery hints owned by this cluster.
+    pub fn set_erasure_set_id(&mut self, set_id: ErasureSetId) {
+        let old = self.delete_recovery_set_id;
+        self.delete_recovery_set_id = set_id;
+        if old != set_id {
+            let mut rt = self
+                .delete_recovery
+                .lock()
+                .expect("delete_recovery lock poisoned");
+            rt.rekey_set_id(old, set_id);
+        }
+    }
+
+    /// Switch the wired `DeleteRecoveryRuntime` execution mode (e.g. for legacy negative controls).
+    pub fn set_delete_recovery_mode(&self, mode: DeleteRecoveryRuntimeMode) {
+        self.delete_recovery
+            .lock()
+            .expect("delete_recovery lock poisoned")
+            .set_mode(mode);
+    }
+
+    /// Scan durable `.delete-receipt-*.json` artifacts across every drive in this cluster
+    /// and enqueue pending delete-recovery hints into the wired runtime.
+    pub fn rehydrate_delete_recovery_from_durable_media(&self, now_ms: u64) -> usize {
+        let receipts = self.scan_durable_delete_receipts();
+        let mut rt = self
+            .delete_recovery
+            .lock()
+            .expect("delete_recovery lock poisoned");
+        let set_id = self.delete_recovery_set_id;
+        let mut count = 0usize;
+        for ((bucket, key), max_del_gen) in receipts {
+            rt.enqueue_hint(set_id, bucket, key, max_del_gen, now_ms);
+            count += 1;
+        }
+        count
+    }
+
+    /// Enumerate durable pending `(bucket, key) -> max_delete_generation` receipts across drives.
+    pub fn scan_durable_delete_receipts(&self) -> BTreeMap<(String, String), u64> {
+        let mut out: BTreeMap<(String, String), u64> = BTreeMap::new();
+        for env in self.nodes.values() {
+            for disk in &env.disks {
+                if disk.is_offline() {
+                    continue;
+                }
+                for path in disk.all_files() {
+                    if path.starts_with(".rustfs.sys/") {
+                        continue;
+                    }
+                    let Some(file_name) = path.rsplit('/').next() else {
+                        continue;
+                    };
+                    if !(file_name.starts_with(DELETE_RECEIPT_PREFIX)
+                        && file_name.ends_with(".json"))
+                    {
+                        continue;
+                    }
+                    let Some(raw) = disk.read_durable_file_sync(&path) else {
+                        continue;
+                    };
+                    if let Ok(rcpt) = serde_json::from_slice::<DeleteReceipt>(&raw) {
+                        out.entry((rcpt.bucket, rcpt.key))
+                            .and_modify(|g| *g = (*g).max(rcpt.delete_generation))
+                            .or_insert(rcpt.delete_generation);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Enqueue a pending delete-recovery hint directly on this cluster's wired runtime.
+    pub fn enqueue_delete_recovery_hint(
+        &self,
+        bucket: impl Into<String>,
+        key: impl Into<String>,
+        delete_generation: u64,
+        now_ms: u64,
+    ) {
+        self.delete_recovery
+            .lock()
+            .expect("delete_recovery lock poisoned")
+            .enqueue_hint(
+                self.delete_recovery_set_id,
+                bucket,
+                key,
+                delete_generation,
+                now_ms,
+            );
+    }
+
+    /// Notify this cluster's wired `DeleteRecoveryRuntime` that a remote peer returned.
+    pub fn notify_remote_peer_returned(&self, peer_node: &str, now_ms: u64) -> usize {
+        self.delete_recovery
+            .lock()
+            .expect("delete_recovery lock poisoned")
+            .on_remote_peer_returned(self.delete_recovery_set_id, peer_node, now_ms)
+    }
+
+    /// Snapshot metrics from this cluster's wired `DeleteRecoveryRuntime`.
+    pub fn delete_recovery_metrics(&self) -> DeleteRecoveryRuntimeMetrics {
+        self.delete_recovery
+            .lock()
+            .expect("delete_recovery lock poisoned")
+            .metrics()
+    }
+
+    /// Snapshot pending hints from this cluster's wired `DeleteRecoveryRuntime`.
+    pub fn delete_recovery_pending_hints(&self) -> Vec<DeleteRecoveryHint> {
+        self.delete_recovery
+            .lock()
+            .expect("delete_recovery lock poisoned")
+            .pending_for_set(self.delete_recovery_set_id)
+    }
+
+    /// Poll all due hints on this cluster's wired `DeleteRecoveryRuntime` without
+    /// holding the mutex across `.await` boundaries.
+    pub async fn poll_delete_recovery(
+        &self,
+        via_node: &str,
+        now_ms: u64,
+    ) -> Vec<DeleteRecoveryStepResult> {
+        let set_id = self.delete_recovery_set_id;
+        let (mode, due_hints) = {
+            let mut rt = self
+                .delete_recovery
+                .lock()
+                .expect("delete_recovery lock poisoned");
+            (rt.mode, rt.take_due_hints(set_id, now_ms))
+        };
+        let mut results = Vec::new();
+        for (map_key, hint) in due_hints {
+            let step =
+                DeleteRecoveryRuntime::execute_hint(mode, set_id, self, via_node, &hint).await;
+            let mut rt = self
+                .delete_recovery
+                .lock()
+                .expect("delete_recovery lock poisoned");
+            results.push(rt.apply_hint_execution(map_key, hint, step, now_ms));
+        }
+        results
     }
 
     /// Drain pending write/delete-path MRF repair intents emitted by degraded quorums.
@@ -2221,9 +3022,12 @@ impl SimCluster {
         }
     }
 
-    /// Bring a previously crashed node back online.
+    /// Bring a previously crashed node back online and wake any `MissingQuorum`
+    /// delete-recovery waiters on this erasure set.
     pub fn restart_node(&self, node_id: &str) {
         self.network.set_node_down(node_id, false);
+        let now_ms = self.clock.now_instant().0 / 1_000_000;
+        let _ = self.notify_remote_peer_returned(node_id, now_ms);
     }
 
     /// Take a single drive offline or back online.
@@ -2299,6 +3103,7 @@ impl SimCluster {
     pub fn heal_infrastructure(&self) {
         self.network.heal_all();
         self.clock.clear_faults();
+        let now_ms = self.clock.now_instant().0 / 1_000_000;
         for (node_id, env) in &self.nodes {
             self.network.set_node_down(node_id, false);
             for disk in &env.disks {
@@ -2306,6 +3111,7 @@ impl SimCluster {
                 disk.set_gray_slowdown(1);
                 disk.set_capacity_bytes(None);
             }
+            let _ = self.notify_remote_peer_returned(node_id, now_ms);
         }
     }
 
@@ -2316,6 +3122,25 @@ impl SimCluster {
         key: &str,
         include_data: bool,
     ) -> (usize, Vec<(usize, XlMeta, Option<Vec<u8>>)>) {
+        let (responded, _corrupt, found, _watermarks) = self
+            .read_all_metas_detailed(via_node, bucket, key, include_data, false)
+            .await;
+        (responded, found)
+    }
+
+    async fn read_all_metas_detailed(
+        &self,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+        include_data: bool,
+        include_watermark: bool,
+    ) -> (
+        usize,
+        usize,
+        Vec<(usize, XlMeta, Option<Vec<u8>>)>,
+        Vec<u64>,
+    ) {
         let slots = self.drive_slots();
         let io_class = current_io_class();
         let mut join_set = tokio::task::JoinSet::new();
@@ -2327,6 +3152,7 @@ impl SimCluster {
                 bucket: bucket.to_string(),
                 key: key.to_string(),
                 include_data,
+                include_watermark,
             };
             let payload = serde_json::to_vec(&req).expect("serialize ReadShardReq");
             join_set.spawn(with_io_class(io_class, async move {
@@ -2343,27 +3169,44 @@ impl SimCluster {
         }
 
         let mut responded = 0usize;
+        let mut corrupt_count = 0usize;
         let mut found = Vec::new();
+        let mut watermarks = Vec::new();
         for (node_id, drive_idx, global_idx, res) in ordered.into_iter().flatten() {
             if let Ok(frame) = res
                 && let Ok(resp) = serde_json::from_slice::<ReadShardResp>(&frame.payload)
             {
                 responded += 1;
                 match resp {
-                    ReadShardResp::Found { meta, shard_bytes } => {
+                    ReadShardResp::Found {
+                        meta,
+                        shard_bytes,
+                        delete_watermark,
+                    } => {
+                        if delete_watermark > 0 {
+                            watermarks.push(delete_watermark);
+                        }
                         found.push((global_idx, meta, shard_bytes));
                     }
-                    ReadShardResp::CorruptMeta => {
+                    ReadShardResp::CorruptMeta { delete_watermark } => {
+                        corrupt_count += 1;
+                        if delete_watermark > 0 {
+                            watermarks.push(delete_watermark);
+                        }
                         self.probes.reachable(
                             "ecstore.xl_meta_bitrot_detected",
                             json!({"bucket": bucket, "key": key, "node": node_id, "drive": drive_idx}),
                         );
                     }
-                    ReadShardResp::NotFound => {}
+                    ReadShardResp::NotFound { delete_watermark } => {
+                        if delete_watermark > 0 {
+                            watermarks.push(delete_watermark);
+                        }
+                    }
                 }
             }
         }
-        (responded, found)
+        (responded, corrupt_count, found, watermarks)
     }
 
     /// Execute an erasure-coded `PutObject` with optional conditional headers.
@@ -2429,6 +3272,9 @@ impl SimCluster {
 
     /// Roll back an exact copied version on the destination cluster when a pool
     /// move aborts after detecting a concurrent source overwrite or delete.
+    ///
+    /// Requires sufficient read evidence and confirmed durable rollback on every
+    /// matching drive; returns a retryable error whenever cleanup cannot be verified.
     pub(crate) async fn abort_copied_version(
         &self,
         via_node: &str,
@@ -2445,12 +3291,38 @@ impl SimCluster {
             .await
             .map_err(|e| StoreError::LockUnavailable(e.to_string()))?;
 
-        let (_responded, found) = self.read_all_metas(via_node, bucket, key, false).await;
+        let result = self
+            .abort_copied_version_locked(via_node, bucket, key, generation, version_id)
+            .await;
+        lock_client.release(&lease).await;
+        result
+    }
+
+    async fn abort_copied_version_locked(
+        &self,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+        generation: u64,
+        version_id: &str,
+    ) -> Result<(), StoreError> {
+        let (responded, corrupt_count, found, _) = self
+            .read_all_metas_detailed(via_node, bucket, key, false, false)
+            .await;
+        if responded < self.topology.read_quorum {
+            return Err(StoreError::ReadQuorumNotMet {
+                healthy: responded,
+                required: self.topology.read_quorum,
+            });
+        }
         let matching_slots: BTreeSet<usize> = found
             .iter()
             .filter(|(_, meta, _)| meta.generation == generation && meta.version_id == version_id)
             .map(|(global_idx, _, _)| *global_idx)
             .collect();
+
+        let mut rollback_acked = 0usize;
+        let mut rollback_failed = 0usize;
         for (node_id, drive_idx, global_idx) in self.drive_slots() {
             if !matching_slots.contains(&global_idx) {
                 continue;
@@ -2460,18 +3332,40 @@ impl SimCluster {
                 bucket: bucket.to_string(),
                 key: key.to_string(),
                 failed_generation: generation,
+                expected_version_id: Some(version_id.to_string()),
             };
             let rb_bytes = serde_json::to_vec(&rb).expect("serialize RollbackMetaReq");
-            let _ = self
+            match self
                 .network
                 .call(
                     via_node,
                     &node_id,
                     RpcFrame::new(METHOD_DISK_ROLLBACK, rb_bytes),
                 )
-                .await;
+                .await
+            {
+                Ok(_) => rollback_acked += 1,
+                Err(_) => rollback_failed += 1,
+            }
         }
-        lock_client.release(&lease).await;
+        if rollback_failed > 0 {
+            return Err(StoreError::WriteQuorumNotMet {
+                acked: rollback_acked,
+                required: matching_slots.len(),
+            });
+        }
+        if corrupt_count > 0 {
+            return Err(StoreError::ReadQuorumNotMet {
+                healthy: responded.saturating_sub(corrupt_count),
+                required: self.topology.total_drives,
+            });
+        }
+        if responded < self.topology.total_drives {
+            return Err(StoreError::MissingQuorum {
+                reachable: responded,
+                required: self.topology.total_drives,
+            });
+        }
         Ok(())
     }
 
@@ -2527,7 +3421,10 @@ impl SimCluster {
             (Some(lease), token)
         };
 
-        let (responded, found) = self.read_all_metas(via_node, bucket, key, false).await;
+        let (responded, _corrupt, found, watermarks) = self
+            .read_all_metas_detailed(via_node, bucket, key, false, true)
+            .await;
+        let max_delete_watermark = watermarks.iter().copied().max().unwrap_or(0);
         let read_quorum_failed = responded < self.topology.read_quorum;
         self.probes.sometimes(
             "ecstore.quorum_rejection",
@@ -2547,7 +3444,14 @@ impl SimCluster {
         let current_latest = found
             .iter()
             .max_by_key(|(_, m, _)| m.generation)
-            .map(|(_, m, _)| m.clone());
+            .map(|(_, m, _)| m.clone())
+            .filter(|meta| {
+                watermarks
+                    .iter()
+                    .filter(|&&wm| wm > meta.generation)
+                    .count()
+                    < self.topology.write_quorum
+            });
 
         // Enforce S3 conditional write headers (`If-None-Match: *` and `If-Match`).
         if conditions.if_none_match_any
@@ -2584,14 +3488,15 @@ impl SimCluster {
             }
         }
 
+        let max_seen_gen = found
+            .iter()
+            .map(|(_, m, _)| m.generation)
+            .max()
+            .unwrap_or(0)
+            .max(max_delete_watermark);
         let (next_gen, version_id) = match copied_version {
             Some((generation, version_id)) => (generation, version_id.to_owned()),
-            None => (
-                current_latest
-                    .as_ref()
-                    .map_or(1, |meta| meta.generation + 1),
-                self.rng.gen_uuid_v4().to_string(),
-            ),
+            None => (max_seen_gen + 1, self.rng.gen_uuid_v4().to_string()),
         };
         let tx_id = self.rng.gen_uuid_v4().to_string();
         let payload_sha256 = sha256_hex(payload);
@@ -2831,6 +3736,7 @@ impl SimCluster {
                 bucket: bucket.to_string(),
                 key: key.to_string(),
                 failed_generation: next_gen,
+                expected_version_id: Some(version_id.clone()),
             };
             let rb_bytes = serde_json::to_vec(&rb).expect("serialize RollbackMetaReq");
             let _ = self
@@ -2871,7 +3777,9 @@ impl SimCluster {
             let _ = self.read_all_metas(via_node, bucket, key, false).await;
             tokio::task::yield_now().await;
         }
-        let (responded, found) = self.read_all_metas(via_node, bucket, key, true).await;
+        let (responded, _corrupt, found, watermarks) = self
+            .read_all_metas_detailed(via_node, bucket, key, true, true)
+            .await;
         let read_quorum_failed = responded < self.topology.read_quorum;
         self.probes.sometimes(
             "ecstore.quorum_rejection",
@@ -2921,6 +3829,14 @@ impl SimCluster {
         let mut skipped_higher_votes = 0usize;
         for top_entries in ordered_candidates {
             let canonical = &top_entries[0].1;
+            if watermarks
+                .iter()
+                .filter(|&&wm| wm > canonical.generation)
+                .count()
+                >= self.topology.write_quorum
+            {
+                return Err(StoreError::NotFound(format!("{bucket}/{key}")));
+            }
             let votes = top_entries.len();
             let max_possible = votes + skipped_higher_votes + unreachable;
 
@@ -3033,7 +3949,9 @@ impl SimCluster {
         bucket: &str,
         key: &str,
     ) -> Result<Option<XlMeta>, StoreError> {
-        let (responded, found) = self.read_all_metas(via_node, bucket, key, false).await;
+        let (responded, _corrupt, found, watermarks) = self
+            .read_all_metas_detailed(via_node, bucket, key, false, true)
+            .await;
         if responded < self.topology.read_quorum {
             return Err(StoreError::ReadQuorumNotMet {
                 healthy: responded,
@@ -3051,6 +3969,14 @@ impl SimCluster {
         let mut skipped_higher_votes = 0usize;
         for (_gen, entries) in by_gen.into_iter().rev() {
             let canonical = &entries[0].1;
+            if watermarks
+                .iter()
+                .filter(|&&wm| wm > canonical.generation)
+                .count()
+                >= self.topology.write_quorum
+            {
+                return Ok(None);
+            }
             let votes = entries.len();
             let max_possible = votes + skipped_higher_votes + unreachable;
             if max_possible < self.topology.write_quorum {
@@ -3088,7 +4014,9 @@ impl SimCluster {
         bucket: &str,
         key: &str,
     ) -> Result<HeadResult, StoreError> {
-        let (responded, found) = self.read_all_metas(via_node, bucket, key, false).await;
+        let (responded, _corrupt, found, watermarks) = self
+            .read_all_metas_detailed(via_node, bucket, key, false, true)
+            .await;
         if responded < self.topology.read_quorum {
             return Err(StoreError::ReadQuorumNotMet {
                 healthy: responded,
@@ -3104,6 +4032,14 @@ impl SimCluster {
         }
         for (_gen, entries) in by_gen.into_iter().rev() {
             let canonical = &entries[0].1;
+            if watermarks
+                .iter()
+                .filter(|&&wm| wm > canonical.generation)
+                .count()
+                >= self.topology.write_quorum
+            {
+                return Err(StoreError::NotFound(format!("{bucket}/{key}")));
+            }
             if canonical.is_delete_marker {
                 if entries.len() >= self.topology.write_quorum {
                     return Err(StoreError::NotFound(format!("{bucket}/{key}")));
@@ -3854,7 +4790,7 @@ impl SimCluster {
                 quorum_data_dir: quorum_meta.version_id.clone(),
             };
             let payload = serde_json::to_vec(&req).expect("serialize ReclaimRollbackReq");
-            if let Ok(frame) = self
+            let frame = self
                 .network
                 .call(
                     via_node,
@@ -3862,10 +4798,18 @@ impl SimCluster {
                     RpcFrame::new(METHOD_DISK_RECLAIM_ROLLBACK, payload),
                 )
                 .await
-                && let Ok(resp) = serde_json::from_slice::<ReclaimRollbackResp>(&frame.payload)
-            {
-                total_reclaimed += resp.reclaimed_backups;
-            }
+                .map_err(|e| {
+                    StoreError::Internal(format!(
+                        "reclaim_rollback RPC failed on {node_id}:{drive_idx}: {e}"
+                    ))
+                })?;
+            let resp: ReclaimRollbackResp =
+                serde_json::from_slice(&frame.payload).map_err(|e| {
+                    StoreError::Internal(format!(
+                        "decode ReclaimRollbackResp failed on {node_id}:{drive_idx}: {e}"
+                    ))
+                })?;
+            total_reclaimed += resp.reclaimed_backups;
         }
         if total_reclaimed > 0 {
             self.probes.reachable(
@@ -3883,9 +4827,104 @@ impl SimCluster {
         Ok(total_reclaimed)
     }
 
+    /// Phase 1 of unversioned absence-delete: establish a durable delete-decision watermark
+    /// across write quorum WITHOUT unlinking any `xl.meta` or data shards. On sub-quorum
+    /// failure, rolls back tentative decisions so all committed object shards stay intact.
+    async fn prepare_absence_delete_quorum(
+        &self,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+    ) -> Result<(u64, Vec<ShardReadEntry>), StoreError> {
+        let (responded, _corrupt, found, watermarks) = self
+            .read_all_metas_detailed(via_node, bucket, key, false, true)
+            .await;
+        if responded < self.topology.write_quorum {
+            return Err(StoreError::WriteQuorumNotMet {
+                acked: responded,
+                required: self.topology.write_quorum,
+            });
+        }
+        let max_meta_gen = found
+            .iter()
+            .map(|(_, m, _)| m.generation)
+            .max()
+            .unwrap_or(0);
+        let max_watermark = watermarks.iter().copied().max().unwrap_or(0);
+        let delete_generation = max_meta_gen.max(max_watermark) + 1;
+        let tx_id = self.rng.gen_uuid_v4().to_string();
+
+        let mut prepared_acked = 0usize;
+        let mut prepared_reply_lost = 0usize;
+        let mut prepared_slots = Vec::new();
+        for (node_id, drive_idx, _) in self.drive_slots() {
+            let req = PrepareAbsenceDeleteReq {
+                drive_idx,
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                delete_generation,
+                tx_id: tx_id.clone(),
+            };
+            let payload = serde_json::to_vec(&req).expect("serialize PrepareAbsenceDeleteReq");
+            match self
+                .network
+                .call(
+                    via_node,
+                    &node_id,
+                    RpcFrame::new(METHOD_DISK_PREPARE_ABSENCE_DELETE, payload),
+                )
+                .await
+            {
+                Ok(_) => {
+                    prepared_acked += 1;
+                    prepared_slots.push((node_id, drive_idx));
+                }
+                Err(NetError::ReplyLost { .. }) => {
+                    prepared_reply_lost += 1;
+                    prepared_slots.push((node_id, drive_idx));
+                }
+                Err(_) => {}
+            }
+        }
+
+        if prepared_acked < self.topology.write_quorum {
+            if prepared_acked + prepared_reply_lost >= self.topology.write_quorum {
+                return Err(StoreError::Indeterminate {
+                    generation: delete_generation,
+                    version_id: tx_id,
+                });
+            }
+            for (node_id, drive_idx) in prepared_slots {
+                let rb = RollbackAbsenceDeleteReq {
+                    drive_idx,
+                    bucket: bucket.to_string(),
+                    key: key.to_string(),
+                    tx_id: tx_id.clone(),
+                };
+                let payload = serde_json::to_vec(&rb).expect("serialize RollbackAbsenceDeleteReq");
+                let _ = self
+                    .network
+                    .call(
+                        via_node,
+                        &node_id,
+                        RpcFrame::new(METHOD_DISK_ROLLBACK_ABSENCE_DELETE, payload),
+                    )
+                    .await;
+            }
+            return Err(StoreError::WriteQuorumNotMet {
+                acked: prepared_acked,
+                required: self.topology.write_quorum,
+            });
+        }
+
+        Ok((delete_generation, found))
+    }
+
     /// Execute an unversioned committed absence-delete across write quorum drives:
-    /// removes `xl.meta` and live data shards on all reachable drives and returns the
-    /// committed `delete_generation` (`superseded_generation + 1`) used by delete recovery.
+    /// first establishes a durable delete-decision watermark across write quorum
+    /// (preserving all data shards on any sub-quorum failure), then removes `xl.meta`
+    /// and live data shards on all reachable drives and returns the committed
+    /// `delete_generation` (`superseded_generation + 1`) used by delete recovery.
     pub async fn delete_object_unversioned_absence(
         &self,
         via_node: &str,
@@ -3900,20 +4939,22 @@ impl SimCluster {
             .await
             .map_err(|e| StoreError::LockUnavailable(e.to_string()))?;
 
-        let (responded, found) = self.read_all_metas(via_node, bucket, key, false).await;
-        if responded < self.topology.write_quorum {
-            lock_client.release(&lease).await;
-            return Err(StoreError::WriteQuorumNotMet {
-                acked: responded,
-                required: self.topology.write_quorum,
-            });
-        }
-        let delete_generation = found
-            .iter()
-            .map(|(_, m, _)| m.generation)
-            .max()
-            .unwrap_or(0)
-            + 1;
+        let result = self
+            .delete_object_unversioned_absence_locked(via_node, bucket, key)
+            .await;
+        lock_client.release(&lease).await;
+        result
+    }
+
+    async fn delete_object_unversioned_absence_locked(
+        &self,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+    ) -> Result<u64, StoreError> {
+        let (delete_generation, _found) = self
+            .prepare_absence_delete_quorum(via_node, bucket, key)
+            .await?;
 
         let mut acked = 0usize;
         for (node_id, drive_idx, _) in self.drive_slots() {
@@ -3938,7 +4979,6 @@ impl SimCluster {
                 acked += 1;
             }
         }
-        lock_client.release(&lease).await;
         if acked < self.topology.write_quorum {
             return Err(StoreError::WriteQuorumNotMet {
                 acked,
@@ -3949,15 +4989,41 @@ impl SimCluster {
     }
 
     /// Reconcile lagging drives after a committed unversioned absence-delete (Bugs #15 & #18B):
+    /// - Holds the key's distributed namespace lock across `InspectKeyDir -> SettleAbsence`
+    ///   so concurrent `PUT`s cannot race between inspection and settlement.
     /// - Adopts strictly older superseded null generations (`local_gen < delete_generation`,
     ///   even when a lagging drive missed an intermediate partitioned overwrite) instead of
     ///   parking as `BlockedDeleteGenerationConflict`.
     /// - Settles pure write rollback backups (`rollback_dir/xl.meta.bkp` and flat `xl.meta.bkp`)
-    ///   so `delete_bucket` succeeds cleanly without `DeleteRecoveryLegacyAmbiguous`.
-    /// - Fails closed with `BlockedDeleteGenerationConflict` on strictly newer/unproven live
-    ///   generations (`local_gen >= delete_generation`) and with `DeleteRecoveryLegacyAmbiguous`
-    ///   on unknown non-rollback legacy residue.
+    ///   strictly older than `delete_generation` (`old_generation < delete_generation` AND
+    ///   `new_generation < delete_generation`) so `delete_bucket` succeeds cleanly without
+    ///   `DeleteRecoveryLegacyAmbiguous`.
+    /// - Fails closed with `BlockedDeleteGenerationConflict` on newer/concurrent metadata
+    ///   (`local_gen >= delete_generation`, including delete markers) and with
+    ///   `DeleteRecoveryLegacyAmbiguous` on unknown non-rollback legacy residue or newer backups.
     pub async fn recover_unversioned_delete(
+        &self,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+        delete_generation: u64,
+    ) -> Result<DeleteRecoveryOutcome, StoreError> {
+        let resource = format!("{bucket}/{key}");
+        let lock_client = self.lock_client(via_node);
+        let owner = format!("recover-del-{via_node}-{}", self.rng.gen_uuid_v4());
+        let lease = lock_client
+            .acquire(&resource, &owner, DEFAULT_MAX_LEASE_TTL_MS, false)
+            .await
+            .map_err(|e| StoreError::LockUnavailable(e.to_string()))?;
+
+        let result = self
+            .recover_unversioned_delete_locked(via_node, bucket, key, delete_generation)
+            .await;
+        lock_client.release(&lease).await;
+        result
+    }
+
+    async fn recover_unversioned_delete_locked(
         &self,
         via_node: &str,
         bucket: &str,
@@ -3998,11 +5064,17 @@ impl SimCluster {
                 required: self.topology.write_quorum,
             });
         }
+        if responded < self.topology.total_drives {
+            return Err(StoreError::MissingQuorum {
+                reachable: responded,
+                required: self.topology.total_drives,
+            });
+        }
 
-        // Guard 1: Any live generation >= delete_generation MUST fail closed as conflict!
+        // Guard 1: Any xl.meta (live object OR delete marker) with generation >= delete_generation
+        // MUST fail closed as BlockedDeleteGenerationConflict!
         for (_, _, _, resp) in &inspected {
             if let Some(ref meta) = resp.meta
-                && !meta.is_delete_marker
                 && meta.generation >= delete_generation
             {
                 self.probes.reachable(
@@ -4011,6 +5083,7 @@ impl SimCluster {
                         "bucket": bucket,
                         "key": key,
                         "conflicting_generation": meta.generation,
+                        "is_delete_marker": meta.is_delete_marker,
                         "delete_generation": delete_generation,
                     }),
                 );
@@ -4021,7 +5094,8 @@ impl SimCluster {
             }
         }
 
-        // Guard 2: Any unknown/non-rollback legacy residue or corrupt metadata MUST fail closed!
+        // Guard 2: Any unknown/non-rollback legacy residue, corrupt metadata, or backup at/beyond
+        // delete_generation MUST fail closed BEFORE deleting anything!
         for (_, _, global_idx, resp) in &inspected {
             if resp.corrupt_meta {
                 self.probes.reachable(
@@ -4031,6 +5105,16 @@ impl SimCluster {
                 return Ok(DeleteRecoveryOutcome::DeleteRecoveryLegacyAmbiguous {
                     drive_slot: *global_idx,
                     residue_entry: "xl.meta".to_string(),
+                });
+            }
+            if resp.is_raw_file {
+                self.probes.reachable(
+                    "ecstore.delete_recovery_legacy_ambiguous",
+                    json!({"bucket": bucket, "key": key, "slot": global_idx, "entry": key}),
+                );
+                return Ok(DeleteRecoveryOutcome::DeleteRecoveryLegacyAmbiguous {
+                    drive_slot: *global_idx,
+                    residue_entry: key.to_string(),
                 });
             }
             if let Some(unknown) = resp.other_entries.first() {
@@ -4043,8 +5127,30 @@ impl SimCluster {
                     residue_entry: unknown.clone(),
                 });
             }
+            if let Some(ref flat_bkp) = resp.flat_bkp_meta
+                && flat_bkp.generation >= delete_generation
+            {
+                self.probes.reachable(
+                    "ecstore.delete_recovery_legacy_ambiguous",
+                    json!({
+                        "bucket": bucket,
+                        "key": key,
+                        "slot": global_idx,
+                        "entry": "xl.meta.bkp",
+                        "flat_bkp_generation": flat_bkp.generation,
+                        "delete_generation": delete_generation,
+                    }),
+                );
+                return Ok(DeleteRecoveryOutcome::DeleteRecoveryLegacyAmbiguous {
+                    drive_slot: *global_idx,
+                    residue_entry: "xl.meta.bkp".to_string(),
+                });
+            }
             for (rb_dir, rb) in &resp.rollback_backups {
-                if !rb.is_pure_write_rollback || rb.old_generation >= delete_generation {
+                if !rb.is_pure_write_rollback
+                    || rb.old_generation >= delete_generation
+                    || rb.new_generation >= delete_generation
+                {
                     self.probes.reachable(
                         "ecstore.delete_recovery_legacy_ambiguous",
                         json!({"bucket": bucket, "key": key, "slot": global_idx, "entry": rb_dir}),
@@ -4071,7 +5177,7 @@ impl SimCluster {
                 delete_generation,
             };
             let payload = serde_json::to_vec(&req).expect("serialize SettleAbsenceReq");
-            if let Ok(frame) = self
+            let frame = self
                 .network
                 .call(
                     via_node,
@@ -4079,13 +5185,21 @@ impl SimCluster {
                     RpcFrame::new(METHOD_DISK_SETTLE_ABSENCE, payload),
                 )
                 .await
-                && let Ok(settle) = serde_json::from_slice::<SettleAbsenceResp>(&frame.payload)
-            {
-                if settle.adopted_superseded_meta {
-                    superseded_drives_adopted += 1;
-                }
-                rollback_backups_settled += settle.settled_rollback_backups;
+                .map_err(|e| {
+                    StoreError::Internal(format!(
+                        "settle_absence RPC failed on {node_id}:{drive_idx}: {e}"
+                    ))
+                })?;
+            let settle: SettleAbsenceResp =
+                serde_json::from_slice(&frame.payload).map_err(|e| {
+                    StoreError::Internal(format!(
+                        "decode SettleAbsenceResp failed on {node_id}:{drive_idx}: {e}"
+                    ))
+                })?;
+            if settle.adopted_superseded_meta {
+                superseded_drives_adopted += 1;
             }
+            rollback_backups_settled += settle.settled_rollback_backups;
         }
         if superseded_drives_adopted > 0 {
             self.probes.reachable(
@@ -4116,7 +5230,8 @@ impl SimCluster {
     }
 
     /// Delete an empty bucket across every drive in the erasure set, failing closed with
-    /// `BucketNotEmpty` if any drive still retains object directories or residue.
+    /// `BucketNotEmpty` if any drive still retains object directories or residue in either
+    /// Phase 1 (dry run) or Phase 2 (commit).
     pub async fn delete_bucket(
         &self,
         via_node: &str,
@@ -4149,15 +5264,16 @@ impl SimCluster {
                 });
             }
         }
-        // Phase 2: All drives verified empty -> durably delete bucket directory everywhere.
-        for (node_id, drive_idx, _) in slots {
+        // Phase 2: All drives verified empty -> durably delete bucket directory everywhere,
+        // checking commit-phase `remaining` in case a concurrent PUT raced after dry-run.
+        for (node_id, drive_idx, global_idx) in slots {
             let req = DeleteBucketReq {
                 drive_idx,
                 bucket: bucket.to_string(),
                 dry_run: false,
             };
             let payload = serde_json::to_vec(&req).expect("serialize DeleteBucketReq");
-            let _ = self
+            let frame = self
                 .network
                 .call(
                     via_node,
@@ -4166,6 +5282,14 @@ impl SimCluster {
                 )
                 .await
                 .map_err(|e| StoreError::Internal(e.to_string()))?;
+            let resp: DeleteBucketResp = serde_json::from_slice(&frame.payload)
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            if !resp.remaining.is_empty() {
+                return Ok(DeleteBucketOutcome::BucketNotEmpty {
+                    drive_slot: global_idx,
+                    remaining: resp.remaining,
+                });
+            }
         }
         Ok(DeleteBucketOutcome::Deleted)
     }
@@ -4256,8 +5380,10 @@ impl SimCluster {
         Ok(())
     }
 
-    /// Execute a quorum unversioned absence-delete that durably persists a delete-recovery receipt
-    /// whenever any drive/peer in the erasure set was unreachable during the delete (Bugs #22B/C).
+    /// Execute a quorum unversioned absence-delete that establishes a durable delete decision
+    /// before unlinking shards, persists a delete-recovery receipt whenever any drive/peer in
+    /// the erasure set was unreachable, and automatically enqueues a recovery hint on this
+    /// cluster's wired `DeleteRecoveryRuntime` (Bugs #22B/C).
     pub async fn delete_object_unversioned_absence_with_receipt(
         &self,
         via_node: &str,
@@ -4272,20 +5398,27 @@ impl SimCluster {
             .await
             .map_err(|e| StoreError::LockUnavailable(e.to_string()))?;
 
-        let (responded, found) = self.read_all_metas(via_node, bucket, key, false).await;
-        if responded < self.topology.write_quorum {
-            lock_client.release(&lease).await;
-            return Err(StoreError::WriteQuorumNotMet {
-                acked: responded,
-                required: self.topology.write_quorum,
-            });
-        }
+        let result = self
+            .delete_object_unversioned_absence_with_receipt_locked(via_node, bucket, key)
+            .await;
+        lock_client.release(&lease).await;
+        result
+    }
+
+    async fn delete_object_unversioned_absence_with_receipt_locked(
+        &self,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+    ) -> Result<PartitionedDeleteReceiptResult, StoreError> {
+        let (delete_generation, found) = self
+            .prepare_absence_delete_quorum(via_node, bucket, key)
+            .await?;
         let max_gen = found
             .iter()
             .map(|(_, m, _)| m.generation)
             .max()
             .unwrap_or(0);
-        let delete_generation = max_gen + 1;
         let max_versions: BTreeSet<String> = found
             .iter()
             .filter(|(_, m, _)| m.generation == max_gen && !m.is_delete_marker)
@@ -4330,7 +5463,6 @@ impl SimCluster {
                 acked += 1;
             }
         }
-        lock_client.release(&lease).await;
         if acked < self.topology.write_quorum {
             return Err(StoreError::WriteQuorumNotMet {
                 acked,
@@ -4339,7 +5471,8 @@ impl SimCluster {
         }
 
         // If every drive in the erasure set participated, settle the temporary receipt cleanly.
-        let pending_recovery = acked < self.topology.total_drives;
+        // If any settle RPC fails, keep `pending_recovery = true` and enqueue a recovery hint.
+        let mut pending_recovery = acked < self.topology.total_drives;
         if !pending_recovery {
             for (node_id, drive_idx, _) in slots {
                 let req = AdoptCommitReq {
@@ -4350,15 +5483,29 @@ impl SimCluster {
                     cleanup_max_delete_generation: delete_generation,
                 };
                 let payload = serde_json::to_vec(&req).expect("serialize AdoptCommitReq");
-                let _ = self
+                let settled_ok = match self
                     .network
                     .call(
                         via_node,
                         &node_id,
                         RpcFrame::new(METHOD_DISK_ADOPT_COMMIT, payload),
                     )
-                    .await;
+                    .await
+                {
+                    Ok(frame) => matches!(
+                        serde_json::from_slice::<AdoptCommitStatus>(&frame.payload),
+                        Ok(AdoptCommitStatus::Adopted { .. })
+                    ),
+                    Err(_) => false,
+                };
+                if !settled_ok {
+                    pending_recovery = true;
+                }
             }
+        }
+        if pending_recovery {
+            let now_ms = self.clock.now_instant().0 / 1_000_000;
+            self.enqueue_delete_recovery_hint(bucket, key, delete_generation, now_ms);
         }
         Ok(PartitionedDeleteReceiptResult {
             receipt,
@@ -4369,16 +5516,48 @@ impl SimCluster {
     }
 
     /// Multi-receipt `AdoptCommit` delete recovery (Bug #22D):
+    /// - Holds the key's distributed namespace lock across `InspectKeyDir -> AdoptCommit`.
     /// - Requires full set reachability before clearing pending receipts so partitioned peers
     ///   cannot resurface stale copies (`MissingQuorum` until returning remote peers reconnect).
     /// - In `PerCopyMatchingAuthority` mode, selects a per-copy matching `CommitAuthority`
     ///   receipt for each lagging drive (preferring exact `target_version_id` match, then
     ///   strictly superseding `delete_generation > local_gen`), and cleanly classifies
-    ///   witness-only / unadoptable null conflicts as `UnadoptableNullConflict` without looping
-    ///   on `OutdatedXLMeta`.
+    ///   superseding witness-only (`r.delete_generation > meta.generation`) null conflicts as
+    ///   `UnadoptableNullConflict` without looping on `OutdatedXLMeta` (while classifying
+    ///   newer live copies `meta.generation >= r.delete_generation` as
+    ///   `BlockedDeleteGenerationConflict`).
     /// - In `LegacySingleReceipt` mode (pre-`04a97e686` negative control), applies the first
     ///   receipt globally across all drives, reproducing `OutdatedXLMeta` retry loops.
     pub async fn recover_unversioned_delete_multi_receipt(
+        &self,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+        fallback_delete_generation: Option<u64>,
+        mode: AdoptCommitSelectionMode,
+    ) -> Result<DeleteRecoveryOutcome, StoreError> {
+        let resource = format!("{bucket}/{key}");
+        let lock_client = self.lock_client(via_node);
+        let owner = format!("recover-multi-{via_node}-{}", self.rng.gen_uuid_v4());
+        let lease = lock_client
+            .acquire(&resource, &owner, DEFAULT_MAX_LEASE_TTL_MS, false)
+            .await
+            .map_err(|e| StoreError::LockUnavailable(e.to_string()))?;
+
+        let result = self
+            .recover_unversioned_delete_multi_receipt_locked(
+                via_node,
+                bucket,
+                key,
+                fallback_delete_generation,
+                mode,
+            )
+            .await;
+        lock_client.release(&lease).await;
+        result
+    }
+
+    async fn recover_unversioned_delete_multi_receipt_locked(
         &self,
         via_node: &str,
         bucket: &str,
@@ -4532,12 +5711,33 @@ impl SimCluster {
             .map(|r| r.delete_generation)
             .unwrap_or(0);
 
-        // Guard 2: Verify every rollback backup is pure write rollback superseded by commit authority.
+        // Guard 2: Verify every flat and nested rollback backup is strictly older than
+        // commit authority (`old_generation < max_commit_delete_gen` and `new_generation < max_commit_delete_gen`).
         for (_, _, global_idx, resp) in &inspected {
+            if let Some(ref flat_bkp) = resp.flat_bkp_meta
+                && (max_commit_delete_gen == 0 || flat_bkp.generation >= max_commit_delete_gen)
+            {
+                self.probes.reachable(
+                    "ecstore.delete_recovery_legacy_ambiguous",
+                    json!({
+                        "bucket": bucket,
+                        "key": key,
+                        "slot": global_idx,
+                        "entry": "xl.meta.bkp",
+                        "flat_bkp_generation": flat_bkp.generation,
+                        "delete_generation": max_commit_delete_gen,
+                    }),
+                );
+                return Ok(DeleteRecoveryOutcome::DeleteRecoveryLegacyAmbiguous {
+                    drive_slot: *global_idx,
+                    residue_entry: "xl.meta.bkp".to_string(),
+                });
+            }
             for (rb_dir, rb) in &resp.rollback_backups {
                 if !rb.is_pure_write_rollback
                     || max_commit_delete_gen == 0
                     || rb.old_generation >= max_commit_delete_gen
+                    || rb.new_generation >= max_commit_delete_gen
                 {
                     self.probes.reachable(
                         "ecstore.delete_recovery_legacy_ambiguous",
@@ -4556,22 +5756,24 @@ impl SimCluster {
         match mode {
             AdoptCommitSelectionMode::PerCopyMatchingAuthority => {
                 for (_, _, global_idx, resp) in &inspected {
-                    if let Some(ref meta) = resp.meta
-                        && !meta.is_delete_marker
-                    {
-                        let exact = commit_receipts
-                            .iter()
-                            .filter(|r| {
-                                r.target_version_id.as_deref() == Some(meta.version_id.as_str())
-                                    && r.delete_generation > meta.generation
-                            })
-                            .max_by(|a, b| {
-                                (a.delete_generation, &a.authority_peer, &a.receipt_id).cmp(&(
-                                    b.delete_generation,
-                                    &b.authority_peer,
-                                    &b.receipt_id,
-                                ))
-                            });
+                    if let Some(ref meta) = resp.meta {
+                        let exact = if meta.is_delete_marker {
+                            None
+                        } else {
+                            commit_receipts
+                                .iter()
+                                .filter(|r| {
+                                    r.target_version_id.as_deref() == Some(meta.version_id.as_str())
+                                        && r.delete_generation > meta.generation
+                                })
+                                .max_by(|a, b| {
+                                    (a.delete_generation, &a.authority_peer, &a.receipt_id).cmp(&(
+                                        b.delete_generation,
+                                        &b.authority_peer,
+                                        &b.receipt_id,
+                                    ))
+                                })
+                        };
                         let chosen = exact.or_else(|| {
                             commit_receipts
                                 .iter()
@@ -4586,38 +5788,74 @@ impl SimCluster {
                         });
                         if let Some(rcpt) = chosen {
                             per_copy_plan.insert(*global_idx, rcpt.clone());
-                        } else if !witness_receipts.is_empty() {
-                            self.probes.reachable(
-                                "ecstore.delete_recovery_witness_only_null_conflict_classified",
-                                json!({
-                                    "bucket": bucket,
-                                    "key": key,
-                                    "drive_slot": global_idx,
-                                    "copy_generation": meta.generation,
-                                    "copy_version_id": meta.version_id,
-                                    "witness_only_receipts": witness_receipts.len(),
-                                }),
+                        } else if !meta.is_delete_marker {
+                            // Only classify as `UnadoptableNullConflict` when a `WitnessOnly`
+                            // receipt actually supersedes the copy (`r.delete_generation > meta.generation`).
+                            let superseding_witness_count = witness_receipts
+                                .iter()
+                                .filter(|r| r.delete_generation > meta.generation)
+                                .count();
+                            if superseding_witness_count > 0 {
+                                self.probes.reachable(
+                                    "ecstore.delete_recovery_witness_only_null_conflict_classified",
+                                    json!({
+                                        "bucket": bucket,
+                                        "key": key,
+                                        "drive_slot": global_idx,
+                                        "copy_generation": meta.generation,
+                                        "copy_version_id": meta.version_id,
+                                        "witness_only_receipts": superseding_witness_count,
+                                    }),
+                                );
+                                return Ok(DeleteRecoveryOutcome::UnadoptableNullConflict {
+                                    drive_slot: *global_idx,
+                                    copy_generation: meta.generation,
+                                    copy_version_id: meta.version_id.clone(),
+                                    witness_only_receipts: superseding_witness_count,
+                                    outdated_xl_meta_retries: 0,
+                                });
+                            }
+                            let max_seen_delete_gen = max_commit_delete_gen.max(
+                                witness_receipts
+                                    .iter()
+                                    .map(|r| r.delete_generation)
+                                    .max()
+                                    .unwrap_or(0),
                             );
-                            return Ok(DeleteRecoveryOutcome::UnadoptableNullConflict {
-                                drive_slot: *global_idx,
-                                copy_generation: meta.generation,
-                                copy_version_id: meta.version_id.clone(),
-                                witness_only_receipts: witness_receipts.len(),
-                                outdated_xl_meta_retries: 0,
-                            });
-                        } else {
                             self.probes.reachable(
                                 "ecstore.delete_recovery_blocked_newer_generation",
                                 json!({
                                     "bucket": bucket,
                                     "key": key,
                                     "conflicting_generation": meta.generation,
-                                    "delete_generation": max_commit_delete_gen,
+                                    "delete_generation": max_seen_delete_gen,
                                 }),
                             );
                             return Ok(DeleteRecoveryOutcome::BlockedDeleteGenerationConflict {
                                 conflicting_generation: meta.generation,
-                                delete_generation: max_commit_delete_gen,
+                                delete_generation: max_seen_delete_gen,
+                            });
+                        } else {
+                            let max_seen_delete_gen = max_commit_delete_gen.max(
+                                witness_receipts
+                                    .iter()
+                                    .map(|r| r.delete_generation)
+                                    .max()
+                                    .unwrap_or(0),
+                            );
+                            self.probes.reachable(
+                                "ecstore.delete_recovery_blocked_newer_generation",
+                                json!({
+                                    "bucket": bucket,
+                                    "key": key,
+                                    "conflicting_generation": meta.generation,
+                                    "is_delete_marker": true,
+                                    "delete_generation": max_seen_delete_gen,
+                                }),
+                            );
+                            return Ok(DeleteRecoveryOutcome::BlockedDeleteGenerationConflict {
+                                conflicting_generation: meta.generation,
+                                delete_generation: max_seen_delete_gen,
                             });
                         }
                     }
@@ -4749,10 +5987,10 @@ impl SimCluster {
     }
 
     /// Ordinary `DeleteBucket` with Bug #22C non-destructive pending delete-recovery settlement:
-    /// immediately after a network partition heals and objects were quorum-deleted, settles
-    /// pending delete-recovery receipts and lagging stale copies before failing with
-    /// `409 BucketNotEmpty` (`orphan_directory`), while leaving raw metadata-less residue,
-    /// live objects, and unadoptable conflicts 100% untouched.
+    /// recursively discovers both flat and nested object keys (e.g. `dir/obj`) separately from
+    /// raw metadata-less residue, settles pending delete-recovery receipts and lagging stale
+    /// copies before failing with `409 BucketNotEmpty` (`orphan_directory`), while leaving raw
+    /// metadata-less residue, live objects, and unadoptable conflicts 100% untouched.
     pub async fn delete_bucket_with_recovery_settlement(
         &self,
         via_node: &str,
@@ -4760,52 +5998,60 @@ impl SimCluster {
     ) -> Result<DeleteBucketRecoveryResult, StoreError> {
         let slots = self.drive_slots();
 
-        // Phase 0: Discover all remaining entries across all drives without mutating disk.
-        let mut union_entries = BTreeSet::new();
-        for (node_id, drive_idx, _) in &slots {
-            let req = DeleteBucketReq {
+        // Phase 0: Recursively discover object key directories (including nested `dir/obj` keys)
+        // and raw metadata-less residue across every drive without mutating disk.
+        let mut union_object_keys = BTreeSet::new();
+        let mut union_raw_entries = BTreeSet::new();
+        for (discovered_drives, (node_id, drive_idx, _)) in slots.iter().enumerate() {
+            let req = DiscoverBucketEntriesReq {
                 drive_idx: *drive_idx,
                 bucket: bucket.to_string(),
-                dry_run: true,
             };
-            let payload = serde_json::to_vec(&req).expect("serialize DeleteBucketReq");
+            let payload = serde_json::to_vec(&req).expect("serialize DiscoverBucketEntriesReq");
             let frame = self
                 .network
                 .call(
                     via_node,
                     node_id,
-                    RpcFrame::new(METHOD_DISK_DELETE_BUCKET, payload),
+                    RpcFrame::new(METHOD_DISK_DISCOVER_BUCKET_ENTRIES, payload),
                 )
                 .await
                 .map_err(|_| StoreError::MissingQuorum {
-                    reachable: 0,
+                    reachable: discovered_drives,
                     required: self.topology.total_drives,
                 })?;
-            let resp: DeleteBucketResp = serde_json::from_slice(&frame.payload)
+            let resp: DiscoverBucketEntriesResp = serde_json::from_slice(&frame.payload)
                 .map_err(|e| StoreError::Internal(e.to_string()))?;
-            for entry in resp.remaining {
-                union_entries.insert(entry);
+            for key in resp.object_keys {
+                union_object_keys.insert(key);
+            }
+            for raw in resp.raw_entries {
+                union_raw_entries.insert(raw);
             }
         }
 
-        // Phase 1: Non-destructively settle ONLY entries that carry pending delete-recovery receipts.
+        // Phase 1: Non-destructively settle ONLY discovered object keys that carry pending
+        // delete-recovery receipts.
         let mut settled_keys = 0usize;
         let mut settled_stale_copies = 0usize;
         let mut cleaned_receipts = 0usize;
-        let mut preserved_raw_residue = Vec::new();
+        let mut preserved_raw_set: BTreeSet<String> = union_raw_entries
+            .into_iter()
+            .filter(|raw| !union_object_keys.contains(raw))
+            .collect();
 
-        for entry in union_entries {
+        for entry in union_object_keys {
             let mut has_any_receipt = false;
             let mut has_any_meta_or_bkp = false;
             let mut has_raw_or_unknown = false;
-            for (node_id, drive_idx, _) in &slots {
+            for (inspected_drives, (node_id, drive_idx, _)) in slots.iter().enumerate() {
                 let req = InspectKeyDirReq {
                     drive_idx: *drive_idx,
                     bucket: bucket.to_string(),
                     key: entry.clone(),
                 };
                 let payload = serde_json::to_vec(&req).expect("serialize InspectKeyDirReq");
-                if let Ok(frame) = self
+                let frame = self
                     .network
                     .call(
                         via_node,
@@ -4813,27 +6059,30 @@ impl SimCluster {
                         RpcFrame::new(METHOD_DISK_INSPECT_KEY_DIR, payload),
                     )
                     .await
-                    && let Ok(resp) = serde_json::from_slice::<InspectKeyDirResp>(&frame.payload)
+                    .map_err(|_| StoreError::MissingQuorum {
+                        reachable: inspected_drives,
+                        required: self.topology.total_drives,
+                    })?;
+                let resp: InspectKeyDirResp = serde_json::from_slice(&frame.payload)
+                    .map_err(|e| StoreError::Internal(e.to_string()))?;
+                if !resp.receipts.is_empty() {
+                    has_any_receipt = true;
+                }
+                if resp.meta.is_some()
+                    || resp.flat_bkp_meta.is_some()
+                    || !resp.rollback_backups.is_empty()
                 {
-                    if !resp.receipts.is_empty() {
-                        has_any_receipt = true;
-                    }
-                    if resp.meta.is_some()
-                        || resp.flat_bkp_meta.is_some()
-                        || !resp.rollback_backups.is_empty()
-                    {
-                        has_any_meta_or_bkp = true;
-                    }
-                    if resp.is_raw_file || !resp.other_entries.is_empty() {
-                        has_raw_or_unknown = true;
-                    }
+                    has_any_meta_or_bkp = true;
+                }
+                if resp.is_raw_file || !resp.other_entries.is_empty() {
+                    has_raw_or_unknown = true;
                 }
             }
 
             if !has_any_receipt {
                 // Live object or raw metadata-less residue: NEVER delete destructively!
-                if !has_any_meta_or_bkp {
-                    preserved_raw_residue.push(entry);
+                if !has_any_meta_or_bkp && has_raw_or_unknown {
+                    preserved_raw_set.insert(entry);
                 }
                 continue;
             }
@@ -4859,11 +6108,12 @@ impl SimCluster {
                 }
                 _ => {
                     if has_raw_or_unknown {
-                        preserved_raw_residue.push(entry);
+                        preserved_raw_set.insert(entry);
                     }
                 }
             }
         }
+        let preserved_raw_residue: Vec<String> = preserved_raw_set.into_iter().collect();
 
         // Phase 2: Fail-closed emptiness check & durable bucket removal.
         match self.delete_bucket(via_node, bucket).await? {
@@ -4990,6 +6240,17 @@ pub struct DeleteRecoveryRuntime {
     metrics: DeleteRecoveryRuntimeMetrics,
 }
 
+#[derive(Clone, Debug)]
+enum DeleteRecoveryExecution {
+    Settled,
+    DroppedBucketNotFound,
+    FailedBucketNotFoundLegacy,
+    ParkedMissingQuorum,
+    ParkedUnadoptableConflict(DeleteRecoveryOutcome),
+    FailedOutdatedXLMeta(String),
+    FailedOther(String),
+}
+
 impl DeleteRecoveryRuntime {
     pub fn new(mode: DeleteRecoveryRuntimeMode) -> Self {
         Self {
@@ -4998,6 +6259,28 @@ impl DeleteRecoveryRuntime {
             parked_conflicts: BTreeMap::new(),
             metrics: DeleteRecoveryRuntimeMetrics::default(),
         }
+    }
+
+    pub fn set_mode(&mut self, mode: DeleteRecoveryRuntimeMode) {
+        self.mode = mode;
+    }
+
+    pub fn rekey_set_id(&mut self, old: ErasureSetId, new: ErasureSetId) {
+        if old == new {
+            return;
+        }
+        let existing_pending = std::mem::take(&mut self.pending);
+        for ((sid, bucket, key), mut hint) in existing_pending {
+            let sid = if sid == old { new } else { sid };
+            hint.set_id = sid;
+            self.pending.insert((sid, bucket, key), hint);
+        }
+        let existing_parked = std::mem::take(&mut self.parked_conflicts);
+        for ((sid, bucket, key), outcome) in existing_parked {
+            let sid = if sid == old { new } else { sid };
+            self.parked_conflicts.insert((sid, bucket, key), outcome);
+        }
+        self.metrics.pending_keys = self.pending.len();
     }
 
     pub fn enqueue_hint(
@@ -5080,6 +6363,184 @@ impl DeleteRecoveryRuntime {
         (DELETE_RECOVERY_INITIAL_BACKOFF_MS << shift).min(DELETE_RECOVERY_MAX_BACKOFF_MS)
     }
 
+    fn take_due_hints(
+        &mut self,
+        set_id: ErasureSetId,
+        now_ms: u64,
+    ) -> Vec<((ErasureSetId, String, String), DeleteRecoveryHint)> {
+        let due_keys: Vec<(ErasureSetId, String, String)> = self
+            .pending
+            .iter()
+            .filter(|((sid, _, _), hint)| *sid == set_id && hint.next_retry_at_ms <= now_ms)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut out = Vec::with_capacity(due_keys.len());
+        for map_key in due_keys {
+            if let Some(hint) = self.pending.remove(&map_key) {
+                out.push((map_key, hint));
+            }
+        }
+        self.metrics.pending_keys = self.pending.len();
+        out
+    }
+
+    async fn execute_hint(
+        mode: DeleteRecoveryRuntimeMode,
+        set_id: ErasureSetId,
+        cluster: &SimCluster,
+        via_node: &str,
+        hint: &DeleteRecoveryHint,
+    ) -> DeleteRecoveryExecution {
+        let selection_mode = match mode {
+            DeleteRecoveryRuntimeMode::Fixed => AdoptCommitSelectionMode::PerCopyMatchingAuthority,
+            DeleteRecoveryRuntimeMode::LegacyPreBug22 => {
+                AdoptCommitSelectionMode::LegacySingleReceipt
+            }
+        };
+        match cluster.bucket_exists(via_node, &hint.bucket).await {
+            Err(StoreError::MissingQuorum { .. } | StoreError::ReadQuorumNotMet { .. }) => {
+                DeleteRecoveryExecution::ParkedMissingQuorum
+            }
+            Ok(false) => match mode {
+                DeleteRecoveryRuntimeMode::Fixed => {
+                    cluster.probes.reachable(
+                        "ecstore.delete_recovery_dropped_bucket_not_found",
+                        json!({
+                            "set_id": set_id,
+                            "bucket": hint.bucket,
+                            "key": hint.key,
+                        }),
+                    );
+                    DeleteRecoveryExecution::DroppedBucketNotFound
+                }
+                DeleteRecoveryRuntimeMode::LegacyPreBug22 => {
+                    DeleteRecoveryExecution::FailedBucketNotFoundLegacy
+                }
+            },
+            Ok(true) => match cluster
+                .recover_unversioned_delete_multi_receipt(
+                    via_node,
+                    &hint.bucket,
+                    &hint.key,
+                    Some(hint.delete_generation),
+                    selection_mode,
+                )
+                .await
+            {
+                Ok(
+                    DeleteRecoveryOutcome::MultiReceiptAdoptedAndSettled { .. }
+                    | DeleteRecoveryOutcome::AdoptedAndSettled { .. },
+                ) => DeleteRecoveryExecution::Settled,
+                Ok(
+                    outcome @ (DeleteRecoveryOutcome::UnadoptableNullConflict { .. }
+                    | DeleteRecoveryOutcome::BlockedDeleteGenerationConflict { .. }
+                    | DeleteRecoveryOutcome::DeleteRecoveryLegacyAmbiguous { .. }),
+                ) => DeleteRecoveryExecution::ParkedUnadoptableConflict(outcome),
+                Err(StoreError::MissingQuorum { .. } | StoreError::ReadQuorumNotMet { .. }) => {
+                    DeleteRecoveryExecution::ParkedMissingQuorum
+                }
+                Err(err @ StoreError::OutdatedXLMeta { .. }) => {
+                    DeleteRecoveryExecution::FailedOutdatedXLMeta(err.to_string())
+                }
+                Err(err) => DeleteRecoveryExecution::FailedOther(err.to_string()),
+            },
+            Err(err) => DeleteRecoveryExecution::FailedOther(err.to_string()),
+        }
+    }
+
+    fn apply_hint_execution(
+        &mut self,
+        map_key: (ErasureSetId, String, String),
+        mut hint: DeleteRecoveryHint,
+        execution: DeleteRecoveryExecution,
+        now_ms: u64,
+    ) -> DeleteRecoveryStepResult {
+        let res = match execution {
+            DeleteRecoveryExecution::Settled => {
+                self.metrics.settled_keys += 1;
+                DeleteRecoveryStepResult::Settled {
+                    bucket: hint.bucket,
+                    key: hint.key,
+                }
+            }
+            DeleteRecoveryExecution::DroppedBucketNotFound => {
+                self.metrics.dropped_bucket_not_found += 1;
+                DeleteRecoveryStepResult::DroppedBucketNotFound {
+                    bucket: hint.bucket,
+                    key: hint.key,
+                }
+            }
+            DeleteRecoveryExecution::FailedBucketNotFoundLegacy => {
+                hint.attempts += 1;
+                let next_retry = now_ms + Self::compute_backoff_ms(hint.attempts);
+                hint.next_retry_at_ms = next_retry;
+                self.metrics.failed_spins += 1;
+                let step = DeleteRecoveryStepResult::FailedRequeued {
+                    bucket: hint.bucket.clone(),
+                    key: hint.key.clone(),
+                    reason: "BucketNotFound".to_string(),
+                    next_retry_at_ms: next_retry,
+                };
+                self.pending.insert(map_key, hint);
+                step
+            }
+            DeleteRecoveryExecution::ParkedMissingQuorum => {
+                hint.attempts += 1;
+                hint.waiting_missing_quorum = true;
+                let next_retry = now_ms + Self::compute_backoff_ms(hint.attempts);
+                hint.next_retry_at_ms = next_retry;
+                self.metrics.missing_quorum_parks += 1;
+                let step = DeleteRecoveryStepResult::ParkedMissingQuorum {
+                    bucket: hint.bucket.clone(),
+                    key: hint.key.clone(),
+                    next_retry_at_ms: next_retry,
+                };
+                self.pending.insert(map_key, hint);
+                step
+            }
+            DeleteRecoveryExecution::ParkedUnadoptableConflict(outcome) => {
+                self.metrics.unadoptable_conflicts_parked += 1;
+                self.parked_conflicts.insert(map_key, outcome.clone());
+                DeleteRecoveryStepResult::ParkedUnadoptableConflict {
+                    bucket: hint.bucket,
+                    key: hint.key,
+                    outcome,
+                }
+            }
+            DeleteRecoveryExecution::FailedOutdatedXLMeta(reason) => {
+                hint.attempts += 1;
+                let next_retry = now_ms + Self::compute_backoff_ms(hint.attempts);
+                hint.next_retry_at_ms = next_retry;
+                self.metrics.outdated_xl_meta_errors += 1;
+                self.metrics.failed_spins += 1;
+                let step = DeleteRecoveryStepResult::FailedRequeued {
+                    bucket: hint.bucket.clone(),
+                    key: hint.key.clone(),
+                    reason,
+                    next_retry_at_ms: next_retry,
+                };
+                self.pending.insert(map_key, hint);
+                step
+            }
+            DeleteRecoveryExecution::FailedOther(reason) => {
+                hint.attempts += 1;
+                let next_retry = now_ms + Self::compute_backoff_ms(hint.attempts);
+                hint.next_retry_at_ms = next_retry;
+                self.metrics.failed_spins += 1;
+                let step = DeleteRecoveryStepResult::FailedRequeued {
+                    bucket: hint.bucket.clone(),
+                    key: hint.key.clone(),
+                    reason,
+                    next_retry_at_ms: next_retry,
+                };
+                self.pending.insert(map_key, hint);
+                step
+            }
+        };
+        self.metrics.pending_keys = self.pending.len();
+        res
+    }
+
     /// Poll all hints due at `now_ms` for `set_id` against `cluster`.
     pub async fn poll_due(
         &mut self,
@@ -5088,171 +6549,13 @@ impl DeleteRecoveryRuntime {
         via_node: &str,
         now_ms: u64,
     ) -> Vec<DeleteRecoveryStepResult> {
-        let due_keys: Vec<(ErasureSetId, String, String)> = self
-            .pending
-            .iter()
-            .filter(|((sid, _, _), hint)| *sid == set_id && hint.next_retry_at_ms <= now_ms)
-            .map(|(k, _)| k.clone())
-            .collect();
-
-        let mut results = Vec::new();
-        let selection_mode = match self.mode {
-            DeleteRecoveryRuntimeMode::Fixed => AdoptCommitSelectionMode::PerCopyMatchingAuthority,
-            DeleteRecoveryRuntimeMode::LegacyPreBug22 => {
-                AdoptCommitSelectionMode::LegacySingleReceipt
-            }
-        };
-
-        for map_key in due_keys {
-            let Some(mut hint) = self.pending.remove(&map_key) else {
-                continue;
-            };
-            match cluster.bucket_exists(via_node, &hint.bucket).await {
-                Err(StoreError::MissingQuorum { .. } | StoreError::ReadQuorumNotMet { .. }) => {
-                    hint.attempts += 1;
-                    hint.waiting_missing_quorum = true;
-                    let next_retry = now_ms + Self::compute_backoff_ms(hint.attempts);
-                    hint.next_retry_at_ms = next_retry;
-                    self.metrics.missing_quorum_parks += 1;
-                    results.push(DeleteRecoveryStepResult::ParkedMissingQuorum {
-                        bucket: hint.bucket.clone(),
-                        key: hint.key.clone(),
-                        next_retry_at_ms: next_retry,
-                    });
-                    self.pending.insert(map_key, hint);
-                }
-                Ok(false) => {
-                    // BucketNotFound: bucket was deleted or retired.
-                    match self.mode {
-                        DeleteRecoveryRuntimeMode::Fixed => {
-                            self.metrics.dropped_bucket_not_found += 1;
-                            cluster.probes.reachable(
-                                "ecstore.delete_recovery_dropped_bucket_not_found",
-                                json!({
-                                    "set_id": set_id,
-                                    "bucket": hint.bucket,
-                                    "key": hint.key,
-                                }),
-                            );
-                            results.push(DeleteRecoveryStepResult::DroppedBucketNotFound {
-                                bucket: hint.bucket,
-                                key: hint.key,
-                            });
-                        }
-                        DeleteRecoveryRuntimeMode::LegacyPreBug22 => {
-                            hint.attempts += 1;
-                            let next_retry = now_ms + Self::compute_backoff_ms(hint.attempts);
-                            hint.next_retry_at_ms = next_retry;
-                            self.metrics.failed_spins += 1;
-                            results.push(DeleteRecoveryStepResult::FailedRequeued {
-                                bucket: hint.bucket.clone(),
-                                key: hint.key.clone(),
-                                reason: "BucketNotFound".to_string(),
-                                next_retry_at_ms: next_retry,
-                            });
-                            self.pending.insert(map_key, hint);
-                        }
-                    }
-                }
-                Ok(true) => {
-                    match cluster
-                        .recover_unversioned_delete_multi_receipt(
-                            via_node,
-                            &hint.bucket,
-                            &hint.key,
-                            Some(hint.delete_generation),
-                            selection_mode,
-                        )
-                        .await
-                    {
-                        Ok(
-                            DeleteRecoveryOutcome::MultiReceiptAdoptedAndSettled { .. }
-                            | DeleteRecoveryOutcome::AdoptedAndSettled { .. },
-                        ) => {
-                            self.metrics.settled_keys += 1;
-                            results.push(DeleteRecoveryStepResult::Settled {
-                                bucket: hint.bucket,
-                                key: hint.key,
-                            });
-                        }
-                        Ok(
-                            outcome @ (DeleteRecoveryOutcome::UnadoptableNullConflict { .. }
-                            | DeleteRecoveryOutcome::BlockedDeleteGenerationConflict {
-                                ..
-                            }
-                            | DeleteRecoveryOutcome::DeleteRecoveryLegacyAmbiguous {
-                                ..
-                            }),
-                        ) => {
-                            self.metrics.unadoptable_conflicts_parked += 1;
-                            self.parked_conflicts.insert(map_key, outcome.clone());
-                            results.push(DeleteRecoveryStepResult::ParkedUnadoptableConflict {
-                                bucket: hint.bucket,
-                                key: hint.key,
-                                outcome,
-                            });
-                        }
-                        Err(
-                            StoreError::MissingQuorum { .. } | StoreError::ReadQuorumNotMet { .. },
-                        ) => {
-                            hint.attempts += 1;
-                            hint.waiting_missing_quorum = true;
-                            let next_retry = now_ms + Self::compute_backoff_ms(hint.attempts);
-                            hint.next_retry_at_ms = next_retry;
-                            self.metrics.missing_quorum_parks += 1;
-                            results.push(DeleteRecoveryStepResult::ParkedMissingQuorum {
-                                bucket: hint.bucket.clone(),
-                                key: hint.key.clone(),
-                                next_retry_at_ms: next_retry,
-                            });
-                            self.pending.insert(map_key, hint);
-                        }
-                        Err(err @ StoreError::OutdatedXLMeta { .. }) => {
-                            hint.attempts += 1;
-                            let next_retry = now_ms + Self::compute_backoff_ms(hint.attempts);
-                            hint.next_retry_at_ms = next_retry;
-                            self.metrics.outdated_xl_meta_errors += 1;
-                            self.metrics.failed_spins += 1;
-                            results.push(DeleteRecoveryStepResult::FailedRequeued {
-                                bucket: hint.bucket.clone(),
-                                key: hint.key.clone(),
-                                reason: err.to_string(),
-                                next_retry_at_ms: next_retry,
-                            });
-                            self.pending.insert(map_key, hint);
-                        }
-                        Err(err) => {
-                            hint.attempts += 1;
-                            let next_retry = now_ms + Self::compute_backoff_ms(hint.attempts);
-                            hint.next_retry_at_ms = next_retry;
-                            self.metrics.failed_spins += 1;
-                            results.push(DeleteRecoveryStepResult::FailedRequeued {
-                                bucket: hint.bucket.clone(),
-                                key: hint.key.clone(),
-                                reason: err.to_string(),
-                                next_retry_at_ms: next_retry,
-                            });
-                            self.pending.insert(map_key, hint);
-                        }
-                    }
-                }
-                Err(err) => {
-                    hint.attempts += 1;
-                    let next_retry = now_ms + Self::compute_backoff_ms(hint.attempts);
-                    hint.next_retry_at_ms = next_retry;
-                    self.metrics.failed_spins += 1;
-                    results.push(DeleteRecoveryStepResult::FailedRequeued {
-                        bucket: hint.bucket.clone(),
-                        key: hint.key.clone(),
-                        reason: err.to_string(),
-                        next_retry_at_ms: next_retry,
-                    });
-                    self.pending.insert(map_key, hint);
-                }
-            }
+        let mode = self.mode;
+        let due_hints = self.take_due_hints(set_id, now_ms);
+        let mut results = Vec::with_capacity(due_hints.len());
+        for (map_key, hint) in due_hints {
+            let execution = Self::execute_hint(mode, set_id, cluster, via_node, &hint).await;
+            results.push(self.apply_hint_execution(map_key, hint, execution, now_ms));
         }
-
-        self.metrics.pending_keys = self.pending.len();
         results
     }
 }
@@ -5651,6 +6954,7 @@ mod tests {
             bucket: "bkt".into(),
             key: "obj".into(),
             failed_generation: 2,
+            expected_version_id: None,
         };
         cluster
             .network
@@ -6956,5 +8260,1074 @@ mod tests {
         assert_eq!(lm.unadoptable_conflicts_parked, 0);
         assert_eq!(lm.outdated_xl_meta_errors, 4);
         assert_eq!(lm.failed_spins, 4);
+    }
+
+    #[tokio::test]
+    async fn absence_delete_and_settlement_and_reclaim_propagate_disk_and_rpc_errors() {
+        use rustfs_dst_runtime::disk::DiskFaultConfig;
+
+        let cluster = SimCluster::new_with_config(
+            TopologyKind::FourByFour.spec(),
+            9101,
+            ClusterSimConfig {
+                buggify_prob: 0.0,
+                ..Default::default()
+            },
+        );
+        let bucket = "err-prop";
+        let key = "obj";
+        let v1 = cluster
+            .put_object("n1", bucket, key, b"v1", PutConditions::default())
+            .await
+            .expect("put v1");
+
+        // 1. `handle_absence_delete` MUST propagate disk write/remove/fsync errors.
+        cluster.nodes["n1"].disks[0].set_faults(DiskFaultConfig {
+            write_error_prob: 1.0,
+            ..Default::default()
+        });
+        let abs_req = AbsenceDeleteReq {
+            drive_idx: 0,
+            bucket: bucket.into(),
+            key: key.into(),
+            delete_generation: 2,
+            receipt: None,
+        };
+        let abs_err = cluster
+            .network
+            .call(
+                "n1",
+                "n1",
+                RpcFrame::new(
+                    METHOD_DISK_ABSENCE_DELETE,
+                    serde_json::to_vec(&abs_req).unwrap(),
+                ),
+            )
+            .await;
+        assert!(
+            abs_err.is_err(),
+            "handle_absence_delete must propagate write/remove/fsync errors: {abs_err:?}"
+        );
+        cluster.nodes["n1"].disks[0].set_faults(DiskFaultConfig::default());
+
+        // 2. `handle_inspect_key_dir` MUST propagate read errors on nested `xl.meta.bkp`,
+        //    and `recover_unversioned_delete` MUST fail closed instead of returning AdoptedAndSettled.
+        let v2 = cluster
+            .put_object("n1", bucket, key, b"v2", PutConditions::default())
+            .await
+            .expect("put v2");
+        let rb = RollbackBackupMeta {
+            bucket: bucket.into(),
+            key: key.into(),
+            old_data_dir: v1.version_id.clone(),
+            old_generation: v1.generation,
+            new_data_dir: v2.version_id.clone(),
+            new_generation: v2.generation,
+            is_pure_write_rollback: true,
+        };
+        cluster
+            .write_rollback_backup("n4", 0, bucket, key, "rb-nested", &rb)
+            .await
+            .expect("write rollback backup");
+        let del_gen = cluster
+            .delete_object_unversioned_absence("n1", bucket, key)
+            .await
+            .expect("absence delete");
+
+        cluster.nodes["n4"].disks[0].set_faults(DiskFaultConfig {
+            read_error_prob: 1.0,
+            ..Default::default()
+        });
+        let inspect_req = InspectKeyDirReq {
+            drive_idx: 0,
+            bucket: bucket.into(),
+            key: key.into(),
+        };
+        let inspect_err = cluster
+            .network
+            .call(
+                "n1",
+                "n4",
+                RpcFrame::new(
+                    METHOD_DISK_INSPECT_KEY_DIR,
+                    serde_json::to_vec(&inspect_req).unwrap(),
+                ),
+            )
+            .await;
+        assert!(
+            inspect_err.is_err(),
+            "handle_inspect_key_dir must propagate nested xl.meta.bkp read errors: {inspect_err:?}"
+        );
+        let rec_read_err = cluster
+            .recover_unversioned_delete("n1", bucket, key, del_gen)
+            .await;
+        assert!(
+            matches!(rec_read_err, Err(StoreError::MissingQuorum { .. })),
+            "recover_unversioned_delete must fail closed when inspect fails: {rec_read_err:?}"
+        );
+
+        // 3. `handle_settle_absence` and `recover_unversioned_delete` MUST propagate settlement
+        //    write/fsync/RPC errors instead of returning AdoptedAndSettled.
+        cluster.nodes["n4"].disks[0].set_faults(DiskFaultConfig {
+            write_error_prob: 1.0,
+            ..Default::default()
+        });
+        let rec_settle_err = cluster
+            .recover_unversioned_delete("n1", bucket, key, del_gen)
+            .await;
+        assert!(
+            matches!(rec_settle_err, Err(StoreError::Internal(_))),
+            "recover_unversioned_delete must propagate settlement errors: {rec_settle_err:?}"
+        );
+        cluster.nodes["n4"].disks[0].set_faults(DiskFaultConfig::default());
+        assert!(matches!(
+            cluster
+                .recover_unversioned_delete("n1", bucket, key, del_gen)
+                .await
+                .expect("retry recovery after fault cleared"),
+            DeleteRecoveryOutcome::AdoptedAndSettled {
+                rollback_backups_settled: 1,
+                ..
+            }
+        ));
+
+        // 4. `reclaim_divergent_rollback_backups` / `handle_reclaim_rollback` MUST propagate
+        //    read/write/fsync/RPC errors instead of swallowing them.
+        let r_bkt = "err-reclaim";
+        let rv1 = cluster
+            .put_object("n1", r_bkt, key, b"r-v1", PutConditions::default())
+            .await
+            .expect("put rv1");
+        let rv2 = cluster
+            .put_object("n1", r_bkt, key, b"r-v2", PutConditions::default())
+            .await
+            .expect("put rv2");
+        let rb2 = RollbackBackupMeta {
+            bucket: r_bkt.into(),
+            key: key.into(),
+            old_data_dir: rv1.version_id.clone(),
+            old_generation: rv1.generation,
+            new_data_dir: rv2.version_id.clone(),
+            new_generation: rv2.generation,
+            is_pure_write_rollback: true,
+        };
+        cluster
+            .write_rollback_backup("n4", 0, r_bkt, key, "rb-reclaim-err", &rb2)
+            .await
+            .expect("write rb2");
+
+        cluster.nodes["n4"].disks[0].set_faults(DiskFaultConfig {
+            write_error_prob: 1.0,
+            ..Default::default()
+        });
+        let reclaim_write_err = cluster
+            .reclaim_divergent_rollback_backups("n1", r_bkt, key)
+            .await;
+        assert!(
+            matches!(reclaim_write_err, Err(StoreError::Internal(_))),
+            "reclaim_divergent_rollback_backups must propagate write/fsync errors: {reclaim_write_err:?}"
+        );
+
+        cluster.nodes["n4"].disks[0].set_faults(DiskFaultConfig {
+            read_error_prob: 1.0,
+            ..Default::default()
+        });
+        let reclaim_read_err = cluster
+            .reclaim_divergent_rollback_backups("n1", r_bkt, key)
+            .await;
+        assert!(
+            matches!(reclaim_read_err, Err(StoreError::Internal(_))),
+            "reclaim_divergent_rollback_backups must propagate read errors: {reclaim_read_err:?}"
+        );
+        cluster.nodes["n4"].disks[0].set_faults(DiskFaultConfig::default());
+    }
+
+    #[tokio::test]
+    async fn delete_bucket_retry_after_failed_root_fsync_makes_removal_durable_across_reboot() {
+        use rustfs_dst_runtime::disk::DiskFaultConfig;
+
+        let cluster = SimCluster::new_with_config(
+            TopologyKind::ThreeByTwo.spec(),
+            9102,
+            ClusterSimConfig {
+                buggify_prob: 0.0,
+                ..Default::default()
+            },
+        );
+        let bucket = "retry-root-fsync";
+        cluster
+            .put_object("n1", bucket, "k", b"data", PutConditions::default())
+            .await
+            .expect("put");
+        cluster
+            .delete_object_unversioned_absence("n1", bucket, "k")
+            .await
+            .expect("absence delete");
+
+        // Simulate attempt 1 removing the bucket directory in the volatile tree on n1:data0
+        // followed by a failed root `fsync_dir("")`.
+        let d0 = &cluster.nodes["n1"].disks[0];
+        d0.remove_dir_all(bucket)
+            .await
+            .expect("volatile remove bucket");
+        d0.set_faults(DiskFaultConfig {
+            write_error_prob: 1.0,
+            ..Default::default()
+        });
+        let failed_retry = cluster.delete_bucket("n1", bucket).await;
+        assert!(
+            matches!(failed_retry, Err(StoreError::Internal(_))),
+            "delete_bucket retry must propagate root fsync failure on NotFound path: {failed_retry:?}"
+        );
+
+        // Clear fault and retry: `handle_delete_bucket` hits `NotFound` on n1:data0 and MUST
+        // still `fsync_dir("")` so reboot does not resurrect the bucket!
+        d0.set_faults(DiskFaultConfig::default());
+        assert_eq!(
+            cluster
+                .delete_bucket("n1", bucket)
+                .await
+                .expect("retry delete_bucket"),
+            DeleteBucketOutcome::Deleted
+        );
+        for env in cluster.nodes.values() {
+            for disk in &env.disks {
+                disk.crash_and_reboot();
+            }
+        }
+        assert!(
+            !cluster
+                .bucket_exists("n1", bucket)
+                .await
+                .expect("bucket_exists"),
+            "bucket resurrected after reboot because root fsync was skipped on NotFound retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn abort_copied_version_requires_read_evidence_and_confirmed_durable_rollback() {
+        use rustfs_dst_runtime::disk::DiskFaultConfig;
+
+        let cluster = SimCluster::new_with_config(
+            TopologyKind::FourByFour.spec(),
+            9103,
+            ClusterSimConfig {
+                buggify_prob: 0.0,
+                ..Default::default()
+            },
+        );
+        let bucket = "abort-copy";
+        let key = "migrated";
+        let put = cluster
+            .put_object(
+                "n1",
+                bucket,
+                key,
+                b"copied-payload",
+                PutConditions::default(),
+            )
+            .await
+            .expect("seed copied object");
+
+        // 1. Sub-read-quorum (5/16 drives offline -> 11 < 12) MUST fail closed.
+        for (node_id, drive_idx, _) in cluster.drive_slots().into_iter().take(5) {
+            cluster.set_drive_offline(&node_id, drive_idx, true);
+        }
+        let err_read = cluster
+            .abort_copied_version("n1", bucket, key, put.generation, &put.version_id)
+            .await;
+        assert!(
+            matches!(err_read, Err(StoreError::ReadQuorumNotMet { .. })),
+            "abort_copied_version must require read quorum evidence: {err_read:?}"
+        );
+        cluster.heal_infrastructure();
+
+        // 2. Unreachable single drive (15/16 online) MUST return retryable MissingQuorum rather
+        //    than falsely reporting Ok while 1 drive still retains the stale copy.
+        cluster.set_drive_offline("n4", 3, true);
+        let err_partial = cluster
+            .abort_copied_version("n1", bucket, key, put.generation, &put.version_id)
+            .await;
+        assert!(
+            matches!(
+                err_partial,
+                Err(StoreError::MissingQuorum {
+                    reachable: 15,
+                    required: 16
+                })
+            ),
+            "abort_copied_version must fail closed when any drive is unreachable: {err_partial:?}"
+        );
+        cluster.set_drive_offline("n4", 3, false);
+
+        // 3. Rollback write/fsync failure on the remaining matching drive MUST return error.
+        cluster.nodes["n4"].disks[3].set_faults(DiskFaultConfig {
+            write_error_prob: 1.0,
+            ..Default::default()
+        });
+        let err_rb = cluster
+            .abort_copied_version("n1", bucket, key, put.generation, &put.version_id)
+            .await;
+        assert!(
+            matches!(err_rb, Err(StoreError::WriteQuorumNotMet { .. })),
+            "abort_copied_version must fail closed when rollback RPC fails: {err_rb:?}"
+        );
+        cluster.nodes["n4"].disks[3].set_faults(DiskFaultConfig::default());
+
+        // 4. Retry once healthy confirms durable rollback across all 16 drives & reboot.
+        cluster
+            .abort_copied_version("n1", bucket, key, put.generation, &put.version_id)
+            .await
+            .expect("retry abort_copied_version succeeds cleanly");
+        for env in cluster.nodes.values() {
+            for disk in &env.disks {
+                disk.crash_and_reboot();
+            }
+        }
+        assert!(matches!(
+            cluster.get_object("n2", bucket, key).await,
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn sub_quorum_absence_delete_preserves_all_committed_shards_and_object_readability() {
+        use rustfs_dst_runtime::disk::DiskFaultConfig;
+
+        let cluster = SimCluster::new_with_config(
+            TopologyKind::FourByFour.spec(),
+            9104,
+            ClusterSimConfig {
+                buggify_prob: 0.0,
+                ..Default::default()
+            },
+        );
+        let bucket = "pre-quorum-delete";
+        let key = "precious";
+        let payload = b"must-not-be-corrupted-by-sub-quorum-absence-delete";
+        let put = cluster
+            .put_object("n1", bucket, key, payload, PutConditions::default())
+            .await
+            .expect("put committed object");
+
+        // Fail 11/16 drives on write so exactly 5 drives succeed Phase 1 (< W=12 on 4x4).
+        // Previously this unlinked 5 shards permanently, leaving 11 < 12 and destroying the object.
+        for (node_id, drive_idx, _) in cluster.drive_slots().into_iter().skip(5) {
+            cluster.nodes[&node_id].disks[drive_idx].set_faults(DiskFaultConfig {
+                write_error_prob: 1.0,
+                ..Default::default()
+            });
+        }
+        let err = cluster
+            .delete_object_unversioned_absence("n1", bucket, key)
+            .await;
+        assert!(
+            matches!(
+                err,
+                Err(StoreError::WriteQuorumNotMet {
+                    acked: 5,
+                    required: 12
+                })
+            ),
+            "expected WriteQuorumNotMet(5/12), got {err:?}"
+        );
+        let err_rcpt = cluster
+            .delete_object_unversioned_absence_with_receipt("n1", bucket, key)
+            .await;
+        assert!(
+            matches!(
+                err_rcpt,
+                Err(StoreError::WriteQuorumNotMet {
+                    acked: 5,
+                    required: 12
+                })
+            ),
+            "expected WriteQuorumNotMet(5/12) for receipt delete, got {err_rcpt:?}"
+        );
+
+        // Clear faults and verify all 16/16 shards & xl.meta survived completely intact!
+        for env in cluster.nodes.values() {
+            for disk in &env.disks {
+                disk.set_faults(DiskFaultConfig::default());
+            }
+        }
+        let got = cluster
+            .get_object("n2", bucket, key)
+            .await
+            .expect("committed object must remain 100% readable after failed sub-quorum delete");
+        assert_eq!(got.payload, payload);
+        assert_eq!(got.generation, put.generation);
+        let conv = cluster
+            .verify_cluster_convergence(bucket, &[key.to_string()])
+            .await;
+        assert!(
+            conv.is_empty(),
+            "all 16 shards must remain intact after sub-quorum delete failure: {conv:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn absence_delete_persists_durable_watermark_and_recovery_holds_namespace_lock() {
+        let cluster = SimCluster::new_with_config(
+            TopologyKind::FourByFour.spec(),
+            9105,
+            ClusterSimConfig {
+                buggify_prob: 0.0,
+                ..Default::default()
+            },
+        );
+        let bucket = "watermark-bkt";
+        let key = "recreated-key";
+
+        let p1 = cluster
+            .put_object("n1", bucket, key, b"gen-1", PutConditions::default())
+            .await
+            .expect("put gen 1");
+        assert_eq!(p1.generation, 1);
+
+        let del_gen = cluster
+            .delete_object_unversioned_absence("n1", bucket, key)
+            .await
+            .expect("absence delete");
+        assert_eq!(del_gen, 2);
+
+        // Crash & reboot every drive so only durable on-disk watermarks survive.
+        for env in cluster.nodes.values() {
+            for disk in &env.disks {
+                disk.crash_and_reboot();
+            }
+        }
+
+        // Recreated PUT MUST allocate generation > delete_generation (gen=3, NOT gen=1!).
+        let p2 = cluster
+            .put_object(
+                "n2",
+                bucket,
+                key,
+                b"recreated-after-delete",
+                PutConditions::default(),
+            )
+            .await
+            .expect("recreate object");
+        assert_eq!(
+            p2.generation, 3,
+            "PUT after absence-delete must allocate generation > durable delete watermark"
+        );
+
+        // Even if only 1 drive holds the recreated gen=3 while 15 drives are absent, stale
+        // recovery for del_gen=2 MUST fail closed as BlockedDeleteGenerationConflict!
+        for (node_id, drive_idx, _) in cluster.drive_slots().into_iter().skip(1) {
+            let disk = &cluster.nodes[&node_id].disks[drive_idx];
+            let _ = disk.remove_file(&format!("{bucket}/{key}/xl.meta")).await;
+        }
+        let conflict = cluster
+            .recover_unversioned_delete("n1", bucket, key, del_gen)
+            .await
+            .expect("stale recovery must classify conflict");
+        assert_eq!(
+            conflict,
+            DeleteRecoveryOutcome::BlockedDeleteGenerationConflict {
+                conflicting_generation: 3,
+                delete_generation: 2,
+            }
+        );
+        assert!(
+            cluster.nodes["n1"].disks[0]
+                .read_file(&format!("{bucket}/{key}/xl.meta"))
+                .await
+                .is_ok(),
+            "stale recovery must never delete recreated generation 3"
+        );
+
+        // Recovery MUST hold the key's distributed namespace lock across Inspect -> Settle/Adopt.
+        let lock_bkt = "lock-guard-bkt";
+        let lock_key = "locked-recovery";
+        cluster
+            .put_object("n1", lock_bkt, lock_key, b"v1", PutConditions::default())
+            .await
+            .expect("put");
+        cluster.set_drive_offline("n4", 0, true);
+        let d_gen = cluster
+            .delete_object_unversioned_absence("n1", lock_bkt, lock_key)
+            .await
+            .expect("delete");
+        cluster.set_drive_offline("n4", 0, false);
+
+        let fg_lock = cluster.lock_client("n1");
+        let held = fg_lock
+            .acquire(
+                &format!("{lock_bkt}/{lock_key}"),
+                "fg-writer",
+                10_000,
+                false,
+            )
+            .await
+            .expect("acquire fg lock");
+        assert!(matches!(
+            cluster
+                .recover_unversioned_delete("n2", lock_bkt, lock_key, d_gen)
+                .await,
+            Err(StoreError::LockUnavailable(_))
+        ));
+        assert!(matches!(
+            cluster
+                .recover_unversioned_delete_multi_receipt(
+                    "n2",
+                    lock_bkt,
+                    lock_key,
+                    Some(d_gen),
+                    AdoptCommitSelectionMode::PerCopyMatchingAuthority,
+                )
+                .await,
+            Err(StoreError::LockUnavailable(_))
+        ));
+        fg_lock.release(&held).await;
+
+        assert!(matches!(
+            cluster
+                .recover_unversioned_delete("n2", lock_bkt, lock_key, d_gen)
+                .await
+                .expect("recovery succeeds once lock released"),
+            DeleteRecoveryOutcome::AdoptedAndSettled {
+                superseded_drives_adopted: 1,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn recovery_rejects_newer_rollback_backups_flat_backups_and_delete_markers() {
+        let cluster = SimCluster::new_with_config(
+            TopologyKind::ThreeByTwo.spec(),
+            9106,
+            ClusterSimConfig {
+                buggify_prob: 0.0,
+                ..Default::default()
+            },
+        );
+
+        // Case A: Nested rollback backup with old_generation=1 < delete=3 BUT new_generation=4 >= 3
+        // MUST fail closed BEFORE deleting the backup or leaving orphan new_data_dir!
+        let bkt_a = "guard-new-gen";
+        let key_a = "k";
+        cluster
+            .put_object("n1", bkt_a, key_a, b"v1", PutConditions::default())
+            .await
+            .expect("put");
+        let del_a = cluster
+            .delete_object_unversioned_absence("n1", bkt_a, key_a)
+            .await
+            .expect("delete");
+        let delete_gen_a = del_a + 1; // 3
+        let newer_rb = RollbackBackupMeta {
+            bucket: bkt_a.into(),
+            key: key_a.into(),
+            old_data_dir: "old-v1".into(),
+            old_generation: 1,
+            new_data_dir: "new-v4".into(),
+            new_generation: 4,
+            is_pure_write_rollback: true,
+        };
+        cluster
+            .write_rollback_backup("n2", 0, bkt_a, key_a, "rb-newer", &newer_rb)
+            .await
+            .expect("plant newer rollback backup");
+        let out_a = cluster
+            .recover_unversioned_delete("n1", bkt_a, key_a, delete_gen_a)
+            .await
+            .expect("classify newer rollback backup");
+        assert!(matches!(
+            out_a,
+            DeleteRecoveryOutcome::DeleteRecoveryLegacyAmbiguous {
+                ref residue_entry,
+                ..
+            } if residue_entry == "rb-newer"
+        ));
+        assert!(
+            cluster.nodes["n2"].disks[0]
+                .read_file(&format!("{bkt_a}/{key_a}/rb-newer/xl.meta.bkp"))
+                .await
+                .is_ok(),
+            "newer rollback backup must NOT be deleted before failing closed"
+        );
+        let out_a_multi = cluster
+            .recover_unversioned_delete_multi_receipt(
+                "n1",
+                bkt_a,
+                key_a,
+                Some(delete_gen_a),
+                AdoptCommitSelectionMode::PerCopyMatchingAuthority,
+            )
+            .await
+            .expect("multi-receipt classify newer rollback backup");
+        assert!(matches!(
+            out_a_multi,
+            DeleteRecoveryOutcome::DeleteRecoveryLegacyAmbiguous {
+                ref residue_entry,
+                ..
+            } if residue_entry == "rb-newer"
+        ));
+
+        // Case B: Flat `xl.meta.bkp` with generation >= delete_generation MUST fail closed.
+        let bkt_b = "guard-flat-bkp";
+        cluster
+            .put_object("n1", bkt_b, key_a, b"v1", PutConditions::default())
+            .await
+            .expect("put");
+        let del_b = cluster
+            .delete_object_unversioned_absence("n1", bkt_b, key_a)
+            .await
+            .expect("delete");
+        let flat_bkp = XlMeta {
+            bucket: bkt_b.into(),
+            key: key_a.into(),
+            version_id: "flat-newer".into(),
+            generation: del_b,
+            fence_token: 0,
+            is_delete_marker: false,
+            orig_len: 2,
+            payload_sha256: sha256_hex(b"v2"),
+            shard_index: 0,
+            shard_sha256: sha256_hex(b"v2"),
+        };
+        let d_b = &cluster.nodes["n2"].disks[0];
+        d_b.create_dir_all(&format!("{bkt_b}/{key_a}"))
+            .await
+            .unwrap();
+        d_b.write_file(
+            &format!("{bkt_b}/{key_a}/xl.meta.bkp"),
+            Bytes::from(serde_json::to_vec(&flat_bkp).unwrap()),
+        )
+        .await
+        .unwrap();
+        let out_b = cluster
+            .recover_unversioned_delete("n1", bkt_b, key_a, del_b)
+            .await
+            .expect("classify newer flat backup");
+        assert!(matches!(
+            out_b,
+            DeleteRecoveryOutcome::DeleteRecoveryLegacyAmbiguous {
+                ref residue_entry,
+                ..
+            } if residue_entry == "xl.meta.bkp"
+        ));
+
+        // Case C: Delete-marker `xl.meta` at generation >= delete_generation MUST fail closed
+        // as BlockedDeleteGenerationConflict (not falsely return AdoptedAndSettled!).
+        let bkt_c = "guard-del-marker";
+        cluster
+            .put_object("n1", bkt_c, key_a, b"v1", PutConditions::default())
+            .await
+            .expect("put");
+        let del_c = cluster
+            .delete_object_unversioned_absence("n1", bkt_c, key_a)
+            .await
+            .expect("delete");
+        let dm = XlMeta {
+            bucket: bkt_c.into(),
+            key: key_a.into(),
+            version_id: "dm-newer".into(),
+            generation: del_c,
+            fence_token: 0,
+            is_delete_marker: true,
+            orig_len: 0,
+            payload_sha256: String::new(),
+            shard_index: 0,
+            shard_sha256: String::new(),
+        };
+        let d_c = &cluster.nodes["n3"].disks[0];
+        d_c.create_dir_all(&format!("{bkt_c}/{key_a}"))
+            .await
+            .unwrap();
+        d_c.write_file(
+            &format!("{bkt_c}/{key_a}/xl.meta"),
+            Bytes::from(serde_json::to_vec(&dm).unwrap()),
+        )
+        .await
+        .unwrap();
+        let out_c = cluster
+            .recover_unversioned_delete("n1", bkt_c, key_a, del_c)
+            .await
+            .expect("classify newer delete marker");
+        assert_eq!(
+            out_c,
+            DeleteRecoveryOutcome::BlockedDeleteGenerationConflict {
+                conflicting_generation: del_c,
+                delete_generation: del_c,
+            }
+        );
+        let out_c_multi = cluster
+            .recover_unversioned_delete_multi_receipt(
+                "n1",
+                bkt_c,
+                key_a,
+                Some(del_c),
+                AdoptCommitSelectionMode::PerCopyMatchingAuthority,
+            )
+            .await
+            .expect("multi-receipt classify newer delete marker");
+        assert_eq!(
+            out_c_multi,
+            DeleteRecoveryOutcome::BlockedDeleteGenerationConflict {
+                conflicting_generation: del_c,
+                delete_generation: del_c,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_bucket_phase2_checks_remaining_entries_on_concurrent_put() {
+        let cluster = Arc::new(SimCluster::new_with_config(
+            TopologyKind::FourByFour.spec(),
+            9107,
+            ClusterSimConfig {
+                buggify_prob: 0.0,
+                ..Default::default()
+            },
+        ));
+        let bucket = "phase2-race-bkt";
+        cluster
+            .put_object("n1", bucket, "init", b"x", PutConditions::default())
+            .await
+            .expect("put");
+        cluster
+            .delete_object_unversioned_absence("n1", bucket, "init")
+            .await
+            .expect("delete");
+
+        // Race `delete_bucket` with a write arriving on slot 0 (`n1:data0`) right AFTER Phase 1
+        // dry-run inspected slot 0 and BEFORE Phase 2 commit hits slot 0.
+        let c_del = Arc::clone(&cluster);
+        let c_race = Arc::clone(&cluster);
+        let del_task = tokio::spawn(async move { c_del.delete_bucket("n1", bucket).await });
+        let race_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            let d0 = &c_race.nodes["n1"].disks[0];
+            d0.create_dir_all(&format!("{bucket}/raced-key"))
+                .await
+                .unwrap();
+            d0.write_file(
+                &format!("{bucket}/raced-key/xl.meta"),
+                Bytes::from_static(b"concurrent-write"),
+            )
+            .await
+            .unwrap();
+            d0.fsync_file(&format!("{bucket}/raced-key/xl.meta"))
+                .await
+                .unwrap();
+            fsync_dir_chain(d0, &format!("{bucket}/raced-key"))
+                .await
+                .unwrap();
+        });
+        let (del_res, race_res) = tokio::join!(del_task, race_task);
+        race_res.expect("race task join");
+        let outcome = del_res
+            .expect("delete task join")
+            .expect("delete_bucket result");
+        assert_eq!(
+            outcome,
+            DeleteBucketOutcome::BucketNotEmpty {
+                drive_slot: 0,
+                remaining: vec!["raced-key".to_string()],
+            },
+            "Phase 2 must inspect DeleteBucketResp.remaining and return BucketNotEmpty"
+        );
+        assert!(
+            cluster.nodes["n1"].disks[0]
+                .read_file(&format!("{bucket}/raced-key/xl.meta"))
+                .await
+                .is_ok(),
+            "raced object must remain intact"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_receipt_witness_only_checks_delete_generation_and_wired_simcluster_runtime() {
+        let cluster = SimCluster::new_with_config(
+            TopologyKind::FourByFour.spec(),
+            9108,
+            ClusterSimConfig {
+                buggify_prob: 0.0,
+                ..Default::default()
+            },
+        );
+        let bkt = "witness-gen-check";
+        let key = "newer-live";
+        cluster
+            .put_object("n1", bkt, key, b"v1", PutConditions::default())
+            .await
+            .expect("put v1");
+        cluster
+            .delete_object_unversioned_absence("n1", bkt, key)
+            .await
+            .expect("delete gen 2");
+
+        // Plant an OLD WitnessOnly receipt (delete_generation=2) alongside a NEWER live copy
+        // (generation=3 > 2) on n4:data0 -> MUST classify as BlockedDeleteGenerationConflict,
+        // NOT UnadoptableNullConflict!
+        let old_witness = DeleteReceipt {
+            receipt_id: "old-witness-g2".into(),
+            authority_peer: "n1".into(),
+            bucket: bkt.into(),
+            key: key.into(),
+            delete_generation: 2,
+            target_version_id: None,
+            kind: DeleteReceiptKind::WitnessOnly,
+        };
+        for drive_idx in 0..4 {
+            cluster
+                .plant_delete_receipt("n1", drive_idx, bkt, key, &old_witness)
+                .await
+                .unwrap();
+        }
+        let newer_live = XlMeta {
+            bucket: bkt.into(),
+            key: key.into(),
+            version_id: "live-g3".into(),
+            generation: 3,
+            fence_token: 0,
+            is_delete_marker: false,
+            orig_len: 4,
+            payload_sha256: sha256_hex(b"live"),
+            shard_index: 12,
+            shard_sha256: sha256_hex(b"live"),
+        };
+        let d_n4 = &cluster.nodes["n4"].disks[0];
+        d_n4.create_dir_all(&format!("{bkt}/{key}")).await.unwrap();
+        d_n4.write_file(
+            &format!("{bkt}/{key}/xl.meta"),
+            Bytes::from(serde_json::to_vec(&newer_live).unwrap()),
+        )
+        .await
+        .unwrap();
+
+        let out = cluster
+            .recover_unversioned_delete_multi_receipt(
+                "n1",
+                bkt,
+                key,
+                None,
+                AdoptCommitSelectionMode::PerCopyMatchingAuthority,
+            )
+            .await
+            .expect("classify newer live vs old witness receipt");
+        assert_eq!(
+            out,
+            DeleteRecoveryOutcome::BlockedDeleteGenerationConflict {
+                conflicting_generation: 3,
+                delete_generation: 2,
+            }
+        );
+
+        // Exercise `SimCluster`'s own wired `DeleteRecoveryRuntime` end-to-end:
+        // partitioned delete auto-enqueues, poll parks MissingQuorum, peer return wakes and settles.
+        let wired_bkt = "wired-simcluster-rt";
+        let wired_key = "auto-enqueued";
+        cluster
+            .put_object(
+                "n1",
+                wired_bkt,
+                wired_key,
+                b"wired-data",
+                PutConditions::default(),
+            )
+            .await
+            .expect("put wired");
+        cluster.network.isolate_node("n4");
+        let del = cluster
+            .delete_object_unversioned_absence_with_receipt("n1", wired_bkt, wired_key)
+            .await
+            .expect("partitioned delete auto-enqueues");
+        assert!(del.pending_recovery);
+        assert_eq!(cluster.delete_recovery_pending_hints().len(), 1);
+
+        let parked = cluster.poll_delete_recovery("n1", 0).await;
+        assert!(matches!(
+            parked.as_slice(),
+            [DeleteRecoveryStepResult::ParkedMissingQuorum { bucket, .. }] if bucket == wired_bkt
+        ));
+
+        cluster.network.heal_all();
+        assert_eq!(cluster.notify_remote_peer_returned("n4", 250), 1);
+        let settled = cluster.poll_delete_recovery("n1", 250).await;
+        assert_eq!(
+            settled,
+            vec![DeleteRecoveryStepResult::Settled {
+                bucket: wired_bkt.into(),
+                key: wired_key.into(),
+            }]
+        );
+        assert_eq!(cluster.delete_recovery_metrics().pending_keys, 0);
+        assert_eq!(cluster.delete_recovery_metrics().settled_keys, 1);
+        assert_eq!(
+            cluster.delete_bucket("n1", wired_bkt).await.unwrap(),
+            DeleteBucketOutcome::Deleted
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_bucket_with_recovery_settlement_handles_nested_keys_and_live_nested_objects() {
+        let cluster = SimCluster::new_with_config(
+            TopologyKind::FourByFour.spec(),
+            9109,
+            ClusterSimConfig {
+                buggify_prob: 0.0,
+                ..Default::default()
+            },
+        );
+
+        // Bucket A: nested deleted keys (`dir/obj1`, `dir/sub/deep/obj2`) settle cleanly and
+        // allow DeleteBucket to return HTTP 200 Deleted without misclassifying `dir` as raw residue!
+        let bkt_nested = "nested-deleted-bkt";
+        cluster
+            .put_object("n1", bkt_nested, "dir/obj1", b"a", PutConditions::default())
+            .await
+            .expect("put dir/obj1");
+        cluster
+            .put_object(
+                "n1",
+                bkt_nested,
+                "dir/sub/deep/obj2",
+                b"b",
+                PutConditions::default(),
+            )
+            .await
+            .expect("put dir/sub/deep/obj2");
+        cluster.network.isolate_node("n4");
+        cluster
+            .delete_object_unversioned_absence_with_receipt("n1", bkt_nested, "dir/obj1")
+            .await
+            .expect("del dir/obj1");
+        cluster
+            .delete_object_unversioned_absence_with_receipt("n1", bkt_nested, "dir/sub/deep/obj2")
+            .await
+            .expect("del dir/sub/deep/obj2");
+        cluster.network.heal_all();
+
+        let res_nested = cluster
+            .delete_bucket_with_recovery_settlement("n1", bkt_nested)
+            .await
+            .expect("settle nested keys");
+        assert_eq!(res_nested.http_status, 200);
+        assert_eq!(res_nested.outcome, DeleteBucketOutcome::Deleted);
+        assert_eq!(res_nested.settled_keys, 2);
+        assert!(res_nested.preserved_raw_residue.is_empty());
+
+        for env in cluster.nodes.values() {
+            for disk in &env.disks {
+                disk.crash_and_reboot();
+            }
+        }
+        assert!(!cluster.bucket_exists("n1", bkt_nested).await.unwrap());
+
+        // Bucket B: nested LIVE key (`live/sub/keep`) + nested deleted key (`live/gone`) ->
+        // settles `live/gone`, preserves `live/sub/keep` readable, returns 409 BucketNotEmpty,
+        // and does NOT misclassify `live` or `live/sub/keep` as raw residue!
+        let bkt_live = "nested-live-bkt";
+        cluster
+            .put_object(
+                "n1",
+                bkt_live,
+                "live/sub/keep",
+                b"stay-intact",
+                PutConditions::default(),
+            )
+            .await
+            .expect("put live/sub/keep");
+        cluster
+            .put_object(
+                "n1",
+                bkt_live,
+                "live/gone",
+                b"delete-me",
+                PutConditions::default(),
+            )
+            .await
+            .expect("put live/gone");
+        cluster.network.isolate_node("n4");
+        cluster
+            .delete_object_unversioned_absence_with_receipt("n1", bkt_live, "live/gone")
+            .await
+            .expect("del live/gone");
+        cluster.network.heal_all();
+
+        let res_live = cluster
+            .delete_bucket_with_recovery_settlement("n1", bkt_live)
+            .await
+            .expect("delete bucket with nested live object");
+        assert_eq!(res_live.http_status, 409);
+        assert!(matches!(
+            res_live.outcome,
+            DeleteBucketOutcome::BucketNotEmpty { .. }
+        ));
+        assert_eq!(res_live.settled_keys, 1);
+        assert!(
+            res_live.preserved_raw_residue.is_empty(),
+            "live nested key must not be misclassified as raw residue: {res_live:?}"
+        );
+        assert_eq!(
+            cluster
+                .get_object("n2", bkt_live, "live/sub/keep")
+                .await
+                .expect("live nested object intact")
+                .payload,
+            b"stay-intact"
+        );
+
+        // Bucket C: nested deleted key (`mix/gone`) + sibling raw file (`mix/raw.dat`) ->
+        // settles `mix/gone`, preserves `mix/raw.dat` untouched, and reports `mix/raw.dat`.
+        let bkt_mix = "nested-mixed-raw-bkt";
+        cluster
+            .put_object(
+                "n1",
+                bkt_mix,
+                "mix/gone",
+                b"ephemeral",
+                PutConditions::default(),
+            )
+            .await
+            .expect("put mix/gone");
+        cluster.network.isolate_node("n4");
+        cluster
+            .delete_object_unversioned_absence_with_receipt("n1", bkt_mix, "mix/gone")
+            .await
+            .expect("del mix/gone");
+        cluster.network.heal_all();
+
+        let d_mix = &cluster.nodes["n2"].disks[0];
+        d_mix
+            .write_file(
+                &format!("{bkt_mix}/mix/raw.dat"),
+                Bytes::from_static(b"nested-raw-blob"),
+            )
+            .await
+            .unwrap();
+        d_mix
+            .fsync_file(&format!("{bkt_mix}/mix/raw.dat"))
+            .await
+            .unwrap();
+        fsync_dir_chain(d_mix, &format!("{bkt_mix}/mix"))
+            .await
+            .unwrap();
+
+        let res_mix = cluster
+            .delete_bucket_with_recovery_settlement("n1", bkt_mix)
+            .await
+            .expect("delete bucket with nested raw sibling");
+        assert_eq!(res_mix.http_status, 409);
+        assert_eq!(res_mix.settled_keys, 1);
+        assert_eq!(
+            res_mix.preserved_raw_residue,
+            vec!["mix/raw.dat".to_string()]
+        );
+        assert_eq!(
+            d_mix
+                .read_file(&format!("{bkt_mix}/mix/raw.dat"))
+                .await
+                .expect("raw sibling intact"),
+            Bytes::from_static(b"nested-raw-blob")
+        );
     }
 }

@@ -28,10 +28,12 @@
 //! - Rebalance and hardened decommission with post-quorum source version re-verification.
 
 use crate::ecstore::{
-    AdoptCommitSelectionMode, ClusterMedia, ClusterSimConfig, DeleteBucketOutcome, DeleteReceipt,
-    DeleteReceiptKind, DeleteRecoveryOutcome, DeleteRecoveryRuntime, DeleteRecoveryRuntimeMode,
-    DeleteRecoveryStepResult, ErasureSetId, GetResult, PutConditions, RollbackBackupMeta,
-    SimCluster, StoreError, XlMeta,
+    AdoptCommitSelectionMode, ClusterMedia, ClusterSimConfig, DeleteBucketOutcome,
+    DeleteBucketRecoveryResult, DeleteReceipt, DeleteReceiptKind, DeleteRecoveryHint,
+    DeleteRecoveryOutcome, DeleteRecoveryRuntime, DeleteRecoveryRuntimeMetrics,
+    DeleteRecoveryRuntimeMode, DeleteRecoveryStepResult, ErasureSetId, GetResult,
+    PartitionedDeleteReceiptResult, PutConditions, RollbackBackupMeta, SimCluster, StoreError,
+    XlMeta,
 };
 use crate::erasure::sha256_hex;
 use crate::topology::{TopologySpec, default_parity_count};
@@ -602,7 +604,7 @@ impl PoolRuntime {
         let mut sets = Vec::new();
         for set in 0..geometry.sets {
             let topology = Self::set_topology(spec, geometry);
-            let cluster = SimCluster::new_with_config(
+            let mut cluster = SimCluster::new_with_config(
                 topology,
                 Self::set_seed(seed, spec.id, set),
                 ClusterSimConfig {
@@ -610,6 +612,10 @@ impl PoolRuntime {
                     ..Default::default()
                 },
             );
+            cluster.set_erasure_set_id(ErasureSetId {
+                pool_idx: spec.id,
+                set_idx: set,
+            });
             for (disk, format) in Self::formats(deployment_id, spec, geometry, set, &cluster, seed)
             {
                 let data = serde_json::to_vec(&format).map_err(|_| GateError::Persistence)?;
@@ -638,11 +644,16 @@ impl PoolRuntime {
             .map(|(set, disks)| {
                 let stamp = disks.values().next().unwrap().0[0].durable_state_hash();
                 let restart_seed = u64::from_le_bytes(stamp[..8].try_into().unwrap());
-                SimCluster::reopen(
+                let mut cluster = SimCluster::reopen(
                     Self::set_topology(spec, geometry),
                     Self::set_seed(seed ^ restart_seed, spec.id, set),
                     disks,
-                )
+                );
+                cluster.set_erasure_set_id(ErasureSetId {
+                    pool_idx: spec.id,
+                    set_idx: set,
+                });
+                cluster
             })
             .collect();
         let pool = Self { sets };
@@ -1460,6 +1471,7 @@ struct Deployment {
     config_disks: BTreeMap<usize, Arc<SimDiskIo>>,
     pools: BTreeMap<usize, PoolRuntime>,
     scanner: ScannerLeaderState,
+    delete_recovery: DeleteRecoveryRuntime,
     maintenance: MaintenanceOp,
     unresolved_entries: BTreeMap<usize, BTreeSet<String>>,
     active_write_generations: Arc<Mutex<BTreeMap<u64, usize>>>,
@@ -1535,6 +1547,7 @@ impl Deployment {
                 &[],
                 &BTreeMap::new(),
             ),
+            delete_recovery: DeleteRecoveryRuntime::new(DeleteRecoveryRuntimeMode::Fixed),
             maintenance: MaintenanceOp::None,
             unresolved_entries: BTreeMap::new(),
             active_write_generations: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1629,6 +1642,7 @@ impl Deployment {
                 &[],
                 &BTreeMap::new(),
             ),
+            delete_recovery: DeleteRecoveryRuntime::new(DeleteRecoveryRuntimeMode::Fixed),
             maintenance: MaintenanceOp::None,
             unresolved_entries: BTreeMap::new(),
             active_write_generations: Arc::new(Mutex::new(BTreeMap::new())),
@@ -2174,6 +2188,118 @@ impl Deployment {
             .await
     }
 
+    /// Execute a partitioned quorum absence-delete on `(pool_id, set_idx)` and wire any
+    /// pending recovery hint directly into `Deployment::delete_recovery`.
+    async fn delete_object_unversioned_with_receipt(
+        &mut self,
+        pool_id: usize,
+        set_idx: usize,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+        now_ms: u64,
+    ) -> Result<PartitionedDeleteReceiptResult, GateError> {
+        let set = self
+            .pools
+            .get(&pool_id)
+            .and_then(|pool| pool.sets.get(set_idx))
+            .ok_or(GateError::Drift)?;
+        let res = set
+            .delete_object_unversioned_absence_with_receipt(via_node, bucket, key)
+            .await?;
+        if res.pending_recovery {
+            self.delete_recovery.enqueue_hint(
+                ErasureSetId {
+                    pool_idx: pool_id,
+                    set_idx,
+                },
+                bucket,
+                key,
+                res.receipt.delete_generation,
+                now_ms,
+            );
+        }
+        Ok(res)
+    }
+
+    fn enqueue_delete_recovery_hint(
+        &mut self,
+        set_id: ErasureSetId,
+        bucket: &str,
+        key: &str,
+        delete_generation: u64,
+        now_ms: u64,
+    ) {
+        self.delete_recovery
+            .enqueue_hint(set_id, bucket, key, delete_generation, now_ms);
+    }
+
+    fn heal_set_and_notify_peer_return(
+        &mut self,
+        pool_id: usize,
+        set_idx: usize,
+        peer_node: &str,
+        now_ms: u64,
+    ) -> Result<usize, GateError> {
+        let set = self
+            .pools
+            .get(&pool_id)
+            .and_then(|pool| pool.sets.get(set_idx))
+            .ok_or(GateError::Drift)?;
+        set.network.heal_all();
+        let _ = set.notify_remote_peer_returned(peer_node, now_ms);
+        Ok(self.delete_recovery.on_remote_peer_returned(
+            ErasureSetId {
+                pool_idx: pool_id,
+                set_idx,
+            },
+            peer_node,
+            now_ms,
+        ))
+    }
+
+    async fn poll_delete_recovery(
+        &mut self,
+        set_id: ErasureSetId,
+        via_node: &str,
+        now_ms: u64,
+    ) -> Result<Vec<DeleteRecoveryStepResult>, GateError> {
+        let set = self
+            .pools
+            .get(&set_id.pool_idx)
+            .and_then(|pool| pool.sets.get(set_id.set_idx))
+            .ok_or(GateError::Drift)?;
+        Ok(self
+            .delete_recovery
+            .poll_due(set_id, set, via_node, now_ms)
+            .await)
+    }
+
+    async fn delete_bucket_with_recovery_settlement(
+        &self,
+        pool_id: usize,
+        set_idx: usize,
+        via_node: &str,
+        bucket: &str,
+    ) -> Result<DeleteBucketRecoveryResult, GateError> {
+        let set = self
+            .pools
+            .get(&pool_id)
+            .and_then(|pool| pool.sets.get(set_idx))
+            .ok_or(GateError::Drift)?;
+        Ok(set
+            .delete_bucket_with_recovery_settlement(via_node, bucket)
+            .await?)
+    }
+
+    fn delete_recovery_pending_for_set(&self, set_id: ErasureSetId) -> Vec<DeleteRecoveryHint> {
+        self.delete_recovery.pending_for_set(set_id)
+    }
+
+    fn delete_recovery_metrics(&self) -> DeleteRecoveryRuntimeMetrics {
+        self.delete_recovery.metrics()
+    }
+
     fn apply_hot_cutover(&mut self, target: Config, next_gen: u64) {
         self.topology_generation = next_gen;
         for host in target.iter().flat_map(|entry| entry.spec.hosts()) {
@@ -2284,6 +2410,18 @@ impl Deployment {
         }
 
         let new_pools = new_pools?;
+        let mut delete_recovery = DeleteRecoveryRuntime::new(DeleteRecoveryRuntimeMode::Fixed);
+        for (&pool_id, pool) in &new_pools {
+            for (set_idx, set) in pool.sets.iter().enumerate() {
+                let set_id = ErasureSetId {
+                    pool_idx: pool_id,
+                    set_idx,
+                };
+                for ((bucket, key), max_del_gen) in set.scan_durable_delete_receipts() {
+                    delete_recovery.enqueue_hint(set_id, bucket, key, max_del_gen, now_ms);
+                }
+            }
+        }
         let scanner = ScannerLeaderState::from_topology(
             saved_doc.topology_generation,
             Self::mode_for_config(&saved_doc.pools),
@@ -2304,6 +2442,7 @@ impl Deployment {
             config_disks,
             pools: new_pools,
             scanner,
+            delete_recovery,
             maintenance,
             unresolved_entries,
             active_write_generations: Arc::new(Mutex::new(BTreeMap::new())),
@@ -2430,6 +2569,14 @@ impl Deployment {
                 let set = &self.pools[pool_id].sets[*set_idx];
                 set.restart_node(sim_node);
                 set.clock.advance(Duration::from_secs(60));
+                let _ = self.delete_recovery.on_remote_peer_returned(
+                    ErasureSetId {
+                        pool_idx: *pool_id,
+                        set_idx: *set_idx,
+                    },
+                    sim_node,
+                    self.now_ms,
+                );
             }
             if can_write_while_down {
                 let set = self.pools[&target_pool].cluster_for(&live_key);
@@ -2616,6 +2763,9 @@ impl Deployment {
         if to == State::Draining {
             self.maintenance = MaintenanceOp::Decommissioning(id);
         }
+        // Rebind background scanner leader onto the new topology generation so scanner
+        // cycles continue cleanly while pools are Draining or Complete.
+        self.rebind_scanner_leader();
         Ok(())
     }
 
@@ -2624,8 +2774,10 @@ impl Deployment {
     /// Critical invariant: AFTER verifying target write quorum and exact copy equality,
     /// re-verifies the exact source version identity (`generation`, `version_id`,
     /// `payload_sha256`, `payload`, live/non-deleted state) BEFORE deleting source.
-    /// Any concurrent source overwrite or delete aborts source cleanup and rolls back
-    /// the stale target copy so neither data loss nor resurrection can occur.
+    /// Any concurrent source overwrite or delete (including on retries after
+    /// `CrashAfterTargetCopy`) or post-copy verification failure aborts source cleanup
+    /// and rolls back the stale target copy so neither data loss, resurrection, nor
+    /// sticky `DestinationConflict` can occur.
     async fn move_key_safely(
         &self,
         source_pool: usize,
@@ -2637,8 +2789,8 @@ impl Deployment {
         let dest = self.pools[&target_pool].cluster_for(key);
         let original = source.get_object("n1", BUCKET, key).await?;
 
-        let copied_fresh = match dest.get_object("n1", BUCKET, key).await {
-            Ok(existing) if existing == original => false,
+        match dest.get_object("n1", BUCKET, key).await {
+            Ok(existing) if existing == original => {}
             Ok(_) => return Err(GateError::DestinationConflict),
             Err(StoreError::NotFound(_)) => {
                 // Pre-flight capacity check against target drives.
@@ -2662,7 +2814,7 @@ impl Deployment {
                     return Err(GateError::InsufficientCapacity);
                 }
                 match dest.copy_live_version("n1", BUCKET, key, &original).await {
-                    Ok(_) => true,
+                    Ok(_) => {}
                     Err(StoreError::PreconditionFailed) => {
                         return Err(GateError::DestinationConflict);
                     }
@@ -2683,11 +2835,26 @@ impl Deployment {
                 }
             }
             Err(err) => return Err(GateError::from(err)),
-        };
+        }
 
         // Target write-quorum verification: confirm readable object and durable shards on >= write_quorum drives.
-        let dest_verified = dest.get_object("n1", BUCKET, key).await?;
+        let dest_verified = match dest.get_object("n1", BUCKET, key).await {
+            Ok(verified) => verified,
+            Err(err) => {
+                dest.abort_copied_version(
+                    "n1",
+                    BUCKET,
+                    key,
+                    original.generation,
+                    &original.version_id,
+                )
+                .await?;
+                return Err(GateError::from(err));
+            }
+        };
         if dest_verified != original {
+            dest.abort_copied_version("n1", BUCKET, key, original.generation, &original.version_id)
+                .await?;
             return Err(GateError::DestinationConflict);
         }
         let dest_durable_votes = dest
@@ -2706,6 +2873,8 @@ impl Deployment {
             })
             .count();
         if dest_durable_votes < dest.topology.write_quorum {
+            dest.abort_copied_version("n1", BUCKET, key, original.generation, &original.version_id)
+                .await?;
             return Err(GateError::Data(format!(
                 "target durable write quorum not met ({dest_durable_votes} < {})",
                 dest.topology.write_quorum
@@ -2748,18 +2917,12 @@ impl Deployment {
             _ => false,
         };
         if !source_still_exact {
-            // Abort source cleanup! Never delete a newer source version, and roll back
-            // the stale target copy we just created so deleted objects never resurrect.
-            if copied_fresh {
-                dest.abort_copied_version(
-                    "n1",
-                    BUCKET,
-                    key,
-                    original.generation,
-                    &original.version_id,
-                )
+            // Abort source cleanup! Never delete a newer source version, and unconditionally
+            // roll back the stale target copy (whether freshly copied or resumed after
+            // `CrashAfterTargetCopy`) so deleted objects never resurrect and overwrites never
+            // stall on `DestinationConflict`.
+            dest.abort_copied_version("n1", BUCKET, key, original.generation, &original.version_id)
                 .await?;
-            }
             return Err(GateError::SourceMutated(format!(
                 "source key {key} changed before cleanup"
             )));
@@ -6308,14 +6471,25 @@ async fn rsi_bug19_scanner_leader_hot_reload_rebind(
         format!("Bug #19 Gen-3 DistErasure scanner missed Pool 2 Set 2: {dc3:?}"),
     )?;
 
-    // Drain & hot-retire Gen-0 Pool 0, take EVERY Pool 0 node & disk offline!
+    // Drain & hot-retire Gen-0 Pool 0, verifying scanner leader rebinds immediately on
+    // Draining and Complete state transitions too (never failing with GenerationMismatch).
     dist.change_state(0, State::Active, State::Draining).await?;
+    let dc_draining = dist.run_scanner_leader_cycle().await?;
+    require(
+        dc_draining.generation == dist.topology_generation && dc_draining.scanned_sets == 6,
+        format!("Bug #19 scanner leader failed to rebind on Draining transition: {dc_draining:?}"),
+    )?;
     let moved_d0 = dist
         .move_key_safely(0, 1, "dist-p0", MoveFaultHook::None)
         .await?;
     require(moved_d0 == d0_ack, "draining dist-p0 changed payload")?;
     dist.change_state(0, State::Draining, State::Complete)
         .await?;
+    let dc_complete = dist.run_scanner_leader_cycle().await?;
+    require(
+        dc_complete.generation == dist.topology_generation && dc_complete.scanned_sets == 6,
+        format!("Bug #19 scanner leader failed to rebind on Complete transition: {dc_complete:?}"),
+    )?;
     let retired_gen0 = dist.drop_pool(0).await?;
     retired_gen0.set_all_disks_offline(true);
 
@@ -6784,15 +6958,15 @@ async fn rsi_bug22_delete_recovery_runtime_and_delete_bucket(
         pool_idx: 1,
         set_idx: 0,
     };
-    let set0 = &cluster.pools[&0].sets[0];
-    let set1 = &cluster.pools[&1].sets[0];
 
-    // --- Part 22C + 22A: Immediate DeleteBucket after partition-healed quorum delete,
-    //     followed by stale hint drop on BucketNotFound ---
+    // --- Part 22C + 22A: Immediate DeleteBucket after partition-healed quorum delete
+    //     (including nested `dir/sub/k3` key!), followed by stale hint drop on BucketNotFound
+    //     driven through `Deployment`'s wired `DeleteRecoveryRuntime` ---
     let bkt_healed = "bug22c-healed-bkt";
-    set0.put_object("n1", bkt_healed, "k1", b"22c-v1", PutConditions::default())
+    cluster.pools[&0].sets[0]
+        .put_object("n1", bkt_healed, "k1", b"22c-v1", PutConditions::default())
         .await?;
-    let k2_v1 = set0
+    let k2_v1 = cluster.pools[&0].sets[0]
         .put_object(
             "n1",
             bkt_healed,
@@ -6801,12 +6975,21 @@ async fn rsi_bug22_delete_recovery_runtime_and_delete_bucket(
             PutConditions::default(),
         )
         .await?;
-    let k2_v2 = set0
+    let k2_v2 = cluster.pools[&0].sets[0]
         .put_object(
             "n1",
             bkt_healed,
             "k2",
             b"22c-k2-v2",
+            PutConditions::default(),
+        )
+        .await?;
+    cluster.pools[&0].sets[0]
+        .put_object(
+            "n1",
+            bkt_healed,
+            "nested/sub/k3",
+            b"22c-nested-k3",
             PutConditions::default(),
         )
         .await?;
@@ -6819,69 +7002,76 @@ async fn rsi_bug22_delete_recovery_runtime_and_delete_bucket(
         new_generation: k2_v2.generation,
         is_pure_write_rollback: true,
     };
-    set0.write_rollback_backup("n4", 0, bkt_healed, "k2", "rb-22c", &pure_rb)
+    cluster.pools[&0].sets[0]
+        .write_rollback_backup("n4", 0, bkt_healed, "k2", "rb-22c", &pure_rb)
         .await?;
 
-    set0.network.isolate_node("n4");
-    let d1 = set0
-        .delete_object_unversioned_absence_with_receipt("n1", bkt_healed, "k1")
+    cluster.pools[&0].sets[0].network.isolate_node("n4");
+    let d1 = cluster
+        .delete_object_unversioned_with_receipt(0, 0, "n1", bkt_healed, "k1", 0)
         .await?;
-    let d2 = set0
-        .delete_object_unversioned_absence_with_receipt("n1", bkt_healed, "k2")
+    let d2 = cluster
+        .delete_object_unversioned_with_receipt(0, 0, "n1", bkt_healed, "k2", 0)
+        .await?;
+    let d3 = cluster
+        .delete_object_unversioned_with_receipt(0, 0, "n1", bkt_healed, "nested/sub/k3", 0)
         .await?;
     require(
         d1.pending_recovery
             && d2.pending_recovery
+            && d3.pending_recovery
             && d1.acked_drives == 12
-            && d2.acked_drives == 12,
-        format!("Bug #22C partitioned quorum delete state mismatch: d1={d1:?} d2={d2:?}"),
+            && d2.acked_drives == 12
+            && d3.acked_drives == 12
+            && cluster.delete_recovery_pending_for_set(set0_id).len() == 3,
+        format!("Bug #22C partitioned quorum delete state mismatch: d1={d1:?} d2={d2:?} d3={d3:?}"),
     )?;
 
-    let mut rt_22a = DeleteRecoveryRuntime::new(DeleteRecoveryRuntimeMode::Fixed);
-    rt_22a.enqueue_hint(set0_id, bkt_healed, "k1", d1.receipt.delete_generation, 0);
-    rt_22a.enqueue_hint(set0_id, bkt_healed, "k2", d2.receipt.delete_generation, 0);
-    rt_22a.enqueue_hint(set0_id, "bug22a-retired-bucket", "stale", 7, 0);
+    cluster.enqueue_delete_recovery_hint(set0_id, "bug22a-retired-bucket", "stale", 7, 0);
 
     // Heal partition and IMMEDIATELY run ordinary DeleteBucket (before background recovery runs).
-    set0.network.heal_all();
+    cluster.pools[&0].sets[0].network.heal_all();
     require(
         matches!(
-            set0.delete_bucket("n1", bkt_healed).await?,
+            cluster.pools[&0].sets[0]
+                .delete_bucket("n1", bkt_healed)
+                .await?,
             DeleteBucketOutcome::BucketNotEmpty { .. }
         ),
         "Bug #22C pre-fix naive delete_bucket did not hit BucketNotEmpty on pending recovery residue",
     )?;
-    let settled_del = set0
-        .delete_bucket_with_recovery_settlement("n1", bkt_healed)
+    let settled_del = cluster
+        .delete_bucket_with_recovery_settlement(0, 0, "n1", bkt_healed)
         .await?;
     require(
         settled_del.http_status == 200
             && settled_del.outcome == DeleteBucketOutcome::Deleted
-            && settled_del.settled_keys == 2
-            && settled_del.settled_stale_copies == 8
-            && settled_del.cleaned_receipts == 24
+            && settled_del.settled_keys == 3
+            && settled_del.settled_stale_copies == 12
+            && settled_del.cleaned_receipts == 36
             && settled_del.preserved_raw_residue.is_empty(),
         format!("Bug #22C immediate DeleteBucket settlement wrong: {settled_del:?}"),
     )?;
 
-    // Bug #22A: Stale hints for deleted & retired buckets are dropped cleanly on BucketNotFound.
-    let drop_res = rt_22a.poll_due(set0_id, set0, "n1", 0).await;
-    let m_22a = rt_22a.metrics();
+    // Bug #22A: Stale hints for deleted & retired buckets are dropped cleanly on BucketNotFound
+    // via `Deployment`'s wired `DeleteRecoveryRuntime`.
+    let drop_res = cluster.poll_delete_recovery(set0_id, "n1", 0).await?;
+    let m_22a = cluster.delete_recovery_metrics();
     require(
-        drop_res.len() == 3
+        drop_res.len() == 4
             && drop_res
                 .iter()
                 .all(|r| matches!(r, DeleteRecoveryStepResult::DroppedBucketNotFound { .. }))
             && m_22a.pending_keys == 0
-            && m_22a.dropped_bucket_not_found == 3
+            && m_22a.dropped_bucket_not_found == 4
             && m_22a.failed_spins == 0,
         format!("Bug #22A failed to drop BucketNotFound hints cleanly: {drop_res:?}, {m_22a:?}"),
     )?;
     for tick in 1..=6u64 {
         require(
-            rt_22a
-                .poll_due(set0_id, set0, "n1", tick * 5_000)
-                .await
+            cluster
+                .poll_delete_recovery(set0_id, "n1", tick * 5_000)
+                .await?
                 .is_empty(),
             "Bug #22A dropped hints resurfaced on subsequent ticks",
         )?;
@@ -6892,7 +7082,9 @@ async fn rsi_bug22_delete_recovery_runtime_and_delete_bucket(
     legacy_22a.enqueue_hint(set0_id, bkt_healed, "k1", d1.receipt.delete_generation, 0);
     legacy_22a.enqueue_hint(set0_id, "bug22a-retired-bucket", "stale", 7, 0);
     for t in [0u64, 1_000, 3_000, 7_000, 15_000] {
-        let _ = legacy_22a.poll_due(set0_id, set0, "n1", t).await;
+        let _ = legacy_22a
+            .poll_due(set0_id, &cluster.pools[&0].sets[0], "n1", t)
+            .await;
     }
     let lm_22a = legacy_22a.metrics();
     require(
@@ -6905,49 +7097,51 @@ async fn rsi_bug22_delete_recovery_runtime_and_delete_bucket(
     // Bug #22C raw metadata-less residue guard: settle quorum-deleted key while preserving raw
     // metadata-less directory & top-level file untouched and returning 409 BucketNotEmpty.
     let bkt_raw = "bug22c-raw-residue";
-    set0.put_object(
-        "n1",
-        bkt_raw,
-        "settled-ok",
-        b"ephemeral",
-        PutConditions::default(),
-    )
-    .await?;
-    set0.network.isolate_node("n4");
-    set0.delete_object_unversioned_absence_with_receipt("n1", bkt_raw, "settled-ok")
+    cluster.pools[&0].sets[0]
+        .put_object(
+            "n1",
+            bkt_raw,
+            "settled-ok",
+            b"ephemeral",
+            PutConditions::default(),
+        )
         .await?;
-    set0.network.heal_all();
+    cluster.pools[&0].sets[0].network.isolate_node("n4");
+    cluster.pools[&0].sets[0]
+        .delete_object_unversioned_absence_with_receipt("n1", bkt_raw, "settled-ok")
+        .await?;
+    cluster.pools[&0].sets[0].network.heal_all();
 
     let raw_dir_bytes = Bytes::from_static(b"raw-metadata-less-dir-data");
     let raw_file_bytes = Bytes::from_static(b"raw-top-level-file-data");
-    set0.nodes["n2"].disks[0]
+    cluster.pools[&0].sets[0].nodes["n2"].disks[0]
         .create_dir_all(&format!("{bkt_raw}/raw-orphan-dir"))
         .await
         .map_err(|_| GateError::Persistence)?;
     write_durable(
-        &set0.nodes["n2"].disks[0],
+        &cluster.pools[&0].sets[0].nodes["n2"].disks[0],
         &format!("{bkt_raw}/raw-orphan-dir/raw.bin"),
         raw_dir_bytes.clone(),
     )
     .await?;
     crate::ecstore::fsync_dir_chain(
-        &set0.nodes["n2"].disks[0],
+        &cluster.pools[&0].sets[0].nodes["n2"].disks[0],
         &format!("{bkt_raw}/raw-orphan-dir"),
     )
     .await
     .map_err(|_| GateError::Persistence)?;
     write_durable(
-        &set0.nodes["n3"].disks[1],
+        &cluster.pools[&0].sets[0].nodes["n3"].disks[1],
         &format!("{bkt_raw}/raw-top.dat"),
         raw_file_bytes.clone(),
     )
     .await?;
-    crate::ecstore::fsync_dir_chain(&set0.nodes["n3"].disks[1], bkt_raw)
+    crate::ecstore::fsync_dir_chain(&cluster.pools[&0].sets[0].nodes["n3"].disks[1], bkt_raw)
         .await
         .map_err(|_| GateError::Persistence)?;
 
-    let raw_res = set0
-        .delete_bucket_with_recovery_settlement("n1", bkt_raw)
+    let raw_res = cluster
+        .delete_bucket_with_recovery_settlement(0, 0, "n1", bkt_raw)
         .await?;
     require(
         raw_res.http_status == 409
@@ -6958,12 +7152,12 @@ async fn rsi_bug22_delete_recovery_runtime_and_delete_bucket(
         format!("Bug #22C raw residue guard failed: {raw_res:?}"),
     )?;
     require(
-        set0.nodes["n2"].disks[0]
+        cluster.pools[&0].sets[0].nodes["n2"].disks[0]
             .read_file(&format!("{bkt_raw}/raw-orphan-dir/raw.bin"))
             .await
             .map_err(|_| GateError::Persistence)?
             == raw_dir_bytes
-            && set0.nodes["n3"].disks[1]
+            && cluster.pools[&0].sets[0].nodes["n3"].disks[1]
                 .read_file(&format!("{bkt_raw}/raw-top.dat"))
                 .await
                 .map_err(|_| GateError::Persistence)?
@@ -6971,43 +7165,41 @@ async fn rsi_bug22_delete_recovery_runtime_and_delete_bucket(
         "Bug #22C raw metadata-less residue was mutated during DeleteBucket settlement",
     )?;
 
-    // --- Part 22B: Returning partitioned remote peer immediately wakes MissingQuorum waiters ---
+    // --- Part 22B: Returning partitioned remote peer immediately wakes MissingQuorum waiters
+    //     on `Deployment`'s wired `DeleteRecoveryRuntime` ---
     let bkt_wake = "bug22b-wake-bkt";
-    set0.put_object("n1", bkt_wake, "obj", b"22b-data", PutConditions::default())
+    cluster.pools[&0].sets[0]
+        .put_object("n1", bkt_wake, "obj", b"22b-data", PutConditions::default())
         .await?;
-    set0.network.isolate_node("n4");
-    let wake_del = set0
-        .delete_object_unversioned_absence_with_receipt("n1", bkt_wake, "obj")
+    cluster.pools[&0].sets[0].network.isolate_node("n4");
+    let wake_del = cluster
+        .delete_object_unversioned_with_receipt(0, 0, "n1", bkt_wake, "obj", 0)
         .await?;
-    set0.network.isolate_node("n3");
+    require(
+        wake_del.pending_recovery,
+        "Bug #22B partitioned delete did not record pending_recovery",
+    )?;
+    cluster.pools[&0].sets[0].network.isolate_node("n3");
 
-    set1.put_object(
-        "n1",
-        "bug22b-other-set",
-        "obj",
-        b"other-set-data",
-        PutConditions::default(),
-    )
-    .await?;
-    set1.network.isolate_node("n3");
-    set1.network.isolate_node("n4");
-
-    let mut rt_22b = DeleteRecoveryRuntime::new(DeleteRecoveryRuntimeMode::Fixed);
-    rt_22b.enqueue_hint(
-        set0_id,
-        bkt_wake,
-        "obj",
-        wake_del.receipt.delete_generation,
-        0,
-    );
-    rt_22b.enqueue_hint(set1_id, "bug22b-other-set", "obj", 2, 0);
+    cluster.pools[&1].sets[0]
+        .put_object(
+            "n1",
+            "bug22b-other-set",
+            "obj",
+            b"other-set-data",
+            PutConditions::default(),
+        )
+        .await?;
+    cluster.pools[&1].sets[0].network.isolate_node("n3");
+    cluster.pools[&1].sets[0].network.isolate_node("n4");
+    cluster.enqueue_delete_recovery_hint(set1_id, "bug22b-other-set", "obj", 2, 0);
 
     for t in [0u64, 1_000, 3_000, 7_000, 15_000] {
-        let _ = rt_22b.poll_due(set0_id, set0, "n1", t).await;
-        let _ = rt_22b.poll_due(set1_id, set1, "n1", t).await;
+        let _ = cluster.poll_delete_recovery(set0_id, "n1", t).await?;
+        let _ = cluster.poll_delete_recovery(set1_id, "n1", t).await?;
     }
-    let set0_parked = rt_22b.pending_for_set(set0_id);
-    let set1_parked = rt_22b.pending_for_set(set1_id);
+    let set0_parked = cluster.delete_recovery_pending_for_set(set0_id);
+    let set1_parked = cluster.delete_recovery_pending_for_set(set1_id);
     require(
         set0_parked.len() == 1
             && set0_parked[0].waiting_missing_quorum
@@ -7022,27 +7214,32 @@ async fn rsi_bug22_delete_recovery_runtime_and_delete_bucket(
 
     // Remote peers return on Pool 0 Set 0 at t=15_250ms (15.75s before backoff / 30s local refresh).
     let t_return = 15_250u64;
-    set0.network.heal_all();
-    let woken = rt_22b.on_remote_peer_returned(set0_id, "n4", t_return);
+    let woken = cluster.heal_set_and_notify_peer_return(0, 0, "n4", t_return)?;
     require(
-        woken == 1 && rt_22b.pending_for_set(set1_id)[0].next_retry_at_ms == 31_000,
+        woken == 1
+            && cluster.delete_recovery_pending_for_set(set1_id)[0].next_retry_at_ms == 31_000,
         format!("Bug #22B remote peer wakeup scoping wrong: woken={woken}"),
     )?;
-    let wake_step = rt_22b.poll_due(set0_id, set0, "n1", t_return).await;
+    let wake_step = cluster
+        .poll_delete_recovery(set0_id, "n1", t_return)
+        .await?;
     require(
         wake_step
             == vec![DeleteRecoveryStepResult::Settled {
                 bucket: bkt_wake.to_string(),
                 key: "obj".to_string(),
             }]
-            && rt_22b.pending_for_set(set0_id).is_empty()
-            && rt_22b.metrics().remote_peer_wakeups == 1
-            && set0.delete_bucket("n1", bkt_wake).await? == DeleteBucketOutcome::Deleted,
+            && cluster.delete_recovery_pending_for_set(set0_id).is_empty()
+            && cluster.delete_recovery_metrics().remote_peer_wakeups == 1
+            && cluster.pools[&0].sets[0]
+                .delete_bucket("n1", bkt_wake)
+                .await?
+                == DeleteBucketOutcome::Deleted,
         format!("Bug #22B prompt wakeup settlement failed: {wake_step:?}"),
     )?;
 
     // Bug #22B negative control: legacy runtime ignores remote peer return and stays stalled.
-    let neg_wake_cluster = SimCluster::new(set0.topology, seed ^ 0x22B1);
+    let neg_wake_cluster = SimCluster::new(cluster.pools[&0].sets[0].topology, seed ^ 0x22B1);
     neg_wake_cluster
         .put_object("n1", bkt_wake, "obj", b"22b-neg", PutConditions::default())
         .await?;
@@ -7076,26 +7273,35 @@ async fn rsi_bug22_delete_recovery_runtime_and_delete_bucket(
     )?;
 
     // --- Part 22D: Multi-receipt per-copy authority selection & witness-only null conflict ---
-    set1.network.heal_all();
+    // Clear unrelated set1 waiter now that set1 heals.
+    cluster.pools[&1].sets[0].network.heal_all();
+    cluster.pools[&1].sets[0]
+        .delete_object_unversioned_absence("n1", "bug22b-other-set", "obj")
+        .await?;
+    cluster.pools[&1].sets[0]
+        .delete_bucket("n1", "bug22b-other-set")
+        .await?;
+    let _ = cluster.poll_delete_recovery(set1_id, "n1", 31_000).await?;
+
     let bkt_multi = "bug22d-multi-receipt";
     let key_multi = "divergent-copies";
-    let mv1 = set1
+    let mv1 = cluster.pools[&1].sets[0]
         .put_object("n1", bkt_multi, key_multi, b"mv1", PutConditions::default())
         .await?;
-    set1.set_drive_offline("n4", 0, true);
-    let mv2 = set1
+    cluster.pools[&1].sets[0].set_drive_offline("n4", 0, true);
+    let mv2 = cluster.pools[&1].sets[0]
         .put_object("n1", bkt_multi, key_multi, b"mv2", PutConditions::default())
         .await?;
-    set1.set_drive_offline("n4", 1, true);
-    let multi_del_gen = set1
+    cluster.pools[&1].sets[0].set_drive_offline("n4", 1, true);
+    let multi_del_gen = cluster.pools[&1].sets[0]
         .delete_object_unversioned_absence("n1", bkt_multi, key_multi)
         .await?;
     require(
         multi_del_gen == 3,
         format!("Bug #22D expected multi_del_gen=3, got {multi_del_gen}"),
     )?;
-    set1.set_drive_offline("n4", 0, false);
-    set1.set_drive_offline("n4", 1, false);
+    cluster.pools[&1].sets[0].set_drive_offline("n4", 0, false);
+    cluster.pools[&1].sets[0].set_drive_offline("n4", 1, false);
 
     let rcpt_n1 = DeleteReceipt {
         receipt_id: "rcpt-01-v1".to_string(),
@@ -7116,15 +7322,18 @@ async fn rsi_bug22_delete_recovery_runtime_and_delete_bucket(
         kind: DeleteReceiptKind::CommitAuthority,
     };
     for drive_idx in 0..4 {
-        set1.plant_delete_receipt("n1", drive_idx, bkt_multi, key_multi, &rcpt_n1)
+        cluster.pools[&1].sets[0]
+            .plant_delete_receipt("n1", drive_idx, bkt_multi, key_multi, &rcpt_n1)
             .await?;
-        set1.plant_delete_receipt("n2", drive_idx, bkt_multi, key_multi, &rcpt_n2)
+        cluster.pools[&1].sets[0]
+            .plant_delete_receipt("n2", drive_idx, bkt_multi, key_multi, &rcpt_n2)
             .await?;
-        set1.plant_delete_receipt("n3", drive_idx, bkt_multi, key_multi, &rcpt_n2)
+        cluster.pools[&1].sets[0]
+            .plant_delete_receipt("n3", drive_idx, bkt_multi, key_multi, &rcpt_n2)
             .await?;
     }
 
-    let adopted = set1
+    let adopted = cluster.pools[&1].sets[0]
         .recover_unversioned_delete_multi_receipt(
             "n1",
             bkt_multi,
@@ -7144,12 +7353,15 @@ async fn rsi_bug22_delete_recovery_runtime_and_delete_bucket(
                     (13, "n2".to_string(), "rcpt-02-v2".to_string()),
                 ],
             }
-            && set1.delete_bucket("n1", bkt_multi).await? == DeleteBucketOutcome::Deleted,
+            && cluster.pools[&1].sets[0]
+                .delete_bucket("n1", bkt_multi)
+                .await?
+                == DeleteBucketOutcome::Deleted,
         format!("Bug #22D per-copy multi-receipt authority selection failed: {adopted:?}"),
     )?;
 
     // Bug #22D negative control A: legacy single-receipt selection hits OutdatedXLMeta.
-    let neg_multi = SimCluster::new(set1.topology, seed ^ 0x22D1);
+    let neg_multi = SimCluster::new(cluster.pools[&1].sets[0].topology, seed ^ 0x22D1);
     let nmv1 = neg_multi
         .put_object("n1", bkt_multi, key_multi, b"mv1", PutConditions::default())
         .await?;
@@ -7203,10 +7415,11 @@ async fn rsi_bug22_delete_recovery_runtime_and_delete_bucket(
         "Bug #22D legacy single-receipt negative control did not hit OutdatedXLMeta",
     )?;
 
-    // Bug #22D witness-only / unadoptable null conflict classification (vs OutdatedXLMeta loop).
+    // Bug #22D witness-only / unadoptable null conflict classification via `Deployment` runtime
+    // (vs legacy `OutdatedXLMeta` loop).
     let bkt_witness = "bug22d-witness-conflict";
     let key_witness = "live-null";
-    let wv1 = set1
+    let wv1 = cluster.pools[&1].sets[0]
         .put_object(
             "n1",
             bkt_witness,
@@ -7215,10 +7428,11 @@ async fn rsi_bug22_delete_recovery_runtime_and_delete_bucket(
             PutConditions::default(),
         )
         .await?;
-    set1.set_drive_offline("n4", 0, true);
-    set1.delete_object_unversioned_absence("n1", bkt_witness, key_witness)
+    cluster.pools[&1].sets[0].set_drive_offline("n4", 0, true);
+    cluster.pools[&1].sets[0]
+        .delete_object_unversioned_absence("n1", bkt_witness, key_witness)
         .await?;
-    set1.set_drive_offline("n4", 0, false);
+    cluster.pools[&1].sets[0].set_drive_offline("n4", 0, false);
     let witness_rcpt = DeleteReceipt {
         receipt_id: "witness-01-n1".to_string(),
         authority_peer: "n1".to_string(),
@@ -7230,15 +7444,15 @@ async fn rsi_bug22_delete_recovery_runtime_and_delete_bucket(
     };
     for node in ["n1", "n2", "n3"] {
         for drive_idx in 0..4 {
-            set1.plant_delete_receipt(node, drive_idx, bkt_witness, key_witness, &witness_rcpt)
+            cluster.pools[&1].sets[0]
+                .plant_delete_receipt(node, drive_idx, bkt_witness, key_witness, &witness_rcpt)
                 .await?;
         }
     }
 
-    let mut rt_22d = DeleteRecoveryRuntime::new(DeleteRecoveryRuntimeMode::Fixed);
-    rt_22d.enqueue_hint(set1_id, bkt_witness, key_witness, 2, 0);
-    let witness_step = rt_22d.poll_due(set1_id, set1, "n1", 0).await;
-    let m_22d = rt_22d.metrics();
+    cluster.enqueue_delete_recovery_hint(set1_id, bkt_witness, key_witness, 2, 40_000);
+    let witness_step = cluster.poll_delete_recovery(set1_id, "n1", 40_000).await?;
+    let m_22d = cluster.delete_recovery_metrics();
     require(
         witness_step
             == vec![DeleteRecoveryStepResult::ParkedUnadoptableConflict {
@@ -7256,7 +7470,7 @@ async fn rsi_bug22_delete_recovery_runtime_and_delete_bucket(
             && m_22d.unadoptable_conflicts_parked == 1
             && m_22d.outdated_xl_meta_errors == 0
             && m_22d.failed_spins == 0
-            && set1.nodes["n4"].disks[0]
+            && cluster.pools[&1].sets[0].nodes["n4"].disks[0]
                 .read_file(&format!("{bkt_witness}/{key_witness}/xl.meta"))
                 .await
                 .is_ok(),
@@ -7268,7 +7482,9 @@ async fn rsi_bug22_delete_recovery_runtime_and_delete_bucket(
     let mut legacy_22d = DeleteRecoveryRuntime::new(DeleteRecoveryRuntimeMode::LegacyPreBug22);
     legacy_22d.enqueue_hint(set1_id, bkt_witness, key_witness, 2, 0);
     for t in [0u64, 1_000, 3_000, 7_000] {
-        let _ = legacy_22d.poll_due(set1_id, set1, "n1", t).await;
+        let _ = legacy_22d
+            .poll_due(set1_id, &cluster.pools[&1].sets[0], "n1", t)
+            .await;
     }
     let lm_22d = legacy_22d.metrics();
     require(
@@ -7279,8 +7495,9 @@ async fn rsi_bug22_delete_recovery_runtime_and_delete_bucket(
         format!("Bug #22D legacy witness-only OutdatedXLMeta loop control failed: {lm_22d:?}"),
     )?;
 
-    // Full cluster restart durability verification: deleted bucket stays deleted and raw
-    // metadata-less residue remains durably intact.
+    // Full cluster restart durability verification: deleted bucket stays deleted, raw
+    // metadata-less residue remains durably intact, and durable pending receipts rehydrate
+    // into `Deployment::delete_recovery` across restart.
     let reopened = cluster.restart()?;
     require(
         !reopened.pools[&0].sets[0]
@@ -7295,14 +7512,18 @@ async fn rsi_bug22_delete_recovery_runtime_and_delete_bucket(
                 .read_file(&format!("{bkt_raw}/raw-top.dat"))
                 .await
                 .map_err(|_| GateError::Persistence)?
-                == raw_file_bytes,
-        "Bug #22 post-restart durability verification failed",
+                == raw_file_bytes
+            && reopened
+                .delete_recovery_pending_for_set(set1_id)
+                .iter()
+                .any(|h| h.bucket == bkt_witness && h.key == key_witness),
+        "Bug #22 post-restart durability & receipt rehydration verification failed",
     )?;
 
     checks.evidence(json!({
         "rsi_bug": 22,
         "bug22a_bucket_not_found_dropped": {
-            "dropped_hints": 3,
+            "dropped_hints": 4,
             "pending_keys": 0,
             "failed_spins": 0,
             "legacy_leaked_pending_keys": lm_22a.pending_keys,
@@ -7315,9 +7536,10 @@ async fn rsi_bug22_delete_recovery_runtime_and_delete_bucket(
         },
         "bug22c_delete_bucket_recovery_settlement": {
             "immediate_delete_http_status": 200,
-            "settled_keys": 2,
-            "settled_stale_copies": 8,
-            "cleaned_receipts": 24,
+            "settled_keys": 3,
+            "nested_keys_settled": true,
+            "settled_stale_copies": 12,
+            "cleaned_receipts": 36,
             "raw_residue_preserved_http_status": 409,
         },
         "bug22d_multi_receipt_adopt_commit": {
@@ -7715,5 +7937,205 @@ mod tests {
             trace.iter().any(|entry| entry.contains("\"rsi_bug\":22")),
             "expected Bug #22 evidence in trace"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn move_key_safely_rolls_back_target_on_retry_after_crash_and_on_verification_failure() {
+        let log = FingerprintLog::default();
+        let p0 = spec(0, 2, 2, Some(4), Some(2));
+        let p1 = p0.on_new_hosts(1);
+        let mut cluster = Deployment::start(initial(p0), 9201, log)
+            .await
+            .expect("start");
+        let target = append(&cluster.config, p1);
+        cluster
+            .hot_expand_direct(target, Commit::Normal)
+            .await
+            .expect("expand");
+
+        // Case A: CrashAfterTargetCopy -> retry hits ConcurrentSourceDelete (`!copied_fresh`).
+        // Target MUST be rolled back so the deleted key NEVER resurrects!
+        let _del_v1 = cluster
+            .put(0, "n1", "retry-del", b"v1-will-delete")
+            .await
+            .expect("put retry-del");
+        assert_eq!(
+            cluster
+                .move_key_safely(0, 1, "retry-del", MoveFaultHook::CrashAfterTargetCopy)
+                .await,
+            Err(GateError::Persistence)
+        );
+        assert!(
+            cluster.pools[&1]
+                .cluster_for("retry-del")
+                .get_object("n1", BUCKET, "retry-del")
+                .await
+                .is_ok(),
+            "target copy must exist after CrashAfterTargetCopy"
+        );
+        let retry_del = cluster
+            .move_key_safely(0, 1, "retry-del", MoveFaultHook::ConcurrentSourceDelete)
+            .await;
+        assert!(
+            matches!(retry_del, Err(GateError::SourceMutated(_))),
+            "expected SourceMutated on retry delete, got {retry_del:?}"
+        );
+        assert!(
+            matches!(
+                cluster.pools[&1]
+                    .cluster_for("retry-del")
+                    .get_object("n1", BUCKET, "retry-del")
+                    .await,
+                Err(StoreError::NotFound(_))
+            ),
+            "target copy must be rolled back even when !copied_fresh after CrashAfterTargetCopy"
+        );
+
+        // Case B: CrashAfterTargetCopy -> retry hits ConcurrentSourceOverwrite (`!copied_fresh`).
+        // Stale v1 on target MUST be rolled back so next retry moves v2 without DestinationConflict!
+        let _ow_v1 = cluster
+            .put(0, "n1", "retry-ow", b"v1-original")
+            .await
+            .expect("put retry-ow");
+        assert_eq!(
+            cluster
+                .move_key_safely(0, 1, "retry-ow", MoveFaultHook::CrashAfterTargetCopy)
+                .await,
+            Err(GateError::Persistence)
+        );
+        let v2_bytes = b"v2-after-crash-retry".to_vec();
+        let retry_ow = cluster
+            .move_key_safely(
+                0,
+                1,
+                "retry-ow",
+                MoveFaultHook::ConcurrentSourceOverwrite(v2_bytes.clone()),
+            )
+            .await;
+        assert!(matches!(retry_ow, Err(GateError::SourceMutated(_))));
+        assert!(matches!(
+            cluster.pools[&1]
+                .cluster_for("retry-ow")
+                .get_object("n1", BUCKET, "retry-ow")
+                .await,
+            Err(StoreError::NotFound(_))
+        ));
+        let drained_v2 = cluster
+            .move_key_safely(0, 1, "retry-ow", MoveFaultHook::None)
+            .await
+            .expect("retry after rollback must drain v2 cleanly without DestinationConflict");
+        assert_eq!(drained_v2.payload, v2_bytes);
+
+        // Case C: Post-copy durable write-quorum verification failure MUST roll back target copy.
+        let src_obj = cluster
+            .put(0, "n1", "non-durable-target", b"check-durability")
+            .await
+            .expect("put non-durable-target");
+        let dest_set = cluster.pools[&1].cluster_for("non-durable-target");
+        let shards = crate::erasure::encode(
+            &src_obj.payload,
+            dest_set.topology.data_shards,
+            dest_set.topology.parity_shards,
+        )
+        .expect("encode");
+        // Write a volatile-only (un-fsynced) matching copy on all dest drives so `dest.get_object`
+        // matches `original` while `dest_durable_votes == 0 < write_quorum`.
+        for (node_id, drive_idx, global_idx) in dest_set.drive_slots() {
+            let disk = &dest_set.nodes[&node_id].disks[drive_idx];
+            let obj_dir = format!("{BUCKET}/non-durable-target");
+            let ver_dir = format!("{obj_dir}/{}", src_obj.version_id);
+            disk.create_dir_all(&ver_dir).await.unwrap();
+            disk.write_file(
+                &format!("{ver_dir}/part.1"),
+                Bytes::from(shards[global_idx].bytes.clone()),
+            )
+            .await
+            .unwrap();
+            let meta = XlMeta {
+                bucket: BUCKET.into(),
+                key: "non-durable-target".into(),
+                version_id: src_obj.version_id.clone(),
+                generation: src_obj.generation,
+                fence_token: 0,
+                is_delete_marker: false,
+                orig_len: src_obj.payload.len(),
+                payload_sha256: src_obj.payload_sha256.clone(),
+                shard_index: global_idx,
+                shard_sha256: shards[global_idx].sha256_hex.clone(),
+            };
+            disk.write_file(
+                &format!("{obj_dir}/xl.meta"),
+                Bytes::from(serde_json::to_vec(&meta).unwrap()),
+            )
+            .await
+            .unwrap();
+        }
+        let ver_err = cluster
+            .move_key_safely(0, 1, "non-durable-target", MoveFaultHook::None)
+            .await;
+        assert!(
+            matches!(ver_err, Err(GateError::Data(_))),
+            "expected durable quorum verification error, got {ver_err:?}"
+        );
+        assert!(
+            matches!(
+                dest_set
+                    .get_object("n1", BUCKET, "non-durable-target")
+                    .await,
+                Err(StoreError::NotFound(_))
+            ),
+            "post-copy verification failure must roll back unverified target copy"
+        );
+        assert_eq!(
+            cluster.pools[&0]
+                .cluster_for("non-durable-target")
+                .get_object("n1", BUCKET, "non-durable-target")
+                .await
+                .expect("source intact"),
+            src_obj
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn change_state_rebinds_scanner_leader_for_draining_and_complete() {
+        let log = FingerprintLog::default();
+        let p0 = spec(0, 2, 2, Some(4), Some(2));
+        let p1 = p0.on_new_hosts(1);
+        let mut cluster = Deployment::start(initial(p0), 9202, log)
+            .await
+            .expect("start");
+        let target = append(&cluster.config, p1);
+        cluster
+            .hot_expand_direct(target, Commit::Normal)
+            .await
+            .expect("expand");
+        cluster
+            .put(0, "n1", "scan-during-drain", b"payload")
+            .await
+            .expect("put");
+
+        cluster
+            .change_state(0, State::Active, State::Draining)
+            .await
+            .expect("Active -> Draining");
+        let c_drain = cluster
+            .run_scanner_leader_cycle()
+            .await
+            .expect("scanner cycle must succeed while Draining (no GenerationMismatch)");
+        assert_eq!(c_drain.generation, cluster.topology_generation);
+
+        cluster
+            .move_key_safely(0, 1, "scan-during-drain", MoveFaultHook::None)
+            .await
+            .expect("drain key");
+        cluster
+            .change_state(0, State::Draining, State::Complete)
+            .await
+            .expect("Draining -> Complete");
+        let c_complete = cluster
+            .run_scanner_leader_cycle()
+            .await
+            .expect("scanner cycle must succeed while Complete (no GenerationMismatch)");
+        assert_eq!(c_complete.generation, cluster.topology_generation);
     }
 }
