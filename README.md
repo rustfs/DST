@@ -71,6 +71,8 @@ cargo run --release -p rustfs-dst-cli -- run --scenario all --topology 4x2 --see
 cargo run --release -p rustfs-dst-cli -- repro --scenario swizzle-clog-chaos --topology 4x4 --seed 42
 ```
 
+The `multipart-commit` scenario rejects missing, CRC32, and incorrect SHA256 claims on replacements of a part with a declared SHA256 checksum. Its existing commit crash windows and the final payload check cover preservation of the previously accepted part in the simulator.
+
 ## Pool Expansion Gates
 
 ```bash

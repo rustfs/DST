@@ -123,6 +123,10 @@ pub enum StoreError {
     LockUnavailable(String),
     #[error("multipart upload not found: {0}")]
     UploadNotFound(String),
+    #[error("the multipart upload requires a SHA256 part checksum")]
+    PartChecksumRequired,
+    #[error("the SHA256 part checksum does not match the payload")]
+    PartChecksumMismatch,
     #[error("bucket not found: {0}")]
     BucketNotFound(String),
     #[error("delete recovery missing quorum: reachable {reachable}, required {required}")]
@@ -1863,7 +1867,13 @@ impl RpcHandler for NodeRpcServer {
 struct MultipartSession {
     bucket: String,
     key: String,
+    require_sha256: bool,
     parts: BTreeMap<u32, MultipartPart>,
+}
+
+pub(crate) enum PartChecksum<'a> {
+    Crc32,
+    Sha256(&'a str),
 }
 
 #[derive(Clone, Debug)]
@@ -3252,12 +3262,22 @@ impl SimCluster {
 
     /// Create a new multipart upload session.
     pub fn create_multipart(&mut self, bucket: &str, key: &str) -> String {
+        self.create_multipart_with_sha256(bucket, key, false)
+    }
+
+    pub(crate) fn create_multipart_with_sha256(
+        &mut self,
+        bucket: &str,
+        key: &str,
+        require_sha256: bool,
+    ) -> String {
         let upload_id = self.rng.gen_uuid_v4().to_string();
         self.multipart_sessions.insert(
             upload_id.clone(),
             MultipartSession {
                 bucket: bucket.to_string(),
                 key: key.to_string(),
+                require_sha256,
                 parts: BTreeMap::new(),
             },
         );
@@ -3272,14 +3292,36 @@ impl SimCluster {
         part_number: u32,
         data: &[u8],
     ) -> Result<(), StoreError> {
-        if !self.multipart_sessions.contains_key(upload_id) {
-            return Err(StoreError::UploadNotFound(upload_id.to_string()));
+        self.upload_part_with_checksum(via_node, upload_id, part_number, data, None)
+            .await
+    }
+
+    pub(crate) async fn upload_part_with_checksum(
+        &mut self,
+        via_node: &str,
+        upload_id: &str,
+        part_number: u32,
+        data: &[u8],
+        checksum: Option<PartChecksum<'_>>,
+    ) -> Result<(), StoreError> {
+        let session = self
+            .multipart_sessions
+            .get(upload_id)
+            .ok_or_else(|| StoreError::UploadNotFound(upload_id.to_string()))?;
+        let etag = sha256_hex(data);
+        if session.require_sha256 {
+            let Some(PartChecksum::Sha256(expected)) = checksum else {
+                return Err(StoreError::PartChecksumRequired);
+            };
+            if expected != etag {
+                return Err(StoreError::PartChecksumMismatch);
+            }
         }
         let shards = encode(data, self.topology.data_shards, self.topology.parity_shards)
             .map_err(|e| StoreError::Internal(e.to_string()))?;
         let part = MultipartPart {
             attempt_id: self.rng.gen_uuid_v4().to_string(),
-            etag: sha256_hex(data),
+            etag,
             original_len: data.len(),
         };
 
@@ -5508,6 +5550,69 @@ mod tests {
             .await
             .expect("after heal");
         assert_eq!(after_heal.payload, v1);
+    }
+
+    #[tokio::test]
+    async fn delayed_partial_write_replay_preserves_a_newer_quorum_commit() {
+        for seed in [1, 42, 2026] {
+            let cluster = SimCluster::new(TopologyKind::FourByFour.spec(), seed);
+            cluster.crash_node("n4");
+            let first = cluster
+                .put_object(
+                    "n1",
+                    "bucket",
+                    "key",
+                    b"before-overwrite",
+                    PutConditions::default(),
+                )
+                .await
+                .expect("first degraded PUT reaches quorum");
+            let mut delayed = cluster.drain_mrf_intents();
+            assert_eq!(delayed.len(), 1);
+            assert_eq!(delayed[0].generation, first.generation);
+            assert_eq!(delayed[0].reason, MrfReason::DegradedWrite);
+
+            let second = cluster
+                .put_object(
+                    "n2",
+                    "bucket",
+                    "key",
+                    b"latest-overwrite",
+                    PutConditions::default(),
+                )
+                .await
+                .expect("second coordinator can overwrite while the first repair is delayed");
+            let mut newer = cluster.drain_mrf_intents();
+            assert_eq!(newer.len(), 1);
+            assert_eq!(newer[0].generation, second.generation);
+            assert!(second.generation > first.generation);
+
+            cluster.crash_node("n1");
+            cluster.restart_node("n1");
+            cluster.restart_node("n4");
+            // Force the newer notification to replay before the delayed older one.
+            newer.append(&mut delayed);
+            // Let any pre-crash lock votes expire before replay on the rejoined topology.
+            cluster.clock.advance(std::time::Duration::from_millis(
+                crate::lock::DEFAULT_MAX_LEASE_TTL_MS,
+            ));
+            for intent in newer {
+                cluster
+                    .heal_object_locked("n3", &intent.bucket, &intent.key)
+                    .await
+                    .expect("repair reads the current committed generation");
+                let actual = cluster
+                    .get_object("n4", "bucket", "key")
+                    .await
+                    .expect("returning peer can read");
+                assert_eq!(actual.generation, second.generation);
+                assert_eq!(actual.payload, b"latest-overwrite");
+            }
+            let errors = cluster
+                .verify_cluster_convergence("bucket", &["key".to_owned()])
+                .await;
+            assert!(errors.is_empty(), "seed={seed}: {errors:?}");
+        }
     }
 
     #[tokio::test]

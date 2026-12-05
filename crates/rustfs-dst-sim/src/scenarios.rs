@@ -21,7 +21,7 @@
 //! Issue numbers cited by a scenario are the upstream `rustfs/rustfs` behavior
 //! the model is intended to pin. A green run is not a product pass.
 
-use crate::ecstore::{PutConditions, SimCluster, StoreError};
+use crate::ecstore::{PartChecksum, PutConditions, SimCluster, StoreError};
 use crate::enterprise_data::{
     run_capacity_quota_scenario, run_on_demand_migration_scenario, run_s3_tables_scenario,
 };
@@ -1863,20 +1863,53 @@ async fn scenario_multipart_commit(
     oracle.record_acked_put(&full, base.generation, base.version_id, v1_hash);
 
     // Create multipart upload with 3 parts.
-    let upload_id = cluster.create_multipart(bucket, key);
+    let upload_id = cluster.create_multipart_with_sha256(bucket, key, true);
     let mut full_mp_payload = Vec::new();
     for part_no in 1..=3u32 {
         let part_data = deterministic_payload(rng, 512, 1536);
         full_mp_payload.extend_from_slice(&part_data);
         cluster
-            .upload_part(
+            .upload_part_with_checksum(
                 &nodes[part_no as usize % nodes.len()],
                 &upload_id,
                 part_no,
                 &part_data,
+                Some(PartChecksum::Sha256(&crate::erasure::sha256_hex(
+                    &part_data,
+                ))),
             )
             .await
             .expect("upload_part");
+    }
+    for (case, checksum) in [
+        ("missing", None),
+        ("different-algorithm", Some(PartChecksum::Crc32)),
+        (
+            "wrong-digest",
+            Some(PartChecksum::Sha256(&crate::erasure::sha256_hex(
+                b"different bytes",
+            ))),
+        ),
+    ] {
+        let result = cluster
+            .upload_part_with_checksum(
+                &nodes[1 % nodes.len()],
+                &upload_id,
+                1,
+                b"rejected replacement",
+                checksum,
+            )
+            .await;
+        let expected_error = match case {
+            "wrong-digest" => matches!(result, Err(StoreError::PartChecksumMismatch)),
+            _ => matches!(result, Err(StoreError::PartChecksumRequired)),
+        };
+        cluster.probes.always(
+            "invariant.multipart_checksum_rejects_replacement",
+            expected_error,
+            json!({"case": case}),
+        );
+        trace.push(format!("multipart_checksum:{case}:{expected_error}"));
     }
     let mp_hash = oracle.record_submitted_payload(&full, &full_mp_payload);
 
@@ -1994,7 +2027,7 @@ async fn scenario_multipart_commit(
     {
         oracle.record_violation("multipart_convergence", &full, err);
     }
-    12
+    15
 }
 
 async fn scenario_distributed_lock_skew(
