@@ -111,6 +111,10 @@ pub enum StoreError {
     LockUnavailable(String),
     #[error("multipart upload not found: {0}")]
     UploadNotFound(String),
+    #[error("the multipart upload requires a SHA256 part checksum")]
+    PartChecksumRequired,
+    #[error("the SHA256 part checksum does not match the payload")]
+    PartChecksumMismatch,
     #[error("internal storage error: {0}")]
     Internal(String),
 }
@@ -1002,7 +1006,13 @@ impl RpcHandler for NodeRpcServer {
 struct MultipartSession {
     bucket: String,
     key: String,
+    require_sha256: bool,
     parts: BTreeMap<u32, MultipartPart>,
+}
+
+pub(crate) enum PartChecksum<'a> {
+    Crc32,
+    Sha256(&'a str),
 }
 
 #[derive(Clone, Debug)]
@@ -2343,12 +2353,22 @@ impl SimCluster {
 
     /// Create a new multipart upload session.
     pub fn create_multipart(&mut self, bucket: &str, key: &str) -> String {
+        self.create_multipart_with_sha256(bucket, key, false)
+    }
+
+    pub(crate) fn create_multipart_with_sha256(
+        &mut self,
+        bucket: &str,
+        key: &str,
+        require_sha256: bool,
+    ) -> String {
         let upload_id = self.rng.gen_uuid_v4().to_string();
         self.multipart_sessions.insert(
             upload_id.clone(),
             MultipartSession {
                 bucket: bucket.to_string(),
                 key: key.to_string(),
+                require_sha256,
                 parts: BTreeMap::new(),
             },
         );
@@ -2363,14 +2383,36 @@ impl SimCluster {
         part_number: u32,
         data: &[u8],
     ) -> Result<(), StoreError> {
-        if !self.multipart_sessions.contains_key(upload_id) {
-            return Err(StoreError::UploadNotFound(upload_id.to_string()));
+        self.upload_part_with_checksum(via_node, upload_id, part_number, data, None)
+            .await
+    }
+
+    pub(crate) async fn upload_part_with_checksum(
+        &mut self,
+        via_node: &str,
+        upload_id: &str,
+        part_number: u32,
+        data: &[u8],
+        checksum: Option<PartChecksum<'_>>,
+    ) -> Result<(), StoreError> {
+        let session = self
+            .multipart_sessions
+            .get(upload_id)
+            .ok_or_else(|| StoreError::UploadNotFound(upload_id.to_string()))?;
+        let etag = sha256_hex(data);
+        if session.require_sha256 {
+            let Some(PartChecksum::Sha256(expected)) = checksum else {
+                return Err(StoreError::PartChecksumRequired);
+            };
+            if expected != etag {
+                return Err(StoreError::PartChecksumMismatch);
+            }
         }
         let shards = encode(data, self.topology.data_shards, self.topology.parity_shards)
             .map_err(|e| StoreError::Internal(e.to_string()))?;
         let part = MultipartPart {
             attempt_id: self.rng.gen_uuid_v4().to_string(),
-            etag: sha256_hex(data),
+            etag,
             original_len: data.len(),
         };
 
