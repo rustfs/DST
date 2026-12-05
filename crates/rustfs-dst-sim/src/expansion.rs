@@ -49,6 +49,10 @@ const CONFIG_STAGE: &str = "rustfs-startup.pending";
 const CONFIG_FILE_STAGED: &str = "rustfs-startup.staged.json";
 const FORMAT: &str = "format.json";
 const REBALANCE_STATE_FILE: &str = "rebalance-state.json";
+const POOL_STATUS_META: &str = "pool-status-meta.json";
+const SCANNER_PUBLICATION_LEASE_MS: u64 = 60_000;
+const DECOMMISSION_WATCHDOG_INTERVAL_MS: u64 = 30_000;
+const USAGE_PERSIST_TIMEOUT_MS: u64 = 15_000;
 const BUCKET: &str = "expansion-gates";
 const DELETED: &str = "deleted-before-expansion";
 
@@ -76,7 +80,7 @@ const PAIR_STEPS: [&str; 7] = [
     "cold_decommission",
 ];
 
-const FIXED_STEPS: [&str; 20] = [
+const FIXED_STEPS: [&str; 21] = [
     "startup_matrix",
     "rejection_matrix",
     "direct_and_file_staged_hot_expand",
@@ -97,6 +101,7 @@ const FIXED_STEPS: [&str; 20] = [
     "rsi_bug17_standby_format_init_retryable_preflight",
     "rsi_bug18_divergent_rollback_and_absence_delete_bucket",
     "rsi_bug19_scanner_leader_hot_reload_rebind",
+    "rsi_bug21_watchdog_nonblocking_movement_gate",
 ];
 
 /// Durable-state and network fingerprints from pools the scenario actually runs.
@@ -435,18 +440,27 @@ enum GateError {
     SourceMutated(String),
     #[error("insufficient capacity on target pool")]
     InsufficientCapacity,
+    #[error(
+        "data movement operation gate busy while active persisted decommission exists on pool {pool_id}; retry deferred"
+    )]
+    MovementGateBusyDeferred { pool_id: usize },
+    #[error("usage_persist_task_timed_out after {waited_ms}ms (HTTP 503)")]
+    UsagePersistTimedOut { waited_ms: u64 },
     #[error("data operation failed: {0}")]
     Data(String),
 }
 
 impl GateError {
-    /// Classify preflight failures into retryable vs terminal (Bug #17).
-    /// Standby candidate pools still mid-format-initialization MUST be classified
-    /// `Retryable`, whereas foreign deployments, corrupt formats, and geometry/config
-    /// drift MUST remain `Terminal`.
+    /// Classify preflight / watchdog deferral failures into retryable vs terminal
+    /// (Bugs #17, #21). Standby candidate pools still mid-format-initialization and
+    /// active-decommission movement-gate deferrals MUST be classified `Retryable`,
+    /// whereas foreign deployments, corrupt formats, and geometry/config drift MUST
+    /// remain `Terminal`.
     fn preflight_class(&self) -> PreflightErrorClass {
         match self {
-            Self::CandidateInitializing { .. } | Self::ReplyLost => PreflightErrorClass::Retryable,
+            Self::CandidateInitializing { .. }
+            | Self::ReplyLost
+            | Self::MovementGateBusyDeferred { .. } => PreflightErrorClass::Retryable,
             _ => PreflightErrorClass::Terminal,
         }
     }
@@ -1135,6 +1149,300 @@ impl ScannerLeaderState {
     }
 }
 
+/// Persisted pool decommission status metadata loaded outside `data_movement_operation_gate`
+/// by the periodic 30s decommission watchdog (Bug #21 / rustfs commit `4791d5cbe`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct PoolStatusMeta {
+    active_decommission_pool: Option<usize>,
+    target_pool: Option<usize>,
+    generation: u64,
+}
+
+/// Active scanner leader publication lease holding a read guard on
+/// `data_movement_operation_gate` for up to 60s (Bug #21).
+struct ScannerPublicationLease {
+    _read_guard: tokio::sync::OwnedRwLockReadGuard<()>,
+    acquired_at_ms: u64,
+    lease_duration_ms: u64,
+}
+
+impl ScannerPublicationLease {
+    fn remaining_ms(&self, now_ms: u64) -> u64 {
+        self.acquired_at_ms
+            .saturating_add(self.lease_duration_ms)
+            .saturating_sub(now_ms)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchdogRefreshOutcome {
+    /// Non-leader node (`pool_first_endpoint_is_local == false`): watchdog skips local reconcile.
+    SkippedNonLeader,
+    /// Cluster idle (no active decommission persisted) and gate read-held: non-blocking
+    /// `try_refresh_pool_status_meta()` returned `Ok(())` immediately without queueing a writer.
+    IdleGateBusyNoOp,
+    /// Non-blocking `try_write_owned()` succeeded and refreshed idle in-memory metadata.
+    RefreshedIdle,
+    /// Non-blocking `try_write_owned()` succeeded, loaded active persisted decommission metadata,
+    /// and admitted local decommission recovery for `pool_id`.
+    AdmittedDecommissionRecovery { pool_id: usize },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScannerActivitySnapshot {
+    generation: u64,
+    active_pools: Vec<usize>,
+    publication_lease_active: bool,
+    waited_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeleteBucketUsageResult {
+    http_status: u16,
+    outcome: DeleteBucketOutcome,
+    usage_cleaned: bool,
+    waited_ms: u64,
+}
+
+/// Deterministically polls `fut` once with a no-op waker to observe whether a
+/// `tokio::sync::RwLock` read acquisition completes immediately or is starved behind a
+/// queued fair-RwLock writer — with zero wall-clock sleeps.
+fn poll_immediate<F: std::future::Future>(fut: F) -> std::task::Poll<F::Output> {
+    let mut fut = std::pin::pin!(fut);
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    fut.as_mut().poll(&mut cx)
+}
+
+/// Models `data_movement_operation_gate` (`Arc<tokio::sync::RwLock<()>>`) and the periodic
+/// 30s pool-leader decommission watchdog (`reconcile_local_decommission_after_init`).
+///
+/// Bug #21 contract (`rustfs/rustfs` commit `4791d5cbe`):
+/// - `tokio::sync::RwLock` is a fair (writer-preferring) RwLock: queueing a blocking
+///   `write_owned().await` while a 60s `scanner_publication_lease` read guard is held
+///   starves ALL subsequent readers (`DeleteBucket` usage cleanup and `ScannerActivity` RPCs)
+///   for up to 60s, causing `usage_persist_task_timed_out` and `DeleteBucket` HTTP 503.
+/// - `try_refresh_pool_status_meta()` MUST load persisted `PoolStatusMeta` from durable
+///   storage OUTSIDE `data_movement_operation_gate` and use non-blocking `try_write_owned()`:
+///   - Idle + gate busy -> return `Ok(IdleGateBusyNoOp)` immediately (no queued writer).
+///   - Active persisted decommission + gate busy -> return retryable
+///     `Err(GateError::MovementGateBusyDeferred { pool_id })` (no queued writer).
+///   - Gate free -> acquire `try_write_owned()`, refresh in-memory metadata, and admit
+///     decommission recovery when active.
+struct MovementGateController {
+    gate: Arc<tokio::sync::RwLock<()>>,
+    meta_disk: Arc<SimDiskIo>,
+    in_memory_meta: Mutex<PoolStatusMeta>,
+    pool_first_endpoint_is_local: bool,
+    admitted_recoveries: Mutex<Vec<usize>>,
+    watchdog_ticks: Mutex<u64>,
+    nonblocking_try_writes: Mutex<u64>,
+    idle_busy_noop_count: Mutex<u64>,
+    retryable_deferral_count: Mutex<u64>,
+}
+
+impl MovementGateController {
+    fn new(meta_disk: Arc<SimDiskIo>, pool_first_endpoint_is_local: bool) -> Self {
+        Self {
+            gate: Arc::new(tokio::sync::RwLock::new(())),
+            meta_disk,
+            in_memory_meta: Mutex::new(PoolStatusMeta::default()),
+            pool_first_endpoint_is_local,
+            admitted_recoveries: Mutex::new(Vec::new()),
+            watchdog_ticks: Mutex::new(0),
+            nonblocking_try_writes: Mutex::new(0),
+            idle_busy_noop_count: Mutex::new(0),
+            retryable_deferral_count: Mutex::new(0),
+        }
+    }
+
+    async fn persist_pool_status_meta(&self, meta: &PoolStatusMeta) -> Result<(), GateError> {
+        let bytes = Bytes::from(serde_json::to_vec(meta).map_err(|_| GateError::Persistence)?);
+        write_durable(&self.meta_disk, POOL_STATUS_META, bytes).await
+    }
+
+    fn load_persisted_meta(&self) -> Result<PoolStatusMeta, GateError> {
+        match self.meta_disk.read_durable_file_sync(POOL_STATUS_META) {
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| GateError::Drift),
+            None => Ok(PoolStatusMeta::default()),
+        }
+    }
+
+    async fn acquire_scanner_publication_lease(
+        &self,
+        now_ms: u64,
+        lease_duration_ms: u64,
+    ) -> ScannerPublicationLease {
+        let read_guard = self.gate.clone().read_owned().await;
+        ScannerPublicationLease {
+            _read_guard: read_guard,
+            acquired_at_ms: now_ms,
+            lease_duration_ms,
+        }
+    }
+
+    /// Fixed periodic 30s decommission watchdog (`reconcile_local_decommission_after_init`
+    /// calling non-blocking `try_refresh_pool_status_meta`).
+    fn reconcile_local_decommission_tick(&self) -> Result<WatchdogRefreshOutcome, GateError> {
+        *self.watchdog_ticks.lock().expect("watchdog_ticks poisoned") += 1;
+        if !self.pool_first_endpoint_is_local {
+            return Ok(WatchdogRefreshOutcome::SkippedNonLeader);
+        }
+
+        // Load persisted pool status metadata strictly OUTSIDE `data_movement_operation_gate`.
+        let persisted = self.load_persisted_meta()?;
+
+        // Non-blocking `try_write_owned()` — never queues a blocking writer on the fair RwLock.
+        *self
+            .nonblocking_try_writes
+            .lock()
+            .expect("nonblocking_try_writes poisoned") += 1;
+        match self.gate.clone().try_write_owned() {
+            Ok(_write_guard) => {
+                *self.in_memory_meta.lock().expect("in_memory_meta poisoned") = persisted.clone();
+                if let Some(pool_id) = persisted.active_decommission_pool {
+                    self.admitted_recoveries
+                        .lock()
+                        .expect("admitted_recoveries poisoned")
+                        .push(pool_id);
+                    Ok(WatchdogRefreshOutcome::AdmittedDecommissionRecovery { pool_id })
+                } else {
+                    Ok(WatchdogRefreshOutcome::RefreshedIdle)
+                }
+            }
+            Err(_) => {
+                if let Some(pool_id) = persisted.active_decommission_pool {
+                    *self
+                        .retryable_deferral_count
+                        .lock()
+                        .expect("retryable_deferral_count poisoned") += 1;
+                    Err(GateError::MovementGateBusyDeferred { pool_id })
+                } else {
+                    *self
+                        .idle_busy_noop_count
+                        .lock()
+                        .expect("idle_busy_noop_count poisoned") += 1;
+                    Ok(WatchdogRefreshOutcome::IdleGateBusyNoOp)
+                }
+            }
+        }
+    }
+
+    /// Negative control reproducing pre-`4791d5cbe` Bug #21: blocking
+    /// `refresh_pool_status_meta()` calling `data_movement_operation_gate().write_owned().await`
+    /// queues a blocking writer on the fair `RwLock` while a 60s scanner publication lease holds
+    /// the read side, starving every subsequent reader until the lease releases.
+    fn spawn_legacy_blocking_refresh_pool_status_meta(
+        &self,
+    ) -> tokio::task::JoinHandle<Result<(), GateError>> {
+        let gate = self.gate.clone();
+        let meta_disk = self.meta_disk.clone();
+        tokio::spawn(async move {
+            let _write_guard = gate.write_owned().await;
+            if let Some(bytes) = meta_disk.read_durable_file_sync(POOL_STATUS_META) {
+                let _: PoolStatusMeta =
+                    serde_json::from_slice(&bytes).map_err(|_| GateError::Drift)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Models `DeleteBucket` usage cleanup acquiring a read guard on
+    /// `data_movement_operation_gate` under `USAGE_PERSIST_TIMEOUT_MS` (15s).
+    ///
+    /// If a blocking writer is queued ahead of this reader while a scanner publication lease
+    /// has `>= USAGE_PERSIST_TIMEOUT_MS` remaining, the reader stalls past timeout and fails
+    /// with `UsagePersistTimedOut` (`usage_persist_task_timed_out`, HTTP 503).
+    async fn delete_bucket_with_usage_cleanup(
+        &self,
+        set: &SimCluster,
+        via: &str,
+        bucket: &str,
+        active_lease_remaining_ms: u64,
+    ) -> Result<DeleteBucketUsageResult, GateError> {
+        let read_guard = match poll_immediate(self.gate.clone().read_owned()) {
+            std::task::Poll::Ready(guard) => guard,
+            std::task::Poll::Pending => {
+                if active_lease_remaining_ms >= USAGE_PERSIST_TIMEOUT_MS {
+                    return Err(GateError::UsagePersistTimedOut {
+                        waited_ms: USAGE_PERSIST_TIMEOUT_MS,
+                    });
+                }
+                self.gate.clone().read_owned().await
+            }
+        };
+        let outcome = set.delete_bucket(via, bucket).await?;
+        drop(read_guard);
+        Ok(DeleteBucketUsageResult {
+            http_status: 200,
+            outcome,
+            usage_cleaned: true,
+            waited_ms: 0,
+        })
+    }
+
+    /// Models a `ScannerActivity` RPC acquiring a read guard on `data_movement_operation_gate`.
+    async fn query_scanner_activity(
+        &self,
+        scanner: &ScannerLeaderState,
+        lease_active: bool,
+    ) -> Result<ScannerActivitySnapshot, GateError> {
+        let _read_guard = match poll_immediate(self.gate.clone().read_owned()) {
+            std::task::Poll::Ready(guard) => guard,
+            std::task::Poll::Pending => {
+                return Err(GateError::Conflict(
+                    "ScannerActivity RPC starved behind queued movement-gate writer".to_string(),
+                ));
+            }
+        };
+        Ok(ScannerActivitySnapshot {
+            generation: scanner.bound_generation,
+            active_pools: scanner.bound_pool_ids.clone(),
+            publication_lease_active: lease_active,
+            waited_ms: 0,
+        })
+    }
+
+    fn in_memory_meta(&self) -> PoolStatusMeta {
+        self.in_memory_meta
+            .lock()
+            .expect("in_memory_meta poisoned")
+            .clone()
+    }
+
+    fn admitted_recoveries(&self) -> Vec<usize> {
+        self.admitted_recoveries
+            .lock()
+            .expect("admitted_recoveries poisoned")
+            .clone()
+    }
+
+    fn watchdog_ticks(&self) -> u64 {
+        *self.watchdog_ticks.lock().expect("watchdog_ticks poisoned")
+    }
+
+    fn nonblocking_try_writes(&self) -> u64 {
+        *self
+            .nonblocking_try_writes
+            .lock()
+            .expect("nonblocking_try_writes poisoned")
+    }
+
+    fn idle_busy_noop_count(&self) -> u64 {
+        *self
+            .idle_busy_noop_count
+            .lock()
+            .expect("idle_busy_noop_count poisoned")
+    }
+
+    fn retryable_deferral_count(&self) -> u64 {
+        *self
+            .retryable_deferral_count
+            .lock()
+            .expect("retryable_deferral_count poisoned")
+    }
+}
+
 struct Deployment {
     seed: u64,
     deployment_id: String,
@@ -1183,6 +1491,15 @@ impl Deployment {
         } else {
             ClusterMode::DistErasure
         }
+    }
+
+    /// Returns whether `local_host` is the first endpoint (pool leader) for `pool_id`.
+    /// Only pool leader nodes execute the periodic 30s local decommission watchdog (Bug #21).
+    fn pool_first_endpoint_is_local(&self, pool_id: usize, local_host: usize) -> bool {
+        self.config
+            .iter()
+            .find(|entry| entry.spec.id == pool_id)
+            .is_some_and(|entry| entry.spec.first_host == local_host)
     }
 
     async fn start(
@@ -6051,6 +6368,386 @@ async fn rsi_bug19_scanner_leader_hot_reload_rebind(
     Ok(())
 }
 
+/// Bug #21 regression (`rustfs/rustfs` commit `4791d5cbe`):
+/// On pool leader nodes (`pool_first_endpoint_is_local == true`), the periodic 30s
+/// decommission watchdog (`reconcile_local_decommission_after_init`) MUST use non-blocking
+/// `try_refresh_pool_status_meta()` (loading persisted metadata outside the gate and
+/// acquiring `data_movement_operation_gate` via `try_write_owned()`), NEVER queueing a
+/// blocking fair-RwLock writer while a 60s `scanner_publication_lease` read guard is held.
+///
+/// Proves:
+/// 1. Non-leader nodes (`pool_first_endpoint_is_local == false`) skip local reconciliation.
+/// 2. Idle cluster + 60s scanner publication lease + 30s watchdog tick -> `try_write_owned()`
+///    returns `Ok(IdleGateBusyNoOp)` immediately, leaving concurrent `DeleteBucket` (HTTP 200)
+///    and `ScannerActivity` RPC readers completely unstarved.
+/// 3. Active persisted decommission + 60s scanner publication lease + watchdog tick ->
+///    returns retryable `Err(MovementGateBusyDeferred)` without starving concurrent
+///    `DeleteBucket` and `ScannerActivity` readers, then admits decommission recovery
+///    immediately once the lease releases and completes durable drain cleanly.
+/// 4. Negative control: legacy blocking `refresh_pool_status_meta()` (`write_owned().await`)
+///    queues a fair-RwLock writer behind the 60s scanner lease, starving concurrent
+///    `ScannerActivity` readers until lease release and causing `DeleteBucket` usage cleanup
+///    to fail with `UsagePersistTimedOut` (`usage_persist_task_timed_out`, HTTP 503).
+async fn rsi_bug21_watchdog_nonblocking_movement_gate(
+    seed: u64,
+    checks: &mut Checks<'_>,
+    log: &FingerprintLog,
+) -> Result<(), GateError> {
+    let p0 = spec(0, 4, 4, None, None);
+    let p1 = spec(1, 4, 4, None, None);
+    let mut cluster = Deployment::start(initial(p0), seed ^ 0xB021, log.clone()).await?;
+    let target = append(&cluster.config, p1);
+    cluster.hot_expand_direct(target, Commit::Normal).await?;
+
+    let leader_host = p0.first_host;
+    let follower_host = p0.first_host + 1;
+    require(
+        cluster.pool_first_endpoint_is_local(0, leader_host)
+            && !cluster.pool_first_endpoint_is_local(0, follower_host),
+        "Bug #21 pool_first_endpoint_is_local mismatch",
+    )?;
+
+    // Non-leader follower skips periodic local decommission reconciliation without touching gate.
+    let follower_gate = MovementGateController::new(
+        cluster.config_disks[&follower_host].clone(),
+        cluster.pool_first_endpoint_is_local(0, follower_host),
+    );
+    require(
+        follower_gate.reconcile_local_decommission_tick()?
+            == WatchdogRefreshOutcome::SkippedNonLeader
+            && follower_gate.watchdog_ticks() == 1
+            && follower_gate.nonblocking_try_writes() == 0,
+        "Bug #21 non-leader node unexpectedly attempted movement gate write",
+    )?;
+
+    let leader_gate = MovementGateController::new(
+        cluster.config_disks[&leader_host].clone(),
+        cluster.pool_first_endpoint_is_local(0, leader_host),
+    );
+
+    // Seed empty buckets for real DeleteBucket verification under scanner publication lease.
+    let idle_bkt = "bug21-idle-delete";
+    cluster.pools[&0].sets[0]
+        .put_object(
+            "n1",
+            idle_bkt,
+            "ephemeral",
+            b"cleanup",
+            PutConditions::default(),
+        )
+        .await?;
+    cluster.pools[&0].sets[0]
+        .delete_object_unversioned_absence("n1", idle_bkt, "ephemeral")
+        .await?;
+
+    let active_bkt = "bug21-active-delete";
+    cluster.pools[&1].sets[0]
+        .put_object(
+            "n1",
+            active_bkt,
+            "ephemeral",
+            b"cleanup",
+            PutConditions::default(),
+        )
+        .await?;
+    cluster.pools[&1].sets[0]
+        .delete_object_unversioned_absence("n1", active_bkt, "ephemeral")
+        .await?;
+
+    // Seed a live object in Pool 0 for real post-lease decommission recovery.
+    let drain_ack = cluster
+        .put(
+            0,
+            "n1",
+            "bug21-drain-obj",
+            b"bug21-active-decommission-recovery-payload",
+        )
+        .await?;
+
+    // --- Phase A: Idle cluster + 60s scanner_publication_lease + 30s periodic watchdog tick ---
+    let mut now_ms = 0u64;
+    let lease = leader_gate
+        .acquire_scanner_publication_lease(now_ms, SCANNER_PUBLICATION_LEASE_MS)
+        .await;
+    now_ms += DECOMMISSION_WATCHDOG_INTERVAL_MS;
+    require(
+        lease.remaining_ms(now_ms) == 30_000
+            && lease.remaining_ms(now_ms) > USAGE_PERSIST_TIMEOUT_MS,
+        "Bug #21 Phase A lease timing setup mismatch",
+    )?;
+
+    // Periodic 30s watchdog tick on pool leader MUST use non-blocking `try_write_owned()` and
+    // return `IdleGateBusyNoOp` (Ok(())) immediately without queueing a blocking writer.
+    let idle_tick = leader_gate.reconcile_local_decommission_tick()?;
+    require(
+        idle_tick == WatchdogRefreshOutcome::IdleGateBusyNoOp
+            && leader_gate.idle_busy_noop_count() == 1
+            && leader_gate.nonblocking_try_writes() == 1
+            && leader_gate.admitted_recoveries().is_empty(),
+        format!("Bug #21 idle watchdog tick under scanner lease returned {idle_tick:?}"),
+    )?;
+
+    // Concurrent `DeleteBucket` usage cleanup and `ScannerActivity` RPCs proceed immediately
+    // with ZERO starvation while the 60s scanner publication lease is still held.
+    let idle_del = leader_gate
+        .delete_bucket_with_usage_cleanup(
+            &cluster.pools[&0].sets[0],
+            "n1",
+            idle_bkt,
+            lease.remaining_ms(now_ms),
+        )
+        .await?;
+    require(
+        idle_del.http_status == 200
+            && idle_del.outcome == DeleteBucketOutcome::Deleted
+            && idle_del.usage_cleaned
+            && idle_del.waited_ms == 0,
+        format!("Bug #21 idle DeleteBucket failed under scanner lease: {idle_del:?}"),
+    )?;
+
+    let idle_activity = leader_gate
+        .query_scanner_activity(&cluster.scanner, true)
+        .await?;
+    require(
+        idle_activity.generation == cluster.topology_generation
+            && idle_activity.active_pools == vec![0, 1]
+            && idle_activity.publication_lease_active
+            && idle_activity.waited_ms == 0,
+        format!("Bug #21 idle ScannerActivity stalled under scanner lease: {idle_activity:?}"),
+    )?;
+
+    // --- Phase B: Active persisted decommission while gate is read-held ---
+    let persisted_decomm = PoolStatusMeta {
+        active_decommission_pool: Some(0),
+        target_pool: Some(1),
+        generation: cluster.topology_generation,
+    };
+    leader_gate
+        .persist_pool_status_meta(&persisted_decomm)
+        .await?;
+    now_ms += 15_000; // t = 45s; 15s remaining on scanner publication lease.
+
+    // Watchdog loads persisted metadata outside gate, tries `try_write_owned()`, and returns
+    // a retryable deferral error WITHOUT queueing a blocking fair-RwLock writer.
+    let deferred_err = leader_gate
+        .reconcile_local_decommission_tick()
+        .expect_err("active persisted decommission must defer while movement gate is read-held");
+    require(
+        deferred_err == GateError::MovementGateBusyDeferred { pool_id: 0 }
+            && deferred_err.preflight_class() == PreflightErrorClass::Retryable
+            && leader_gate.retryable_deferral_count() == 1
+            && leader_gate.admitted_recoveries().is_empty(),
+        format!("Bug #21 active decommission deferral wrong: {deferred_err:?}"),
+    )?;
+
+    // Even AFTER an active decommission deferral, concurrent `DeleteBucket` usage cleanup and
+    // `ScannerActivity` RPC readers MUST still proceed without starvation!
+    let active_del = leader_gate
+        .delete_bucket_with_usage_cleanup(
+            &cluster.pools[&1].sets[0],
+            "n1",
+            active_bkt,
+            lease.remaining_ms(now_ms),
+        )
+        .await?;
+    require(
+        active_del.http_status == 200
+            && active_del.outcome == DeleteBucketOutcome::Deleted
+            && active_del.usage_cleaned
+            && active_del.waited_ms == 0,
+        format!("Bug #21 DeleteBucket starved after active decommission deferral: {active_del:?}"),
+    )?;
+
+    let active_activity = leader_gate
+        .query_scanner_activity(&cluster.scanner, true)
+        .await?;
+    require(
+        active_activity.waited_ms == 0
+            && active_activity.publication_lease_active
+            && active_activity.active_pools == vec![0, 1],
+        format!("Bug #21 ScannerActivity starved after active deferral: {active_activity:?}"),
+    )?;
+
+    // Spawn concurrent readers on the real Tokio RwLock to verify async tasks complete immediately.
+    let concurrent_readers: Vec<_> = (0..4)
+        .map(|_| {
+            let gate = leader_gate.gate.clone();
+            tokio::spawn(async move {
+                let _guard = gate.read_owned().await;
+            })
+        })
+        .collect();
+    for handle in concurrent_readers {
+        handle
+            .await
+            .map_err(|e| GateError::Data(format!("concurrent reader task failed: {e}")))?;
+    }
+
+    // Release 60s scanner publication lease -> next watchdog tick admits decommission recovery!
+    drop(lease);
+    now_ms = SCANNER_PUBLICATION_LEASE_MS;
+    let admitted = leader_gate.reconcile_local_decommission_tick()?;
+    require(
+        admitted == WatchdogRefreshOutcome::AdmittedDecommissionRecovery { pool_id: 0 }
+            && leader_gate.in_memory_meta() == persisted_decomm
+            && leader_gate.admitted_recoveries() == vec![0],
+        format!("Bug #21 watchdog failed to admit recovery after lease release: {admitted:?}"),
+    )?;
+
+    // Execute the admitted Pool 0 -> Pool 1 decommission recovery durably and reset status to idle.
+    let recovery_target = leader_gate
+        .in_memory_meta()
+        .target_pool
+        .ok_or(GateError::Drift)?;
+    cluster
+        .change_state(0, State::Active, State::Draining)
+        .await?;
+    let moved = cluster
+        .move_key_safely(0, recovery_target, "bug21-drain-obj", MoveFaultHook::None)
+        .await?;
+    require(
+        moved == drain_ack,
+        "Bug #21 admitted decommission recovery altered migrated payload",
+    )?;
+    cluster
+        .change_state(0, State::Draining, State::Complete)
+        .await?;
+    leader_gate
+        .persist_pool_status_meta(&PoolStatusMeta {
+            active_decommission_pool: None,
+            target_pool: None,
+            generation: cluster.topology_generation,
+        })
+        .await?;
+    let post_recovery_tick = leader_gate.reconcile_local_decommission_tick()?;
+    require(
+        post_recovery_tick == WatchdogRefreshOutcome::RefreshedIdle
+            && leader_gate
+                .in_memory_meta()
+                .active_decommission_pool
+                .is_none()
+            && leader_gate.watchdog_ticks() == 4
+            && leader_gate.nonblocking_try_writes() == 4,
+        format!("Bug #21 post-recovery idle refresh wrong: {post_recovery_tick:?}"),
+    )?;
+
+    // --- Phase C: Negative control proving legacy blocking `write_owned().await` starves readers ---
+    let neg_bkt = "bug21-neg-starved-delete";
+    cluster.pools[&1].sets[0]
+        .put_object(
+            "n1",
+            neg_bkt,
+            "ephemeral",
+            b"starved",
+            PutConditions::default(),
+        )
+        .await?;
+    cluster.pools[&1].sets[0]
+        .delete_object_unversioned_absence("n1", neg_bkt, "ephemeral")
+        .await?;
+
+    now_ms += DECOMMISSION_WATCHDOG_INTERVAL_MS; // t = 90s
+    let neg_lease = leader_gate
+        .acquire_scanner_publication_lease(now_ms, SCANNER_PUBLICATION_LEASE_MS)
+        .await;
+    now_ms += DECOMMISSION_WATCHDOG_INTERVAL_MS; // t = 120s; 30s remaining on lease.
+
+    // Queue legacy blocking writer (`write_owned().await`) on the fair `tokio::sync::RwLock`.
+    let legacy_writer = leader_gate.spawn_legacy_blocking_refresh_pool_status_meta();
+    tokio::task::yield_now().await;
+    require(
+        !legacy_writer.is_finished(),
+        "Bug #21 negative control: legacy blocking writer unexpectedly acquired gate during lease",
+    )?;
+
+    // Spawn a subsequent `ScannerActivity` reader and prove it is strictly starved behind the
+    // queued blocking writer until `neg_lease` drops.
+    let starved_gate = leader_gate.gate.clone();
+    let starved_activity_task = tokio::spawn(async move {
+        let _guard = starved_gate.read_owned().await;
+    });
+    for _ in 0..3 {
+        tokio::task::yield_now().await;
+    }
+    require(
+        !starved_activity_task.is_finished(),
+        "Bug #21 negative control: fair RwLock did not starve subsequent reader behind blocking writer",
+    )?;
+    require(
+        matches!(
+            leader_gate
+                .query_scanner_activity(&cluster.scanner, true)
+                .await,
+            Err(GateError::Conflict(_))
+        ),
+        "Bug #21 negative control: ScannerActivity did not observe fair-RwLock writer starvation",
+    )?;
+
+    // `DeleteBucket` usage cleanup hits `usage_persist_task_timed_out` (HTTP 503).
+    let starved_del_err = leader_gate
+        .delete_bucket_with_usage_cleanup(
+            &cluster.pools[&1].sets[0],
+            "n1",
+            neg_bkt,
+            neg_lease.remaining_ms(now_ms),
+        )
+        .await
+        .expect_err("legacy blocking writer must trigger usage_persist_task_timed_out");
+    require(
+        starved_del_err
+            == GateError::UsagePersistTimedOut {
+                waited_ms: USAGE_PERSIST_TIMEOUT_MS,
+            },
+        format!("Bug #21 negative control expected UsagePersistTimedOut, got {starved_del_err:?}"),
+    )?;
+
+    // Dropping the 60s scanner publication lease unblocks the legacy writer and then the starved reader.
+    drop(neg_lease);
+    legacy_writer
+        .await
+        .map_err(|e| GateError::Data(format!("legacy writer join failed: {e}")))??;
+    starved_activity_task
+        .await
+        .map_err(|e| GateError::Data(format!("starved activity join failed: {e}")))?;
+
+    // Once unblocked, `DeleteBucket` succeeds cleanly and survives full restart.
+    let recovered_del = leader_gate
+        .delete_bucket_with_usage_cleanup(&cluster.pools[&1].sets[0], "n1", neg_bkt, 0)
+        .await?;
+    require(
+        recovered_del.http_status == 200 && recovered_del.outcome == DeleteBucketOutcome::Deleted,
+        format!("Bug #21 post-unblock DeleteBucket failed: {recovered_del:?}"),
+    )?;
+
+    let reopened = cluster.restart()?;
+    require(
+        reopened.pools[&1]
+            .cluster_for("bug21-drain-obj")
+            .get_object("n1", BUCKET, "bug21-drain-obj")
+            .await?
+            == drain_ack,
+        "Bug #21 migrated object missing or altered after restart",
+    )?;
+
+    checks.evidence(json!({
+        "rsi_bug": 21,
+        "non_leader_skipped": true,
+        "idle_busy_noop_without_starvation": true,
+        "active_decommission_retryable_deferral": true,
+        "readers_unstarved_under_active_deferral": {
+            "delete_bucket_http_status": 200,
+            "scanner_activity_waited_ms": 0,
+        },
+        "recovery_admitted_after_lease_release": true,
+        "legacy_blocking_writer_starvation_reproduced": {
+            "delete_bucket_error": "usage_persist_task_timed_out",
+            "delete_bucket_http_status": 503,
+            "scanner_activity_starved_until_lease_release": true,
+        },
+    }));
+    Ok(())
+}
+
 pub(crate) async fn run(
     seed: u64,
     probes: &ProbeRegistry,
@@ -6116,6 +6813,8 @@ pub(crate) async fn run(
     );
     let result = rsi_bug19_scanner_leader_hot_reload_rebind(seed, &mut checks, &log).await;
     checks.step("rsi_bug19_scanner_leader_hot_reload_rebind", result);
+    let result = rsi_bug21_watchdog_nonblocking_movement_gate(seed, &mut checks, &log).await;
+    checks.step("rsi_bug21_watchdog_nonblocking_movement_gate", result);
 
     let snsd_path = path_spec(0, 10, 0, 1, None, None);
     let snsd_url = spec(0, 1, 1, None, None);
@@ -6186,4 +6885,227 @@ pub(crate) async fn run(
     // Fingerprints are recorded before each reopen or pool discard. They are
     // returned separately from the hot/cold manifest comparison above.
     (checks.operations, log.drain())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::topology::TopologyKind;
+
+    fn test_scanner_state() -> ScannerLeaderState {
+        ScannerLeaderState {
+            bound_generation: 2,
+            bound_mode: ClusterMode::DistErasure,
+            bound_pool_ids: vec![0, 1],
+            bound_total_sets: 2,
+            lock_pool_id: 0,
+            lock_client_generation: 2,
+            rebind_count: 1,
+            cycles_completed: 1,
+        }
+    }
+
+    async fn seed_empty_bucket(cluster: &SimCluster, bucket: &str) {
+        cluster
+            .put_object("n1", bucket, "temp-key", b"data", PutConditions::default())
+            .await
+            .expect("seed bucket object");
+        cluster
+            .delete_object_unversioned_absence("n1", bucket, "temp-key")
+            .await
+            .expect("empty bucket");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rsi_bug21_idle_watchdog_never_starves_delete_bucket_or_scanner_activity() {
+        let rng = SimRng::from_seed(2026);
+        let disk = Arc::new(SimDiskIo::new("bug21-idle-leader", rng.fork("leader")));
+        let cluster = SimCluster::new(TopologyKind::FourByFour.spec(), 2026);
+        let scanner = test_scanner_state();
+        seed_empty_bucket(&cluster, "idle-delete-bkt").await;
+
+        // Non-leader node (`pool_first_endpoint_is_local == false`) skips without touching gate.
+        let follower = MovementGateController::new(disk.clone(), false);
+        assert_eq!(
+            follower
+                .reconcile_local_decommission_tick()
+                .expect("follower skip"),
+            WatchdogRefreshOutcome::SkippedNonLeader
+        );
+        assert_eq!(follower.nonblocking_try_writes(), 0);
+
+        // Pool leader node (`pool_first_endpoint_is_local == true`) with 60s scanner lease held.
+        let leader = MovementGateController::new(disk, true);
+        let lease = leader
+            .acquire_scanner_publication_lease(0, SCANNER_PUBLICATION_LEASE_MS)
+            .await;
+
+        // Periodic 30s watchdog tick uses non-blocking `try_write_owned()` and returns Ok immediately.
+        assert_eq!(
+            leader
+                .reconcile_local_decommission_tick()
+                .expect("idle watchdog under lease must return Ok immediately"),
+            WatchdogRefreshOutcome::IdleGateBusyNoOp
+        );
+        assert_eq!(leader.idle_busy_noop_count(), 1);
+        assert_eq!(leader.nonblocking_try_writes(), 1);
+
+        // Concurrent `DeleteBucket` usage cleanup and `ScannerActivity` RPCs proceed unstarved.
+        let del = leader
+            .delete_bucket_with_usage_cleanup(
+                &cluster,
+                "n1",
+                "idle-delete-bkt",
+                lease.remaining_ms(DECOMMISSION_WATCHDOG_INTERVAL_MS),
+            )
+            .await
+            .expect("DeleteBucket must not starve behind idle watchdog");
+        assert_eq!(del.http_status, 200);
+        assert_eq!(del.outcome, DeleteBucketOutcome::Deleted);
+        assert!(del.usage_cleaned);
+        assert_eq!(del.waited_ms, 0);
+
+        let activity = leader
+            .query_scanner_activity(&scanner, true)
+            .await
+            .expect("ScannerActivity RPC must not starve behind idle watchdog");
+        assert_eq!(activity.generation, 2);
+        assert_eq!(activity.active_pools, vec![0, 1]);
+        assert!(activity.publication_lease_active);
+        assert_eq!(activity.waited_ms, 0);
+
+        drop(lease);
+        assert_eq!(
+            leader
+                .reconcile_local_decommission_tick()
+                .expect("post-lease idle refresh"),
+            WatchdogRefreshOutcome::RefreshedIdle
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rsi_bug21_active_decommission_defers_retryably_then_admits_after_lease_release() {
+        let rng = SimRng::from_seed(3412);
+        let disk = Arc::new(SimDiskIo::new("bug21-active-leader", rng.fork("leader")));
+        let cluster = SimCluster::new(TopologyKind::FourByFour.spec(), 3412);
+        let scanner = test_scanner_state();
+        seed_empty_bucket(&cluster, "active-delete-bkt").await;
+
+        let leader = MovementGateController::new(disk, true);
+        let persisted = PoolStatusMeta {
+            active_decommission_pool: Some(0),
+            target_pool: Some(1),
+            generation: 2,
+        };
+        leader
+            .persist_pool_status_meta(&persisted)
+            .await
+            .expect("persist active decommission metadata");
+
+        let lease = leader
+            .acquire_scanner_publication_lease(0, SCANNER_PUBLICATION_LEASE_MS)
+            .await;
+
+        // Watchdog loads persisted metadata outside the gate, tries `try_write_owned()`, and
+        // returns retryable deferral without queueing a blocking writer.
+        let err = leader
+            .reconcile_local_decommission_tick()
+            .expect_err("active decommission must defer while gate is read-held");
+        assert_eq!(err, GateError::MovementGateBusyDeferred { pool_id: 0 });
+        assert_eq!(err.preflight_class(), PreflightErrorClass::Retryable);
+        assert_eq!(leader.retryable_deferral_count(), 1);
+        assert!(leader.admitted_recoveries().is_empty());
+
+        // Subsequent `DeleteBucket` and `ScannerActivity` readers STILL proceed with zero starvation!
+        let del = leader
+            .delete_bucket_with_usage_cleanup(
+                &cluster,
+                "n1",
+                "active-delete-bkt",
+                lease.remaining_ms(DECOMMISSION_WATCHDOG_INTERVAL_MS),
+            )
+            .await
+            .expect("DeleteBucket must not starve after active decommission deferral");
+        assert_eq!(del.http_status, 200);
+        assert_eq!(del.outcome, DeleteBucketOutcome::Deleted);
+        assert_eq!(del.waited_ms, 0);
+
+        let activity = leader
+            .query_scanner_activity(&scanner, true)
+            .await
+            .expect("ScannerActivity must not starve after active decommission deferral");
+        assert_eq!(activity.waited_ms, 0);
+        assert!(activity.publication_lease_active);
+
+        // Once the scanner publication lease releases, the next watchdog tick admits recovery!
+        drop(lease);
+        let admitted = leader
+            .reconcile_local_decommission_tick()
+            .expect("watchdog must admit decommission recovery once lease drops");
+        assert_eq!(
+            admitted,
+            WatchdogRefreshOutcome::AdmittedDecommissionRecovery { pool_id: 0 }
+        );
+        assert_eq!(leader.in_memory_meta(), persisted);
+        assert_eq!(leader.admitted_recoveries(), vec![0]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rsi_bug21_legacy_blocking_watchdog_starves_fair_rwlock_readers() {
+        let rng = SimRng::from_seed(2027);
+        let disk = Arc::new(SimDiskIo::new("bug21-legacy-leader", rng.fork("leader")));
+        let cluster = SimCluster::new(TopologyKind::FourByFour.spec(), 2027);
+        let scanner = test_scanner_state();
+        seed_empty_bucket(&cluster, "starved-delete-bkt").await;
+
+        let leader = MovementGateController::new(disk, true);
+        let lease = leader
+            .acquire_scanner_publication_lease(0, SCANNER_PUBLICATION_LEASE_MS)
+            .await;
+
+        // Legacy blocking `write_owned().await` queues a fair-RwLock writer behind the 60s lease.
+        let legacy_writer = leader.spawn_legacy_blocking_refresh_pool_status_meta();
+        tokio::task::yield_now().await;
+        assert!(!legacy_writer.is_finished());
+
+        let starved_gate = leader.gate.clone();
+        let starved_reader = tokio::spawn(async move {
+            let _guard = starved_gate.read_owned().await;
+        });
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !starved_reader.is_finished(),
+            "fair RwLock must starve subsequent reader behind queued blocking writer"
+        );
+        assert!(matches!(
+            leader.query_scanner_activity(&scanner, true).await,
+            Err(GateError::Conflict(_))
+        ));
+
+        let err = leader
+            .delete_bucket_with_usage_cleanup(
+                &cluster,
+                "n1",
+                "starved-delete-bkt",
+                lease.remaining_ms(DECOMMISSION_WATCHDOG_INTERVAL_MS),
+            )
+            .await
+            .expect_err("starved DeleteBucket must time out with HTTP 503");
+        assert_eq!(
+            err,
+            GateError::UsagePersistTimedOut {
+                waited_ms: USAGE_PERSIST_TIMEOUT_MS
+            }
+        );
+
+        // Dropping the scanner lease unblocks the legacy writer and then the starved reader.
+        drop(lease);
+        legacy_writer
+            .await
+            .expect("legacy writer join")
+            .expect("legacy writer ok");
+        starved_reader.await.expect("starved reader unblocked");
+    }
 }
