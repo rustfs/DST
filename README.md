@@ -107,3 +107,7 @@ The `--topology` option selects the legacy harness preset. JSON reports record t
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
+
+### Retention admission against a RustFS checkout
+
+Run `scripts/check-retention-admission.sh /path/to/rustfs` with the candidate checkout. The case combines the checkout's production admission permit with simulated disk completion orders and power loss. It verifies that cancelling the request does not release the slot while disk jobs still own it, that the last disk job releases it, and that the simulated metadata survives recovery according to whether it was synced. The case exercises the permit and simulated disk, while endpoint behavior is covered by the RustFS auto-testing and Jepsen suites.
