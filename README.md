@@ -109,3 +109,7 @@ The `--topology` option selects the legacy harness preset. Multi-seed `--json` r
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
+
+### Retention admission against a RustFS checkout
+
+Run `scripts/check-retention-admission.sh /path/to/rustfs` against a checkout containing the native retention cancellation regression. The case uses a path-scoped pause immediately before RustFS publishes the updated metadata. It cancels the request, checks that the native write still holds the only slot, then releases the pause and checks that a rejected version can be retried and read back. The production retention workflow runs this case against a pinned RustFS revision using that checkout's Cargo lockfile.

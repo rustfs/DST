@@ -1,0 +1,44 @@
+name: Production retention admission
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/production-retention.yml
+      - scripts/check-retention-admission.sh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  retention:
+    name: Native retention commit cancellation
+    runs-on: ubuntu-latest
+    # A cold hosted run spent 25 minutes linting before test code generation.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: rustfs/rustfs
+          # Production test for the retention admission fix in rustfs/rustfs#9957.
+          ref: 481252306503921b5aa750c795a91f3b961e6313
+          path: rustfs-under-test
+          persist-credentials: false
+      - uses: ./rustfs-under-test/.github/actions/setup
+        with:
+          install-build-packaging-tools: 'false'
+          install-test-tools: 'true'
+          cache-save-if: 'false'
+      - name: Run the production retention regression
+        run: scripts/check-retention-admission.sh rustfs-under-test
+      - name: Lint RustFS tests
+        working-directory: rustfs-under-test
+        run: cargo clippy --locked -p rustfs --lib --tests -- -D warnings
