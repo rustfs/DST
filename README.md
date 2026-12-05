@@ -83,7 +83,7 @@ cargo run --release -p rustfs-dst-cli -- repro --scenario pool-expansion-gates -
 
 Each seed tests startup and paired cold expansion and file-first hot adapter fixtures. Admission follows RustFS STANDARD parity and the documented CLI topology rules. Erasure widths from 2 through 16 must divide the pool drive count. The effective cluster-wide STANDARD parity must fit every pool. The suite covers standalone EC:0, 2- and 3-drive pools at EC:1, 3×2 with width 6 and default EC:3, and expansion from width 8 to width 4 under explicit EC:2. A standalone path cannot be appended as a separate pool through the documented CLI expansion route.
 
-The `--topology` option selects the legacy harness preset. JSON reports record the accepted topologies, semantic manifests and required phase probes as `dst_model` evidence. The release gate obtains live binary evidence from the real-cluster suites.
+The `--topology` option selects the legacy harness preset. Multi-seed `--json` reports record aggregated phase probes, verdicts, trace digests, and `admission_policy_commit` as `dst_model` evidence (omitting verbose per-seed `model_trace` on passing runs by default; full `model_trace` is always retained on failures, in `repro`, or when `--include-model-trace` is passed). The release gate obtains live binary evidence from the real-cluster suites.
 
 ## Supported Topologies
 
