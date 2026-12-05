@@ -19,7 +19,8 @@ jobs:
   retention:
     name: Native retention commit cancellation
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # A cold hosted run spent 25 minutes linting before test code generation.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,8 +37,8 @@ jobs:
           install-build-packaging-tools: 'false'
           install-test-tools: 'true'
           cache-save-if: 'false'
+      - name: Run the production retention regression
+        run: scripts/check-retention-admission.sh rustfs-under-test
       - name: Lint RustFS tests
         working-directory: rustfs-under-test
         run: cargo clippy --locked -p rustfs --lib --tests -- -D warnings
-      - name: Run the production retention regression
-        run: scripts/check-retention-admission.sh rustfs-under-test
