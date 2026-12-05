@@ -589,6 +589,7 @@ pub struct ScenarioReport {
     pub operations: u64,
     pub trace_sha256: String,
     pub violations: Vec<InvariantViolation>,
+    #[serde(default)]
     pub probes: BTreeMap<String, ProbeStats>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub model_trace: Vec<serde_json::Value>,
@@ -1316,46 +1317,90 @@ async fn scenario_erasure_quorum(
     let p_create_b = deterministic_payload(rng, 256, 768);
     let h_create_a = oracle.record_submitted_payload(&cas_create_full, &p_create_a);
     let h_create_b = oracle.record_submitted_payload(&cas_create_full, &p_create_b);
-    let (create_a, create_b) = tokio::join!(
+    let create_conditions = PutConditions {
+        if_none_match_any: true,
+        ..Default::default()
+    };
+    let (mut create_a, create_b) = tokio::join!(
         cluster.put_object(
             &nodes[0],
             bucket,
             &cas_create_key,
             &p_create_a,
-            PutConditions {
-                if_none_match_any: true,
-                ..Default::default()
-            },
+            create_conditions.clone(),
         ),
         cluster.put_object(
             &nodes[1 % nodes.len()],
             bucket,
             &cas_create_key,
             &p_create_b,
-            PutConditions {
-                if_none_match_any: true,
-                ..Default::default()
-            },
+            create_conditions.clone(),
         ),
     );
     let create_winners = usize::from(create_a.is_ok()) + usize::from(create_b.is_ok());
     cluster.probes.always(
-        "invariant.concurrent_if_none_match_single_winner",
-        create_winners == 1,
+        "invariant.concurrent_if_none_match_at_most_one_winner",
+        create_winners <= 1,
         json!({"a": format!("{create_a:?}"), "b": format!("{create_b:?}")}),
     );
-    if let Ok(res) = create_a {
-        oracle.record_acked_put(&cas_create_full, res.generation, res.version_id, h_create_a);
-    } else if let Ok(res) = create_b {
-        oracle.record_acked_put(&cas_create_full, res.generation, res.version_id, h_create_b);
-    } else {
-        oracle.record_violation(
-            "concurrent_if_none_match",
-            &cas_create_full,
-            "neither concurrent If-None-Match writer won",
-        );
-    }
     ops += 2;
+
+    // A split vote can leave both attempts without a lock. Each failure here
+    // precedes any object write. With the contenders finished and the cluster
+    // healthy, one serial retry with `If-None-Match: *` must make progress.
+    if matches!(
+        (&create_a, &create_b),
+        (
+            Err(StoreError::LockUnavailable(_)),
+            Err(StoreError::LockUnavailable(_))
+        )
+    ) {
+        cluster.probes.reachable(
+            "ecstore.if_none_match_retried_after_lock_contention",
+            json!({"key": cas_create_full}),
+        );
+        create_a = cluster
+            .put_object(
+                &nodes[0],
+                bucket,
+                &cas_create_key,
+                &p_create_a,
+                create_conditions.clone(),
+            )
+            .await;
+        ops += 1;
+    }
+    cluster.probes.always(
+        "invariant.if_none_match_one_winner_after_retry",
+        usize::from(create_a.is_ok()) + usize::from(create_b.is_ok()) == 1,
+        json!({"a": format!("{create_a:?}"), "b": format!("{create_b:?}")}),
+    );
+    let create_loser = match (create_a, create_b) {
+        (Ok(res), Err(_)) => {
+            oracle.record_acked_put(&cas_create_full, res.generation, res.version_id, h_create_a);
+            Some((&nodes[1 % nodes.len()], &p_create_b))
+        }
+        (Err(_), Ok(res)) => {
+            oracle.record_acked_put(&cas_create_full, res.generation, res.version_id, h_create_b);
+            Some((&nodes[0], &p_create_a))
+        }
+        (Ok(_), Ok(_)) => {
+            oracle.record_violation(
+                "concurrent_if_none_match",
+                &cas_create_full,
+                "both concurrent If-None-Match writers won",
+            );
+            None
+        }
+        (Err(_), Err(_)) => {
+            oracle.record_violation(
+                "concurrent_if_none_match",
+                &cas_create_full,
+                "neither concurrent If-None-Match writer won",
+            );
+            None
+        }
+    };
 
     // Concurrent `If-Match` CAS race + concurrent reader on `keys[0]`.
     let cas_key = &keys[0];
@@ -1455,6 +1500,37 @@ async fn scenario_erasure_quorum(
             Err(err) => {
                 oracle.record_violation("if_match_winner_readable", &cas_full, err.to_string())
             }
+        }
+        ops += 2;
+    }
+
+    // Verify post-create `If-None-Match: *` rejection and exact readback after
+    // the `If-Match` race so non-retry RNG progression for `If-Match` stays unchanged.
+    if let Some((other_node, other_payload)) = create_loser {
+        let stale = cluster
+            .put_object(
+                other_node,
+                bucket,
+                &cas_create_key,
+                other_payload,
+                create_conditions,
+            )
+            .await;
+        cluster.probes.always(
+            "invariant.if_none_match_rejects_after_success",
+            matches!(stale, Err(StoreError::PreconditionFailed)),
+            json!({"key": cas_create_full, "result": format!("{stale:?}")}),
+        );
+        match cluster
+            .get_object(other_node, bucket, &cas_create_key)
+            .await
+        {
+            Ok(got) => oracle.check_get_result(&cas_create_full, &got),
+            Err(err) => oracle.record_violation(
+                "if_none_match_winner_readable",
+                &cas_create_full,
+                err.to_string(),
+            ),
         }
         ops += 2;
     }
