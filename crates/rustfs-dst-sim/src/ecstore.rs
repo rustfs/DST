@@ -62,6 +62,11 @@ const METHOD_DISK_READ_PART: &str = "rustfs.disk.ReadPart";
 const METHOD_DISK_CLEANUP_MP: &str = "rustfs.disk.CleanupMultipart";
 const METHOD_DISK_CLEANUP_PART: &str = "rustfs.disk.CleanupPart";
 const METHOD_DISK_SWEEP_TMP: &str = "rustfs.disk.SweepTmp";
+const METHOD_DISK_ABSENCE_DELETE: &str = "rustfs.disk.AbsenceDelete";
+const METHOD_DISK_INSPECT_KEY_DIR: &str = "rustfs.disk.InspectKeyDir";
+const METHOD_DISK_SETTLE_ABSENCE: &str = "rustfs.disk.SettleAbsence";
+const METHOD_DISK_RECLAIM_ROLLBACK: &str = "rustfs.disk.ReclaimRollback";
+const METHOD_DISK_DELETE_BUCKET: &str = "rustfs.disk.DeleteBucket";
 
 /// Explicitly fsync `dir` and every ancestor directory up to the drive root `""`
 /// so newly created directory hierarchies survive abrupt power loss under strict
@@ -168,6 +173,52 @@ pub struct ListedObject {
     pub generation: u64,
     pub version_id: String,
     pub payload_sha256: String,
+}
+
+/// Structured write rollback backup persisted at `<bucket>/<key>/<rollback_dir>/xl.meta.bkp`
+/// during an overwrite so crash/partition recovery can distinguish pure write rollback backups
+/// from unknown legacy residue.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RollbackBackupMeta {
+    pub bucket: String,
+    pub key: String,
+    pub old_data_dir: String,
+    pub old_generation: u64,
+    pub new_data_dir: String,
+    pub new_generation: u64,
+    pub is_pure_write_rollback: bool,
+}
+
+/// Classification produced by unversioned delete recovery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeleteRecoveryOutcome {
+    /// Strictly older superseded lagging null generations and/or pure write rollback backups
+    /// were adopted and settled cleanly across all drives.
+    AdoptedAndSettled {
+        superseded_drives_adopted: usize,
+        rollback_backups_settled: usize,
+    },
+    /// A drive holds a strictly newer (or unproven concurrent) live generation that cannot be
+    /// removed by an older delete.
+    BlockedDeleteGenerationConflict {
+        conflicting_generation: u64,
+        delete_generation: u64,
+    },
+    /// Unknown non-rollback legacy residue remains on a drive when quorum is absent; fail closed.
+    DeleteRecoveryLegacyAmbiguous {
+        drive_slot: usize,
+        residue_entry: String,
+    },
+}
+
+/// Result of `SimCluster::delete_bucket`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeleteBucketOutcome {
+    Deleted,
+    BucketNotEmpty {
+        drive_slot: usize,
+        remaining: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -345,6 +396,71 @@ fn multipart_part_path(upload_id: &str, part_number: u32, attempt_id: &str) -> S
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SweepTmpReq {
     drive_idx: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct AbsenceDeleteReq {
+    drive_idx: usize,
+    bucket: String,
+    key: String,
+    delete_generation: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct InspectKeyDirReq {
+    drive_idx: usize,
+    bucket: String,
+    key: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct InspectKeyDirResp {
+    dir_exists: bool,
+    meta: Option<XlMeta>,
+    corrupt_meta: bool,
+    flat_bkp_meta: Option<XlMeta>,
+    rollback_backups: Vec<(String, RollbackBackupMeta)>,
+    other_entries: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SettleAbsenceReq {
+    drive_idx: usize,
+    bucket: String,
+    key: String,
+    delete_generation: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SettleAbsenceResp {
+    adopted_superseded_meta: bool,
+    settled_rollback_backups: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ReclaimRollbackReq {
+    drive_idx: usize,
+    bucket: String,
+    key: String,
+    quorum_generation: u64,
+    quorum_data_dir: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ReclaimRollbackResp {
+    reclaimed_backups: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DeleteBucketReq {
+    drive_idx: usize,
+    bucket: String,
+    dry_run: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DeleteBucketResp {
+    remaining: Vec<String>,
 }
 
 /// Combined per-node RPC router hosting local drives and local lock table.
@@ -912,6 +1028,326 @@ impl NodeRpcServer {
         }
         Ok(RpcFrame::new(METHOD_DISK_SWEEP_TMP, Vec::new()))
     }
+
+    async fn handle_absence_delete(&self, req: AbsenceDeleteReq) -> Result<RpcFrame, NetError> {
+        let disk = self.disk(req.drive_idx)?;
+        let obj_dir = format!("{}/{}", req.bucket, req.key);
+        let entries = match disk.list_dir(&obj_dir).await {
+            Ok(entries) => entries,
+            Err(DiskError::NotFound(_)) => {
+                return Ok(RpcFrame::new(METHOD_DISK_ABSENCE_DELETE, Vec::new()));
+            }
+            Err(e) => return Err(NetError::Io(e.to_string())),
+        };
+        let _ = entries;
+        let dst_meta = format!("{obj_dir}/xl.meta");
+        if let Ok(raw) = disk.read_file(&dst_meta).await
+            && let Ok(meta) = serde_json::from_slice::<XlMeta>(&raw)
+        {
+            if meta.generation >= req.delete_generation {
+                return Err(NetError::Io(format!(
+                    "stale absence delete_generation {} <= existing {}",
+                    req.delete_generation, meta.generation
+                )));
+            }
+            let _ = disk.remove_file(&dst_meta).await;
+            if !meta.version_id.is_empty() {
+                let _ = disk
+                    .remove_dir_all(&format!("{obj_dir}/{}", meta.version_id))
+                    .await;
+            }
+        }
+        let flat_bkp = format!("{obj_dir}/xl.meta.bkp");
+        if let Ok(raw) = disk.read_file(&flat_bkp).await
+            && let Ok(bkp) = serde_json::from_slice::<XlMeta>(&raw)
+            && bkp.generation < req.delete_generation
+        {
+            let _ = disk.remove_file(&flat_bkp).await;
+            if !bkp.version_id.is_empty() {
+                let _ = disk
+                    .remove_dir_all(&format!("{obj_dir}/{}", bkp.version_id))
+                    .await;
+            }
+        }
+        let remaining = disk.list_dir(&obj_dir).await.unwrap_or_default();
+        if remaining.is_empty() {
+            let _ = disk.remove_dir_all(&obj_dir).await;
+            let _ = disk.fsync_dir(&req.bucket).await;
+        } else {
+            let _ = disk.fsync_dir(&obj_dir).await;
+        }
+        Ok(RpcFrame::new(METHOD_DISK_ABSENCE_DELETE, Vec::new()))
+    }
+
+    async fn handle_inspect_key_dir(&self, req: InspectKeyDirReq) -> Result<RpcFrame, NetError> {
+        let disk = self.disk(req.drive_idx)?;
+        let obj_dir = format!("{}/{}", req.bucket, req.key);
+        let entries = match disk.list_dir(&obj_dir).await {
+            Ok(entries) => entries,
+            Err(DiskError::NotFound(_)) => {
+                let resp = InspectKeyDirResp {
+                    dir_exists: false,
+                    meta: None,
+                    corrupt_meta: false,
+                    flat_bkp_meta: None,
+                    rollback_backups: Vec::new(),
+                    other_entries: Vec::new(),
+                };
+                let payload = serde_json::to_vec(&resp).map_err(|e| NetError::Io(e.to_string()))?;
+                return Ok(RpcFrame::new(METHOD_DISK_INSPECT_KEY_DIR, payload));
+            }
+            Err(e) => return Err(NetError::Io(e.to_string())),
+        };
+
+        let mut meta = None;
+        let mut corrupt_meta = false;
+        let mut flat_bkp_meta = None;
+        let mut rollback_backups = Vec::new();
+        let mut rollback_dirs = BTreeSet::new();
+        let mut other_entries = Vec::new();
+
+        if entries.iter().any(|e| e == "xl.meta") {
+            match disk.read_file(&format!("{obj_dir}/xl.meta")).await {
+                Ok(raw) => match serde_json::from_slice::<XlMeta>(&raw) {
+                    Ok(m) => meta = Some(m),
+                    Err(_) => corrupt_meta = true,
+                },
+                Err(e) => return Err(NetError::Io(e.to_string())),
+            }
+        }
+        if entries.iter().any(|e| e == "xl.meta.bkp") {
+            match disk.read_file(&format!("{obj_dir}/xl.meta.bkp")).await {
+                Ok(raw) => match serde_json::from_slice::<XlMeta>(&raw) {
+                    Ok(m) => flat_bkp_meta = Some(m),
+                    Err(_) => other_entries.push("xl.meta.bkp".to_string()),
+                },
+                Err(e) => return Err(NetError::Io(e.to_string())),
+            }
+        }
+
+        for entry in &entries {
+            if entry == "xl.meta" || entry == "xl.meta.bkp" {
+                continue;
+            }
+            let nested_bkp = format!("{obj_dir}/{entry}/xl.meta.bkp");
+            if let Ok(raw) = disk.read_file(&nested_bkp).await {
+                match serde_json::from_slice::<RollbackBackupMeta>(&raw) {
+                    Ok(rb) => {
+                        rollback_dirs.insert(entry.clone());
+                        rollback_backups.push((entry.clone(), rb));
+                    }
+                    Err(_) => other_entries.push(format!("{entry}/xl.meta.bkp")),
+                }
+            }
+        }
+
+        let mut owned_data_dirs = BTreeSet::new();
+        if let Some(ref m) = meta {
+            owned_data_dirs.insert(m.version_id.clone());
+        }
+        if let Some(ref b) = flat_bkp_meta {
+            owned_data_dirs.insert(b.version_id.clone());
+        }
+        for (_, rb) in &rollback_backups {
+            if rb.is_pure_write_rollback {
+                owned_data_dirs.insert(rb.old_data_dir.clone());
+                owned_data_dirs.insert(rb.new_data_dir.clone());
+            }
+        }
+
+        for entry in &entries {
+            if entry == "xl.meta"
+                || entry == "xl.meta.bkp"
+                || rollback_dirs.contains(entry)
+                || owned_data_dirs.contains(entry)
+            {
+                continue;
+            }
+            other_entries.push(entry.clone());
+        }
+
+        let resp = InspectKeyDirResp {
+            dir_exists: true,
+            meta,
+            corrupt_meta,
+            flat_bkp_meta,
+            rollback_backups,
+            other_entries,
+        };
+        let payload = serde_json::to_vec(&resp).map_err(|e| NetError::Io(e.to_string()))?;
+        Ok(RpcFrame::new(METHOD_DISK_INSPECT_KEY_DIR, payload))
+    }
+
+    async fn handle_settle_absence(&self, req: SettleAbsenceReq) -> Result<RpcFrame, NetError> {
+        let disk = self.disk(req.drive_idx)?;
+        let obj_dir = format!("{}/{}", req.bucket, req.key);
+        let entries = match disk.list_dir(&obj_dir).await {
+            Ok(entries) => entries,
+            Err(DiskError::NotFound(_)) => {
+                let resp = SettleAbsenceResp {
+                    adopted_superseded_meta: false,
+                    settled_rollback_backups: 0,
+                };
+                let payload = serde_json::to_vec(&resp).map_err(|e| NetError::Io(e.to_string()))?;
+                return Ok(RpcFrame::new(METHOD_DISK_SETTLE_ABSENCE, payload));
+            }
+            Err(e) => return Err(NetError::Io(e.to_string())),
+        };
+
+        let mut adopted_superseded_meta = false;
+        let mut settled_rollback_backups = 0usize;
+
+        let dst_meta = format!("{obj_dir}/xl.meta");
+        if let Ok(raw) = disk.read_file(&dst_meta).await
+            && let Ok(meta) = serde_json::from_slice::<XlMeta>(&raw)
+            && meta.generation < req.delete_generation
+        {
+            let _ = disk.remove_file(&dst_meta).await;
+            if !meta.version_id.is_empty() {
+                let _ = disk
+                    .remove_dir_all(&format!("{obj_dir}/{}", meta.version_id))
+                    .await;
+            }
+            adopted_superseded_meta = true;
+        }
+
+        let flat_bkp = format!("{obj_dir}/xl.meta.bkp");
+        if let Ok(raw) = disk.read_file(&flat_bkp).await
+            && let Ok(bkp) = serde_json::from_slice::<XlMeta>(&raw)
+            && bkp.generation < req.delete_generation
+        {
+            let _ = disk.remove_file(&flat_bkp).await;
+            if !bkp.version_id.is_empty() {
+                let _ = disk
+                    .remove_dir_all(&format!("{obj_dir}/{}", bkp.version_id))
+                    .await;
+            }
+            settled_rollback_backups += 1;
+        }
+
+        for entry in entries {
+            if entry == "xl.meta" || entry == "xl.meta.bkp" {
+                continue;
+            }
+            let nested_bkp = format!("{obj_dir}/{entry}/xl.meta.bkp");
+            if let Ok(raw) = disk.read_file(&nested_bkp).await
+                && let Ok(rb) = serde_json::from_slice::<RollbackBackupMeta>(&raw)
+                && rb.is_pure_write_rollback
+                && rb.old_generation < req.delete_generation
+            {
+                let _ = disk.remove_dir_all(&format!("{obj_dir}/{entry}")).await;
+                if !rb.old_data_dir.is_empty() {
+                    let _ = disk
+                        .remove_dir_all(&format!("{obj_dir}/{}", rb.old_data_dir))
+                        .await;
+                }
+                if rb.new_generation < req.delete_generation && !rb.new_data_dir.is_empty() {
+                    let _ = disk
+                        .remove_dir_all(&format!("{obj_dir}/{}", rb.new_data_dir))
+                        .await;
+                }
+                settled_rollback_backups += 1;
+            }
+        }
+
+        let remaining = disk.list_dir(&obj_dir).await.unwrap_or_default();
+        if remaining.is_empty() {
+            let _ = disk.remove_dir_all(&obj_dir).await;
+            let _ = disk.fsync_dir(&req.bucket).await;
+        } else {
+            let _ = disk.fsync_dir(&obj_dir).await;
+        }
+
+        let resp = SettleAbsenceResp {
+            adopted_superseded_meta,
+            settled_rollback_backups,
+        };
+        let payload = serde_json::to_vec(&resp).map_err(|e| NetError::Io(e.to_string()))?;
+        Ok(RpcFrame::new(METHOD_DISK_SETTLE_ABSENCE, payload))
+    }
+
+    async fn handle_reclaim_rollback(&self, req: ReclaimRollbackReq) -> Result<RpcFrame, NetError> {
+        let disk = self.disk(req.drive_idx)?;
+        let obj_dir = format!("{}/{}", req.bucket, req.key);
+        let entries = match disk.list_dir(&obj_dir).await {
+            Ok(entries) => entries,
+            Err(DiskError::NotFound(_)) => {
+                let resp = ReclaimRollbackResp {
+                    reclaimed_backups: 0,
+                };
+                let payload = serde_json::to_vec(&resp).map_err(|e| NetError::Io(e.to_string()))?;
+                return Ok(RpcFrame::new(METHOD_DISK_RECLAIM_ROLLBACK, payload));
+            }
+            Err(e) => return Err(NetError::Io(e.to_string())),
+        };
+
+        let mut reclaimed_backups = 0usize;
+
+        let flat_bkp = format!("{obj_dir}/xl.meta.bkp");
+        if let Ok(raw) = disk.read_file(&flat_bkp).await
+            && let Ok(bkp) = serde_json::from_slice::<XlMeta>(&raw)
+            && bkp.generation < req.quorum_generation
+        {
+            let _ = disk.remove_file(&flat_bkp).await;
+            if !bkp.version_id.is_empty() && bkp.version_id != req.quorum_data_dir {
+                let _ = disk
+                    .remove_dir_all(&format!("{obj_dir}/{}", bkp.version_id))
+                    .await;
+            }
+            reclaimed_backups += 1;
+        }
+
+        for entry in entries {
+            if entry == "xl.meta" || entry == "xl.meta.bkp" {
+                continue;
+            }
+            let nested_bkp = format!("{obj_dir}/{entry}/xl.meta.bkp");
+            if let Ok(raw) = disk.read_file(&nested_bkp).await
+                && let Ok(rb) = serde_json::from_slice::<RollbackBackupMeta>(&raw)
+                && rb.is_pure_write_rollback
+                && rb.old_generation < req.quorum_generation
+                && rb.old_data_dir != req.quorum_data_dir
+            {
+                let _ = disk.remove_dir_all(&format!("{obj_dir}/{entry}")).await;
+                if !rb.old_data_dir.is_empty() {
+                    let _ = disk
+                        .remove_dir_all(&format!("{obj_dir}/{}", rb.old_data_dir))
+                        .await;
+                }
+                reclaimed_backups += 1;
+            }
+        }
+
+        if reclaimed_backups > 0 {
+            let _ = disk.fsync_dir(&obj_dir).await;
+        }
+        let resp = ReclaimRollbackResp { reclaimed_backups };
+        let payload = serde_json::to_vec(&resp).map_err(|e| NetError::Io(e.to_string()))?;
+        Ok(RpcFrame::new(METHOD_DISK_RECLAIM_ROLLBACK, payload))
+    }
+
+    async fn handle_delete_bucket(&self, req: DeleteBucketReq) -> Result<RpcFrame, NetError> {
+        let disk = self.disk(req.drive_idx)?;
+        let remaining = match disk.list_dir(&req.bucket).await {
+            Ok(entries) if entries.is_empty() => {
+                if !req.dry_run {
+                    disk.remove_dir_all(&req.bucket)
+                        .await
+                        .map_err(|e| NetError::Io(e.to_string()))?;
+                    disk.fsync_dir("")
+                        .await
+                        .map_err(|e| NetError::Io(e.to_string()))?;
+                }
+                Vec::new()
+            }
+            Ok(entries) => entries,
+            Err(DiskError::NotFound(_)) => Vec::new(),
+            Err(e) => return Err(NetError::Io(e.to_string())),
+        };
+        let resp = DeleteBucketResp { remaining };
+        let payload = serde_json::to_vec(&resp).map_err(|e| NetError::Io(e.to_string()))?;
+        Ok(RpcFrame::new(METHOD_DISK_DELETE_BUCKET, payload))
+    }
 }
 
 #[async_trait]
@@ -991,6 +1427,31 @@ impl RpcHandler for NodeRpcServer {
                 let req: SweepTmpReq = serde_json::from_slice(&request.payload)
                     .map_err(|e| NetError::Io(e.to_string()))?;
                 self.handle_sweep_tmp(req).await
+            }
+            METHOD_DISK_ABSENCE_DELETE => {
+                let req: AbsenceDeleteReq = serde_json::from_slice(&request.payload)
+                    .map_err(|e| NetError::Io(e.to_string()))?;
+                self.handle_absence_delete(req).await
+            }
+            METHOD_DISK_INSPECT_KEY_DIR => {
+                let req: InspectKeyDirReq = serde_json::from_slice(&request.payload)
+                    .map_err(|e| NetError::Io(e.to_string()))?;
+                self.handle_inspect_key_dir(req).await
+            }
+            METHOD_DISK_SETTLE_ABSENCE => {
+                let req: SettleAbsenceReq = serde_json::from_slice(&request.payload)
+                    .map_err(|e| NetError::Io(e.to_string()))?;
+                self.handle_settle_absence(req).await
+            }
+            METHOD_DISK_RECLAIM_ROLLBACK => {
+                let req: ReclaimRollbackReq = serde_json::from_slice(&request.payload)
+                    .map_err(|e| NetError::Io(e.to_string()))?;
+                self.handle_reclaim_rollback(req).await
+            }
+            METHOD_DISK_DELETE_BUCKET => {
+                let req: DeleteBucketReq = serde_json::from_slice(&request.payload)
+                    .map_err(|e| NetError::Io(e.to_string()))?;
+                self.handle_delete_bucket(req).await
             }
             other => Err(NetError::Io(format!("unknown RPC method: {other}"))),
         }
@@ -2889,6 +3350,383 @@ impl SimCluster {
         }
     }
 
+    /// Persist a durable structured write rollback backup at
+    /// `<bucket>/<key>/<rollback_dir>/xl.meta.bkp` on a specific drive.
+    pub async fn write_rollback_backup(
+        &self,
+        node_id: &str,
+        drive_idx: usize,
+        bucket: &str,
+        key: &str,
+        rollback_dir: &str,
+        backup: &RollbackBackupMeta,
+    ) -> Result<(), StoreError> {
+        let disk = self
+            .nodes
+            .get(node_id)
+            .and_then(|env| env.disks.get(drive_idx))
+            .ok_or_else(|| StoreError::Internal(format!("unknown drive {node_id}:{drive_idx}")))?;
+        let dir = format!("{bucket}/{key}/{rollback_dir}");
+        let path = format!("{dir}/xl.meta.bkp");
+        let bytes = Bytes::from(
+            serde_json::to_vec(backup).map_err(|e| StoreError::Internal(e.to_string()))?,
+        );
+        disk.create_dir_all(&dir)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        disk.write_file(&path, bytes)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        disk.fsync_file(&path)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        fsync_dir_chain(disk, &dir)
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Reclaim lagging `rollback_dir/xl.meta.bkp` backups (including when `old_data_dir != quorum data_dir`
+    /// after a partitioned overwrite) once quorum has committed a strictly newer live generation,
+    /// then heal lagging drives to full `N/N` convergence (Bug #18A).
+    pub async fn reclaim_divergent_rollback_backups(
+        &self,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+    ) -> Result<usize, StoreError> {
+        let Some(quorum_meta) = self.inspect_object_state(via_node, bucket, key).await? else {
+            return Err(StoreError::NotFound(format!("{bucket}/{key}")));
+        };
+        if quorum_meta.is_delete_marker {
+            return Err(StoreError::NotFound(format!("{bucket}/{key}")));
+        }
+
+        let mut total_reclaimed = 0usize;
+        for (node_id, drive_idx, _) in self.drive_slots() {
+            let req = ReclaimRollbackReq {
+                drive_idx,
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                quorum_generation: quorum_meta.generation,
+                quorum_data_dir: quorum_meta.version_id.clone(),
+            };
+            let payload = serde_json::to_vec(&req).expect("serialize ReclaimRollbackReq");
+            if let Ok(frame) = self
+                .network
+                .call(
+                    via_node,
+                    &node_id,
+                    RpcFrame::new(METHOD_DISK_RECLAIM_ROLLBACK, payload),
+                )
+                .await
+                && let Ok(resp) = serde_json::from_slice::<ReclaimRollbackResp>(&frame.payload)
+            {
+                total_reclaimed += resp.reclaimed_backups;
+            }
+        }
+        if total_reclaimed > 0 {
+            self.probes.reachable(
+                "ecstore.divergent_rollback_backup_reclaimed",
+                json!({
+                    "bucket": bucket,
+                    "key": key,
+                    "quorum_generation": quorum_meta.generation,
+                    "quorum_data_dir": quorum_meta.version_id,
+                    "reclaimed_backups": total_reclaimed,
+                }),
+            );
+        }
+        let _ = self.heal_object(via_node, bucket, key).await?;
+        Ok(total_reclaimed)
+    }
+
+    /// Execute an unversioned committed absence-delete across write quorum drives:
+    /// removes `xl.meta` and live data shards on all reachable drives and returns the
+    /// committed `delete_generation` (`superseded_generation + 1`) used by delete recovery.
+    pub async fn delete_object_unversioned_absence(
+        &self,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+    ) -> Result<u64, StoreError> {
+        let resource = format!("{bucket}/{key}");
+        let lock_client = self.lock_client(via_node);
+        let owner = format!("absence-del-{via_node}-{}", self.rng.gen_uuid_v4());
+        let lease = lock_client
+            .acquire(&resource, &owner, DEFAULT_MAX_LEASE_TTL_MS, false)
+            .await
+            .map_err(|e| StoreError::LockUnavailable(e.to_string()))?;
+
+        let (responded, found) = self.read_all_metas(via_node, bucket, key, false).await;
+        if responded < self.topology.write_quorum {
+            lock_client.release(&lease).await;
+            return Err(StoreError::WriteQuorumNotMet {
+                acked: responded,
+                required: self.topology.write_quorum,
+            });
+        }
+        let delete_generation = found
+            .iter()
+            .map(|(_, m, _)| m.generation)
+            .max()
+            .unwrap_or(0)
+            + 1;
+
+        let mut acked = 0usize;
+        for (node_id, drive_idx, _) in self.drive_slots() {
+            let req = AbsenceDeleteReq {
+                drive_idx,
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                delete_generation,
+            };
+            let payload = serde_json::to_vec(&req).expect("serialize AbsenceDeleteReq");
+            if self
+                .network
+                .call(
+                    via_node,
+                    &node_id,
+                    RpcFrame::new(METHOD_DISK_ABSENCE_DELETE, payload),
+                )
+                .await
+                .is_ok()
+            {
+                acked += 1;
+            }
+        }
+        lock_client.release(&lease).await;
+        if acked < self.topology.write_quorum {
+            return Err(StoreError::WriteQuorumNotMet {
+                acked,
+                required: self.topology.write_quorum,
+            });
+        }
+        Ok(delete_generation)
+    }
+
+    /// Reconcile lagging drives after a committed unversioned absence-delete (Bugs #15 & #18B):
+    /// - Adopts strictly older superseded null generations (`local_gen < delete_generation`,
+    ///   even when a lagging drive missed an intermediate partitioned overwrite) instead of
+    ///   parking as `BlockedDeleteGenerationConflict`.
+    /// - Settles pure write rollback backups (`rollback_dir/xl.meta.bkp` and flat `xl.meta.bkp`)
+    ///   so `delete_bucket` succeeds cleanly without `DeleteRecoveryLegacyAmbiguous`.
+    /// - Fails closed with `BlockedDeleteGenerationConflict` on strictly newer/unproven live
+    ///   generations (`local_gen >= delete_generation`) and with `DeleteRecoveryLegacyAmbiguous`
+    ///   on unknown non-rollback legacy residue.
+    pub async fn recover_unversioned_delete(
+        &self,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+        delete_generation: u64,
+    ) -> Result<DeleteRecoveryOutcome, StoreError> {
+        let mut responded = 0usize;
+        let mut absent_meta_drives = 0usize;
+        let mut inspected = Vec::new();
+        for (node_id, drive_idx, global_idx) in self.drive_slots() {
+            let req = InspectKeyDirReq {
+                drive_idx,
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+            };
+            let payload = serde_json::to_vec(&req).expect("serialize InspectKeyDirReq");
+            if let Ok(frame) = self
+                .network
+                .call(
+                    via_node,
+                    &node_id,
+                    RpcFrame::new(METHOD_DISK_INSPECT_KEY_DIR, payload),
+                )
+                .await
+                && let Ok(resp) = serde_json::from_slice::<InspectKeyDirResp>(&frame.payload)
+            {
+                responded += 1;
+                if resp.meta.is_none() && !resp.corrupt_meta {
+                    absent_meta_drives += 1;
+                }
+                inspected.push((node_id, drive_idx, global_idx, resp));
+            }
+        }
+        if responded < self.topology.read_quorum || absent_meta_drives < self.topology.write_quorum
+        {
+            return Err(StoreError::ReadQuorumNotMet {
+                healthy: absent_meta_drives,
+                required: self.topology.write_quorum,
+            });
+        }
+
+        // Guard 1: Any live generation >= delete_generation MUST fail closed as conflict!
+        for (_, _, _, resp) in &inspected {
+            if let Some(ref meta) = resp.meta
+                && !meta.is_delete_marker
+                && meta.generation >= delete_generation
+            {
+                self.probes.reachable(
+                    "ecstore.delete_recovery_blocked_newer_generation",
+                    json!({
+                        "bucket": bucket,
+                        "key": key,
+                        "conflicting_generation": meta.generation,
+                        "delete_generation": delete_generation,
+                    }),
+                );
+                return Ok(DeleteRecoveryOutcome::BlockedDeleteGenerationConflict {
+                    conflicting_generation: meta.generation,
+                    delete_generation,
+                });
+            }
+        }
+
+        // Guard 2: Any unknown/non-rollback legacy residue or corrupt metadata MUST fail closed!
+        for (_, _, global_idx, resp) in &inspected {
+            if resp.corrupt_meta {
+                self.probes.reachable(
+                    "ecstore.delete_recovery_legacy_ambiguous",
+                    json!({"bucket": bucket, "key": key, "slot": global_idx, "entry": "xl.meta"}),
+                );
+                return Ok(DeleteRecoveryOutcome::DeleteRecoveryLegacyAmbiguous {
+                    drive_slot: *global_idx,
+                    residue_entry: "xl.meta".to_string(),
+                });
+            }
+            if let Some(unknown) = resp.other_entries.first() {
+                self.probes.reachable(
+                    "ecstore.delete_recovery_legacy_ambiguous",
+                    json!({"bucket": bucket, "key": key, "slot": global_idx, "entry": unknown}),
+                );
+                return Ok(DeleteRecoveryOutcome::DeleteRecoveryLegacyAmbiguous {
+                    drive_slot: *global_idx,
+                    residue_entry: unknown.clone(),
+                });
+            }
+            for (rb_dir, rb) in &resp.rollback_backups {
+                if !rb.is_pure_write_rollback || rb.old_generation >= delete_generation {
+                    self.probes.reachable(
+                        "ecstore.delete_recovery_legacy_ambiguous",
+                        json!({"bucket": bucket, "key": key, "slot": global_idx, "entry": rb_dir}),
+                    );
+                    return Ok(DeleteRecoveryOutcome::DeleteRecoveryLegacyAmbiguous {
+                        drive_slot: *global_idx,
+                        residue_entry: rb_dir.clone(),
+                    });
+                }
+            }
+        }
+
+        // Adopt strictly older superseded null generations & settle pure write rollback backups.
+        let mut superseded_drives_adopted = 0usize;
+        let mut rollback_backups_settled = 0usize;
+        for (node_id, drive_idx, _, resp) in inspected {
+            if !resp.dir_exists {
+                continue;
+            }
+            let req = SettleAbsenceReq {
+                drive_idx,
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                delete_generation,
+            };
+            let payload = serde_json::to_vec(&req).expect("serialize SettleAbsenceReq");
+            if let Ok(frame) = self
+                .network
+                .call(
+                    via_node,
+                    &node_id,
+                    RpcFrame::new(METHOD_DISK_SETTLE_ABSENCE, payload),
+                )
+                .await
+                && let Ok(settle) = serde_json::from_slice::<SettleAbsenceResp>(&frame.payload)
+            {
+                if settle.adopted_superseded_meta {
+                    superseded_drives_adopted += 1;
+                }
+                rollback_backups_settled += settle.settled_rollback_backups;
+            }
+        }
+        if superseded_drives_adopted > 0 {
+            self.probes.reachable(
+                "ecstore.delete_recovery_adopted_superseded_null_gen",
+                json!({
+                    "bucket": bucket,
+                    "key": key,
+                    "delete_generation": delete_generation,
+                    "adopted_drives": superseded_drives_adopted,
+                }),
+            );
+        }
+        if rollback_backups_settled > 0 {
+            self.probes.reachable(
+                "ecstore.delete_recovery_settled_rollback_backups",
+                json!({
+                    "bucket": bucket,
+                    "key": key,
+                    "delete_generation": delete_generation,
+                    "settled_backups": rollback_backups_settled,
+                }),
+            );
+        }
+        Ok(DeleteRecoveryOutcome::AdoptedAndSettled {
+            superseded_drives_adopted,
+            rollback_backups_settled,
+        })
+    }
+
+    /// Delete an empty bucket across every drive in the erasure set, failing closed with
+    /// `BucketNotEmpty` if any drive still retains object directories or residue.
+    pub async fn delete_bucket(
+        &self,
+        via_node: &str,
+        bucket: &str,
+    ) -> Result<DeleteBucketOutcome, StoreError> {
+        let slots = self.drive_slots();
+        // Phase 1: Dry-run emptiness verification on every drive before mutating any drive.
+        for (node_id, drive_idx, global_idx) in &slots {
+            let req = DeleteBucketReq {
+                drive_idx: *drive_idx,
+                bucket: bucket.to_string(),
+                dry_run: true,
+            };
+            let payload = serde_json::to_vec(&req).expect("serialize DeleteBucketReq");
+            let frame = self
+                .network
+                .call(
+                    via_node,
+                    node_id,
+                    RpcFrame::new(METHOD_DISK_DELETE_BUCKET, payload),
+                )
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            let resp: DeleteBucketResp = serde_json::from_slice(&frame.payload)
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            if !resp.remaining.is_empty() {
+                return Ok(DeleteBucketOutcome::BucketNotEmpty {
+                    drive_slot: *global_idx,
+                    remaining: resp.remaining,
+                });
+            }
+        }
+        // Phase 2: All drives verified empty -> durably delete bucket directory everywhere.
+        for (node_id, drive_idx, _) in slots {
+            let req = DeleteBucketReq {
+                drive_idx,
+                bucket: bucket.to_string(),
+                dry_run: false,
+            };
+            let payload = serde_json::to_vec(&req).expect("serialize DeleteBucketReq");
+            let _ = self
+                .network
+                .call(
+                    via_node,
+                    &node_id,
+                    RpcFrame::new(METHOD_DISK_DELETE_BUCKET, payload),
+                )
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+        }
+        Ok(DeleteBucketOutcome::Deleted)
+    }
+
     /// Check that each key has matching generation and version metadata on
     /// every drive, with valid shard checksums for live objects. Supply keys
     /// with an expected live object or retained delete marker. Check
@@ -3529,5 +4367,386 @@ mod tests {
             ),
             "expected corrupted=4 (2 wiped + 2 bitrot), got {unrec:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn bug15_partitioned_unversioned_overwrite_then_delete_adopts_superseded_null_generation()
+    {
+        let cluster = SimCluster::new(TopologyKind::FourByFour.spec(), 1501);
+        let bucket = "bug15-unversioned";
+        let key = "overwrite-then-delete";
+
+        // 1. Seed v1 (gen=1) on all 16 drives.
+        let v1 = cluster
+            .put_object("n1", bucket, key, b"null-gen-1", PutConditions::default())
+            .await
+            .expect("put v1");
+        assert_eq!(v1.generation, 1);
+
+        // 2. Partition/take lagging drive n4:data0 offline during overwrite + absence-delete.
+        cluster.set_drive_offline("n4", 0, true);
+        let v2 = cluster
+            .put_object(
+                "n1",
+                bucket,
+                key,
+                b"null-gen-2-overwrite",
+                PutConditions::default(),
+            )
+            .await
+            .expect("overwrite v2 on quorum");
+        assert_eq!(v2.generation, 2);
+        assert_ne!(v1.version_id, v2.version_id);
+
+        let delete_gen = cluster
+            .delete_object_unversioned_absence("n1", bucket, key)
+            .await
+            .expect("unversioned absence-delete on quorum");
+        assert_eq!(delete_gen, 3);
+
+        // 3. Rejoin lagging drive (still holding strictly older superseded gen=1 / v1 data_dir).
+        cluster.set_drive_offline("n4", 0, false);
+        let lagging_meta: XlMeta = serde_json::from_slice(
+            &cluster.nodes["n4"].disks[0]
+                .read_file(&format!("{bucket}/{key}/xl.meta"))
+                .await
+                .expect("lagging drive still holds gen=1 xl.meta"),
+        )
+        .expect("decode lagging xl.meta");
+        assert_eq!(lagging_meta.generation, 1);
+        assert_eq!(lagging_meta.version_id, v1.version_id);
+
+        // DeleteBucket must fail BEFORE recovery because lagging drive still has stale gen=1.
+        assert!(matches!(
+            cluster
+                .delete_bucket("n1", bucket)
+                .await
+                .expect("delete_bucket"),
+            DeleteBucketOutcome::BucketNotEmpty { .. }
+        ));
+
+        // 4. Bug #15 fix: delete recovery adopts the strictly older superseded null generation
+        //    cleanly instead of parking as BlockedDeleteGenerationConflict!
+        let outcome = cluster
+            .recover_unversioned_delete("n1", bucket, key, delete_gen)
+            .await
+            .expect("recover unversioned delete");
+        assert_eq!(
+            outcome,
+            DeleteRecoveryOutcome::AdoptedAndSettled {
+                superseded_drives_adopted: 1,
+                rollback_backups_settled: 0,
+            }
+        );
+        assert!(matches!(
+            cluster.get_object("n2", bucket, key).await,
+            Err(StoreError::NotFound(_))
+        ));
+        assert!(
+            cluster
+                .list_objects("n1", bucket)
+                .await
+                .expect("list")
+                .is_empty()
+        );
+        assert_eq!(
+            cluster
+                .delete_bucket("n1", bucket)
+                .await
+                .expect("delete_bucket"),
+            DeleteBucketOutcome::Deleted
+        );
+
+        // Crash & reboot every drive: bucket deletion must remain durable!
+        for env in cluster.nodes.values() {
+            for disk in &env.disks {
+                disk.crash_and_reboot();
+            }
+        }
+        assert_eq!(
+            cluster
+                .delete_bucket("n1", bucket)
+                .await
+                .expect("delete_bucket after reboot"),
+            DeleteBucketOutcome::Deleted
+        );
+
+        // Negative control: a strictly NEWER live generation (> delete_gen) on a drive MUST
+        // still park fail-closed as BlockedDeleteGenerationConflict!
+        let conflict_bucket = "bug15-newer-conflict";
+        let conflict_key = "newer-live-incarnation";
+        cluster
+            .put_object(
+                "n1",
+                conflict_bucket,
+                conflict_key,
+                b"v1",
+                PutConditions::default(),
+            )
+            .await
+            .expect("put v1");
+        let stale_del_gen = cluster
+            .delete_object_unversioned_absence("n1", conflict_bucket, conflict_key)
+            .await
+            .expect("delete v1");
+        assert_eq!(stale_del_gen, 2);
+        // Simulate a newer incarnation written on one drive with gen=3 > stale_del_gen=2.
+        let newer_meta = XlMeta {
+            bucket: conflict_bucket.into(),
+            key: conflict_key.into(),
+            version_id: "newer-v3".into(),
+            generation: 3,
+            fence_token: 0,
+            is_delete_marker: false,
+            orig_len: 4,
+            payload_sha256: sha256_hex(b"live"),
+            shard_index: 0,
+            shard_sha256: sha256_hex(b"live"),
+        };
+        let d0 = &cluster.nodes["n1"].disks[0];
+        d0.create_dir_all(&format!("{conflict_bucket}/{conflict_key}"))
+            .await
+            .unwrap();
+        d0.write_file(
+            &format!("{conflict_bucket}/{conflict_key}/xl.meta"),
+            Bytes::from(serde_json::to_vec(&newer_meta).unwrap()),
+        )
+        .await
+        .unwrap();
+        let blocked = cluster
+            .recover_unversioned_delete("n1", conflict_bucket, conflict_key, stale_del_gen)
+            .await
+            .expect("recover must classify conflict");
+        assert_eq!(
+            blocked,
+            DeleteRecoveryOutcome::BlockedDeleteGenerationConflict {
+                conflicting_generation: 3,
+                delete_generation: 2,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn bug18a_partitioned_overwrite_reclaims_divergent_rollback_backup() {
+        let cluster = SimCluster::new(TopologyKind::FourByFour.spec(), 1801);
+        let bucket = "bug18a-rollback";
+        let key = "divergent-overwrite";
+
+        // 1. Put v1 (D1, gen=1) across all 16 drives.
+        let v1 = cluster
+            .put_object("n1", bucket, key, b"payload-v1", PutConditions::default())
+            .await
+            .expect("put v1");
+
+        // 2. Partition lagging drive n4:data0 during v2 (D2, gen=2).
+        cluster.set_drive_offline("n4", 0, true);
+        let v2 = cluster
+            .put_object("n1", bucket, key, b"payload-v2", PutConditions::default())
+            .await
+            .expect("put v2");
+        assert_eq!(v2.generation, 2);
+
+        // 3. Rejoin n4:data0; v3 (D3, gen=3) commits on quorum while n4:data0 records a lagging
+        //    rollback_dir/xl.meta.bkp whose old_data_dir (D1) != quorum data_dir (D3) AND != D2!
+        cluster.set_drive_offline("n4", 0, false);
+        cluster.set_drive_offline("n4", 0, true);
+        let v3 = cluster
+            .put_object(
+                "n1",
+                bucket,
+                key,
+                b"payload-v3-quorum",
+                PutConditions::default(),
+            )
+            .await
+            .expect("put v3");
+        assert_eq!(v3.generation, 3);
+        cluster.set_drive_offline("n4", 0, false);
+
+        let divergent_bkp = RollbackBackupMeta {
+            bucket: bucket.into(),
+            key: key.into(),
+            old_data_dir: v1.version_id.clone(),
+            old_generation: v1.generation,
+            new_data_dir: v3.version_id.clone(),
+            new_generation: v3.generation,
+            is_pure_write_rollback: true,
+        };
+        cluster
+            .write_rollback_backup("n4", 0, bucket, key, "rb-divergent-18a", &divergent_bkp)
+            .await
+            .expect("plant divergent rollback backup");
+
+        // 4. Reclaim divergent rollback backups and heal lagging drive to quorum D3.
+        let reclaimed = cluster
+            .reclaim_divergent_rollback_backups("n1", bucket, key)
+            .await
+            .expect("reclaim divergent rollback backups");
+        assert!(reclaimed >= 1);
+
+        // Verify zero rollback backups or obsolete D1 shards remain on n4:data0 and full convergence.
+        let n4_files = cluster.nodes["n4"].disks[0].all_files();
+        assert!(
+            !n4_files.iter().any(|p| p.contains("xl.meta.bkp")),
+            "lagging rollback_dir/xl.meta.bkp was not reclaimed: {n4_files:?}"
+        );
+        assert!(
+            !n4_files.iter().any(|p| p.contains(&v1.version_id)),
+            "obsolete old_data_dir shard was not reclaimed: {n4_files:?}"
+        );
+        let got = cluster
+            .get_object("n2", bucket, key)
+            .await
+            .expect("read v3");
+        assert_eq!(got.payload, b"payload-v3-quorum");
+        let errors = cluster
+            .verify_cluster_convergence(bucket, &[key.to_string()])
+            .await;
+        assert!(errors.is_empty(), "{errors:?}");
+
+        // Negative control: a rollback backup pointing at live quorum_data_dir (old_gen == quorum_gen)
+        // MUST NOT destroy the live quorum data dir!
+        let live_guard_bkp = RollbackBackupMeta {
+            bucket: bucket.into(),
+            key: key.into(),
+            old_data_dir: v3.version_id.clone(),
+            old_generation: v3.generation,
+            new_data_dir: "uncommitted-v4".into(),
+            new_generation: v3.generation + 1,
+            is_pure_write_rollback: true,
+        };
+        cluster
+            .write_rollback_backup("n4", 0, bucket, key, "rb-live-guard", &live_guard_bkp)
+            .await
+            .expect("plant live guard rollback backup");
+        let reclaimed_live = cluster
+            .reclaim_divergent_rollback_backups("n1", bucket, key)
+            .await
+            .expect("reclaim check");
+        assert_eq!(reclaimed_live, 0);
+        assert_eq!(
+            cluster.get_object("n3", bucket, key).await.unwrap().payload,
+            b"payload-v3-quorum"
+        );
+    }
+
+    #[tokio::test]
+    async fn bug18b_committed_absence_delete_settles_pure_write_rollback_backups_for_delete_bucket()
+    {
+        let cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 1802);
+        let bucket = "bug18b-delete-bucket";
+        let key = "pure-write-rollback";
+
+        let v1 = cluster
+            .put_object("n1", bucket, key, b"v1-data", PutConditions::default())
+            .await
+            .expect("put v1");
+        let v2 = cluster
+            .put_object("n1", bucket, key, b"v2-data", PutConditions::default())
+            .await
+            .expect("put v2");
+
+        // Plant stranded pure write rollback backups on two drives before committed absence-delete.
+        let pure_bkp = RollbackBackupMeta {
+            bucket: bucket.into(),
+            key: key.into(),
+            old_data_dir: v1.version_id.clone(),
+            old_generation: v1.generation,
+            new_data_dir: v2.version_id.clone(),
+            new_generation: v2.generation,
+            is_pure_write_rollback: true,
+        };
+        cluster
+            .write_rollback_backup("n2", 0, bucket, key, "rb-write-0", &pure_bkp)
+            .await
+            .expect("plant backup 0");
+        cluster
+            .write_rollback_backup("n3", 1, bucket, key, "rb-write-1", &pure_bkp)
+            .await
+            .expect("plant backup 1");
+
+        // Commit unversioned absence-delete across quorum.
+        let delete_gen = cluster
+            .delete_object_unversioned_absence("n1", bucket, key)
+            .await
+            .expect("absence delete");
+        assert_eq!(delete_gen, 3);
+
+        // Before recovery, DeleteBucket fails with BucketNotEmpty due to stranded rollback backups.
+        assert!(matches!(
+            cluster
+                .delete_bucket("n1", bucket)
+                .await
+                .expect("pre-recovery delete_bucket"),
+            DeleteBucketOutcome::BucketNotEmpty { .. }
+        ));
+
+        // Bug #18B fix: delete recovery settles pure write rollback backups cleanly instead of
+        // returning DeleteRecoveryLegacyAmbiguous, allowing DeleteBucket to succeed!
+        let settled = cluster
+            .recover_unversioned_delete("n1", bucket, key, delete_gen)
+            .await
+            .expect("settle rollback backups");
+        assert_eq!(
+            settled,
+            DeleteRecoveryOutcome::AdoptedAndSettled {
+                superseded_drives_adopted: 0,
+                rollback_backups_settled: 2,
+            }
+        );
+        assert_eq!(
+            cluster
+                .delete_bucket("n1", bucket)
+                .await
+                .expect("delete_bucket"),
+            DeleteBucketOutcome::Deleted
+        );
+
+        // Negative control: unknown non-rollback legacy residue MUST still fail closed as
+        // DeleteRecoveryLegacyAmbiguous and block DeleteBucket!
+        let legacy_bucket = "bug18b-unknown-legacy";
+        let legacy_key = "unknown-residue";
+        cluster
+            .put_object(
+                "n1",
+                legacy_bucket,
+                legacy_key,
+                b"live",
+                PutConditions::default(),
+            )
+            .await
+            .expect("put");
+        let legacy_del_gen = cluster
+            .delete_object_unversioned_absence("n1", legacy_bucket, legacy_key)
+            .await
+            .expect("absence delete");
+        let d = &cluster.nodes["n2"].disks[0];
+        d.create_dir_all(&format!("{legacy_bucket}/{legacy_key}"))
+            .await
+            .unwrap();
+        d.write_file(
+            &format!("{legacy_bucket}/{legacy_key}/unknown-legacy.dat"),
+            Bytes::from_static(b"ambiguous-user-file"),
+        )
+        .await
+        .unwrap();
+        let ambiguous = cluster
+            .recover_unversioned_delete("n1", legacy_bucket, legacy_key, legacy_del_gen)
+            .await
+            .expect("classify unknown legacy");
+        assert!(matches!(
+            ambiguous,
+            DeleteRecoveryOutcome::DeleteRecoveryLegacyAmbiguous {
+                ref residue_entry,
+                ..
+            } if residue_entry == "unknown-legacy.dat"
+        ));
+        assert!(matches!(
+            cluster
+                .delete_bucket("n1", legacy_bucket)
+                .await
+                .expect("delete_bucket"),
+            DeleteBucketOutcome::BucketNotEmpty { .. }
+        ));
     }
 }

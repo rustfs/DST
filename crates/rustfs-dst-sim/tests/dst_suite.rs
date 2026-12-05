@@ -76,6 +76,11 @@ fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
                     "pool_expansion_gates.rolling_and_full_restart",
                     "pool_expansion_gates.rebalance_safety",
                     "pool_expansion_gates.decommission_safety",
+                    "pool_expansion_gates.rsi_bug15_superseded_null_delete_recovery",
+                    "pool_expansion_gates.rsi_bug16_heterogeneous_three_pool_w16",
+                    "pool_expansion_gates.rsi_bug17_standby_format_init_retryable_preflight",
+                    "pool_expansion_gates.rsi_bug18_divergent_rollback_and_absence_delete_bucket",
+                    "pool_expansion_gates.rsi_bug19_scanner_leader_hot_reload_rebind",
                     "pool_expansion_gates.snsd-same-host.equal",
                     "pool_expansion_gates.snsd-new-host.equal",
                     "pool_expansion_gates.snmd-path.equal",
@@ -118,6 +123,56 @@ fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
                     "expansion determinism hash is missing exercised pool durable state and network traces"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn pool_expansion_rsi_regressions_bug15_through_bug19_are_deterministic() {
+    let rsi_probes = [
+        "pool_expansion_gates.rsi_bug15_superseded_null_delete_recovery",
+        "pool_expansion_gates.rsi_bug16_heterogeneous_three_pool_w16",
+        "pool_expansion_gates.rsi_bug17_standby_format_init_retryable_preflight",
+        "pool_expansion_gates.rsi_bug18_divergent_rollback_and_absence_delete_bucket",
+        "pool_expansion_gates.rsi_bug19_scanner_leader_hot_reload_rebind",
+    ];
+    for seed in [2026u64, 2027, 3412] {
+        let first = run_scenario(
+            ScenarioKind::PoolExpansionGates,
+            TopologyKind::FourByFour,
+            seed,
+        );
+        let second = run_scenario(
+            ScenarioKind::PoolExpansionGates,
+            TopologyKind::FourByFour,
+            seed,
+        );
+        assert!(
+            first.passed,
+            "PoolExpansionGates seed={seed} failed: {:?}",
+            first.violations
+        );
+        assert_eq!(
+            first, second,
+            "non-determinism detected in PoolExpansionGates RSI regressions seed={seed}"
+        );
+        for probe in rsi_probes {
+            assert!(
+                first
+                    .probes
+                    .get(probe)
+                    .is_some_and(|st| st.pass_count > 0 && st.fail_count == 0),
+                "RSI regression probe {probe} not hit cleanly on seed={seed}"
+            );
+        }
+        for bug_num in 15u64..=19 {
+            assert!(
+                first
+                    .model_trace
+                    .iter()
+                    .any(|ev| ev.get("rsi_bug").and_then(|v| v.as_u64()) == Some(bug_num)),
+                "missing model_trace evidence for RSI bug #{bug_num} on seed={seed}"
+            );
         }
     }
 }

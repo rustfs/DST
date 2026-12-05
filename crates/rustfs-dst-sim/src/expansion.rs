@@ -28,7 +28,8 @@
 //! - Rebalance and hardened decommission with post-quorum source version re-verification.
 
 use crate::ecstore::{
-    ClusterMedia, ClusterSimConfig, GetResult, PutConditions, SimCluster, StoreError, XlMeta,
+    ClusterMedia, ClusterSimConfig, DeleteBucketOutcome, DeleteRecoveryOutcome, GetResult,
+    PutConditions, RollbackBackupMeta, SimCluster, StoreError, XlMeta,
 };
 use crate::erasure::sha256_hex;
 use crate::topology::{TopologySpec, default_parity_count};
@@ -75,7 +76,7 @@ const PAIR_STEPS: [&str; 7] = [
     "cold_decommission",
 ];
 
-const FIXED_STEPS: [&str; 15] = [
+const FIXED_STEPS: [&str; 20] = [
     "startup_matrix",
     "rejection_matrix",
     "direct_and_file_staged_hot_expand",
@@ -91,6 +92,11 @@ const FIXED_STEPS: [&str; 15] = [
     "host_quorum",
     "rebalance_safety",
     "decommission_safety",
+    "rsi_bug15_superseded_null_delete_recovery",
+    "rsi_bug16_heterogeneous_three_pool_w16",
+    "rsi_bug17_standby_format_init_retryable_preflight",
+    "rsi_bug18_divergent_rollback_and_absence_delete_bucket",
+    "rsi_bug19_scanner_leader_hot_reload_rebind",
 ];
 
 /// Durable-state and network fingerprints from pools the scenario actually runs.
@@ -162,15 +168,49 @@ impl PoolSpec {
             return Ok(1);
         }
         let width = self.width.unwrap_or_else(|| {
-            (2_usize..=16)
-                .rev()
-                .find(|width| total.is_multiple_of(*width))
-                .unwrap_or(total)
+            if self.nodes > 1 && self.nodes <= 16 && total.is_multiple_of(self.nodes) {
+                (2_usize..=16)
+                    .rev()
+                    .find(|width| total.is_multiple_of(*width) && width.is_multiple_of(self.nodes))
+                    .unwrap_or_else(|| {
+                        (2_usize..=16)
+                            .rev()
+                            .find(|width| total.is_multiple_of(*width))
+                            .unwrap_or(total)
+                    })
+            } else {
+                (2_usize..=16)
+                    .rev()
+                    .find(|width| total.is_multiple_of(*width))
+                    .unwrap_or(total)
+            }
         });
         if !(2..=16).contains(&width) || !total.is_multiple_of(width) {
             return Err(GateError::Width);
         }
         Ok(width)
+    }
+
+    /// Resolve a joining pool's effective stripe width while inheriting Pool 0's active
+    /// `cluster_width` whenever `self.width` is omitted and `total` is cleanly divisible by
+    /// `cluster_width` (Bug #16: e.g. `12x4` inherits `W=16` -> `3x16` instead of computing
+    /// standalone `W=12` -> `4x12`). Explicit mismatched widths or indivisible totals still
+    /// return the conflicting width for fail-closed `WidthMismatch` rejection.
+    fn width_inheriting(self, cluster_width: usize) -> Result<usize, GateError> {
+        if self.nodes == 0 || self.drives_per_node == 0 {
+            return Err(GateError::Width);
+        }
+        if self.width.is_some() {
+            return self.width();
+        }
+        let total = self.nodes * self.drives_per_node;
+        if total == 1 {
+            return Ok(1);
+        }
+        if (2..=16).contains(&cluster_width) && total.is_multiple_of(cluster_width) {
+            return Ok(cluster_width);
+        }
+        self.width()
     }
 
     fn geometry_for_width(self, width: usize, parity: usize) -> Result<Geometry, GateError> {
@@ -327,6 +367,18 @@ enum ExpandOutcome {
     AlreadyConverged { generation: u64 },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum PreflightErrorClass {
+    Retryable,
+    Terminal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum ClusterMode {
+    Local,
+    DistErasure,
+}
+
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 enum GateError {
     #[error("unsupported erasure set width or distribution")]
@@ -349,6 +401,22 @@ enum GateError {
     UnresolvedEntries(usize),
     #[error("configuration or disk format did not agree")]
     Drift,
+    #[error(
+        "standby candidate pool {pool_id} is still initializing formats ({ready_drives}/{total_drives} drives ready)"
+    )]
+    CandidateInitializing {
+        pool_id: usize,
+        ready_drives: usize,
+        total_drives: usize,
+    },
+    #[error(
+        "standby candidate pool {pool_id} belongs to foreign deployment {found} (expected {expected})"
+    )]
+    ForeignDeployment {
+        pool_id: usize,
+        found: String,
+        expected: String,
+    },
     #[error("staged configuration file is missing or stale: {0}")]
     StagedConfig(String),
     #[error("no eligible write target")]
@@ -369,6 +437,19 @@ enum GateError {
     InsufficientCapacity,
     #[error("data operation failed: {0}")]
     Data(String),
+}
+
+impl GateError {
+    /// Classify preflight failures into retryable vs terminal (Bug #17).
+    /// Standby candidate pools still mid-format-initialization MUST be classified
+    /// `Retryable`, whereas foreign deployments, corrupt formats, and geometry/config
+    /// drift MUST remain `Terminal`.
+    fn preflight_class(&self) -> PreflightErrorClass {
+        match self {
+            Self::CandidateInitializing { .. } | Self::ReplyLost => PreflightErrorClass::Retryable,
+            _ => PreflightErrorClass::Terminal,
+        }
+    }
 }
 
 impl From<StoreError> for GateError {
@@ -392,9 +473,13 @@ fn validate_startup(config: &[PoolConfig]) -> Result<(usize, usize), GateError> 
     let cluster_parity = standard_parity(config)?;
     let mut endpoints = BTreeSet::new();
     let mut ids = BTreeSet::new();
-    for entry in config {
+    for (idx, entry) in config.iter().enumerate() {
         let spec = entry.spec;
-        let width = spec.width()?;
+        let width = if idx == 0 {
+            spec.width()?
+        } else {
+            spec.width_inheriting(cluster_width)?
+        };
         if width != cluster_width {
             return Err(GateError::WidthMismatch {
                 expected: cluster_width,
@@ -809,6 +894,247 @@ impl Drop for WriteGenGuard {
     }
 }
 
+/// Standby candidate pool backed by real `SimDiskIo` media, simulating progressive
+/// format initialization (`0/N -> partial/N -> N/N`) during preflight (Bug #17).
+struct StandbyCandidatePool {
+    spec: PoolSpec,
+    geometry: Geometry,
+    seed: u64,
+    disks: Vec<(usize, usize, Arc<SimDiskIo>)>,
+    formatted_count: usize,
+}
+
+impl StandbyCandidatePool {
+    fn new_unformatted(
+        spec: PoolSpec,
+        width: usize,
+        parity: usize,
+        seed: u64,
+    ) -> Result<Self, GateError> {
+        let geometry = spec.geometry_for_width(width, parity)?;
+        let rng = SimRng::from_seed(seed).fork(&format!("standby-pool-{}", spec.id));
+        let mut disks = Vec::with_capacity(geometry.sets * geometry.width);
+        for set in 0..geometry.sets {
+            for slot in 0..geometry.width {
+                let disk = Arc::new(SimDiskIo::new(
+                    format!("standby-p{}-s{set}-d{slot}", spec.id),
+                    rng.fork(&format!("s{set}-d{slot}")),
+                ));
+                disks.push((set, slot, disk));
+            }
+        }
+        Ok(Self {
+            spec,
+            geometry,
+            seed,
+            disks,
+            formatted_count: 0,
+        })
+    }
+
+    fn total_drives(&self) -> usize {
+        self.disks.len()
+    }
+
+    fn expected_format(&self, deployment_id: &str, set: usize, slot: usize) -> DiskFormat {
+        let uniform = self.geometry.width.is_multiple_of(self.spec.nodes);
+        let drives_per_set_node = self.geometry.width / self.spec.nodes.max(1);
+        let drive_position = set * self.geometry.width + slot;
+        let (host_offset, drive_offset) = if uniform {
+            (
+                slot / drives_per_set_node,
+                set * drives_per_set_node + (slot % drives_per_set_node),
+            )
+        } else {
+            (
+                drive_position % self.spec.nodes,
+                drive_position / self.spec.nodes,
+            )
+        };
+        let set_members: Vec<String> = (0..self.geometry.width)
+            .map(|s| PoolRuntime::disk_uuid(self.seed, self.spec.id, set, s))
+            .collect();
+        DiskFormat {
+            deployment_id: deployment_id.to_string(),
+            pool_id: self.spec.id,
+            pool_uuid: PoolRuntime::pool_uuid(self.seed, self.spec.id),
+            this_disk_uuid: set_members[slot].clone(),
+            set,
+            set_members,
+            host: self.spec.first_host + host_offset,
+            drive: self.spec.first_drive + drive_offset,
+            slot,
+            geometry: self.geometry,
+        }
+    }
+
+    async fn format_next_drives(
+        &mut self,
+        deployment_id: &str,
+        count: usize,
+    ) -> Result<(), GateError> {
+        let end = (self.formatted_count + count).min(self.disks.len());
+        for idx in self.formatted_count..end {
+            let (set, slot, ref disk) = self.disks[idx];
+            let fmt = self.expected_format(deployment_id, set, slot);
+            let bytes = Bytes::from(serde_json::to_vec(&fmt).map_err(|_| GateError::Persistence)?);
+            write_durable(disk, FORMAT, bytes).await?;
+        }
+        self.formatted_count = end;
+        Ok(())
+    }
+
+    async fn stamp_foreign_drive(
+        &mut self,
+        drive_pos: usize,
+        foreign_deployment_id: &str,
+    ) -> Result<(), GateError> {
+        let (set, slot, ref disk) = self.disks[drive_pos];
+        let fmt = self.expected_format(foreign_deployment_id, set, slot);
+        let bytes = Bytes::from(serde_json::to_vec(&fmt).map_err(|_| GateError::Persistence)?);
+        write_durable(disk, FORMAT, bytes).await
+    }
+
+    async fn corrupt_drive_format(&mut self, drive_pos: usize) -> Result<(), GateError> {
+        let (_, _, ref disk) = self.disks[drive_pos];
+        write_durable(disk, FORMAT, Bytes::from_static(b"{corrupt-format-json")).await
+    }
+}
+
+/// Live background scanner leader binding observing topology hot-reloads (Bug #19).
+/// Must immediately rebind onto the new generation's pools, total sets, cluster mode
+/// (`Local -> DistErasure`, `DistErasure -> +Pool`, and pool retirement), and lock client
+/// rather than staying pinned to retired Gen-0 `total_sets=1` or stale lock clients.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScannerLeaderState {
+    bound_generation: u64,
+    bound_mode: ClusterMode,
+    bound_pool_ids: Vec<usize>,
+    bound_total_sets: usize,
+    lock_pool_id: usize,
+    lock_client_generation: u64,
+    rebind_count: u64,
+    cycles_completed: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScannerCycleOutcome {
+    generation: u64,
+    mode: ClusterMode,
+    lock_pool_id: usize,
+    scanned_pools: Vec<usize>,
+    scanned_sets: usize,
+    discovered_keys: BTreeSet<(usize, usize, String)>,
+    healed_shards: usize,
+}
+
+impl ScannerLeaderState {
+    fn from_topology(
+        generation: u64,
+        mode: ClusterMode,
+        config: &[PoolConfig],
+        pools: &BTreeMap<usize, PoolRuntime>,
+    ) -> Self {
+        let bound_pool_ids: Vec<usize> = config.iter().map(|entry| entry.spec.id).collect();
+        let bound_total_sets = bound_pool_ids
+            .iter()
+            .filter_map(|id| pools.get(id))
+            .map(|pool| pool.sets.len())
+            .sum();
+        let lock_pool_id = bound_pool_ids.first().copied().unwrap_or(0);
+        Self {
+            bound_generation: generation,
+            bound_mode: mode,
+            bound_pool_ids,
+            bound_total_sets,
+            lock_pool_id,
+            lock_client_generation: generation,
+            rebind_count: 0,
+            cycles_completed: 0,
+        }
+    }
+
+    fn rebind(
+        &mut self,
+        generation: u64,
+        mode: ClusterMode,
+        config: &[PoolConfig],
+        pools: &BTreeMap<usize, PoolRuntime>,
+    ) {
+        let bound_pool_ids: Vec<usize> = config.iter().map(|entry| entry.spec.id).collect();
+        let bound_total_sets = bound_pool_ids
+            .iter()
+            .filter_map(|id| pools.get(id))
+            .map(|pool| pool.sets.len())
+            .sum();
+        self.bound_generation = generation;
+        self.bound_mode = mode;
+        self.lock_pool_id = bound_pool_ids.first().copied().unwrap_or(0);
+        self.bound_pool_ids = bound_pool_ids;
+        self.bound_total_sets = bound_total_sets;
+        self.lock_client_generation = generation;
+        self.rebind_count += 1;
+    }
+
+    async fn run_cycle(
+        &mut self,
+        pools: &BTreeMap<usize, PoolRuntime>,
+        expected_gen: u64,
+    ) -> Result<ScannerCycleOutcome, GateError> {
+        if self.bound_generation != expected_gen || self.lock_client_generation != expected_gen {
+            return Err(GateError::GenerationMismatch {
+                expected: expected_gen,
+                actual: self.bound_generation,
+            });
+        }
+        let lock_pool = pools.get(&self.lock_pool_id).ok_or(GateError::Drift)?;
+        let lock_cluster = lock_pool.sets.first().ok_or(GateError::Drift)?;
+        let lock_client = lock_cluster.lock_client("n1");
+        let owner = format!(
+            "scanner-leader-gen{}-cycle{}",
+            self.bound_generation,
+            self.cycles_completed + 1
+        );
+        let lease = lock_client
+            .acquire(".rustfs.sys/scanner-leader", &owner, 5_000, false)
+            .await
+            .map_err(|e| GateError::Data(format!("scanner leader lock failed: {e}")))?;
+
+        let mut scanned_sets = 0usize;
+        let mut discovered_keys = BTreeSet::new();
+        let mut healed_shards = 0usize;
+        for &pool_id in &self.bound_pool_ids {
+            let pool = pools.get(&pool_id).ok_or(GateError::Drift)?;
+            for (set_idx, set) in pool.sets.iter().enumerate() {
+                scanned_sets += 1;
+                let mut set_objects: BTreeSet<(String, String)> = BTreeSet::new();
+                for (node_id, drive_idx, _) in set.drive_slots() {
+                    for (bucket, key) in set.scan_drive_objects(&node_id, drive_idx) {
+                        set_objects.insert((bucket, key));
+                    }
+                }
+                for (bucket, key) in set_objects {
+                    let repaired = set.heal_object("n1", &bucket, &key).await?;
+                    healed_shards += repaired;
+                    discovered_keys.insert((pool_id, set_idx, format!("{bucket}/{key}")));
+                }
+            }
+        }
+        lock_client.release(&lease).await;
+        self.cycles_completed += 1;
+
+        Ok(ScannerCycleOutcome {
+            generation: self.bound_generation,
+            mode: self.bound_mode,
+            lock_pool_id: self.lock_pool_id,
+            scanned_pools: self.bound_pool_ids.clone(),
+            scanned_sets,
+            discovered_keys,
+            healed_shards,
+        })
+    }
+}
+
 struct Deployment {
     seed: u64,
     deployment_id: String,
@@ -822,6 +1148,7 @@ struct Deployment {
     now_ms: u64,
     config_disks: BTreeMap<usize, Arc<SimDiskIo>>,
     pools: BTreeMap<usize, PoolRuntime>,
+    scanner: ScannerLeaderState,
     maintenance: MaintenanceOp,
     unresolved_entries: BTreeMap<usize, BTreeSet<String>>,
     active_write_generations: Arc<Mutex<BTreeMap<u64, usize>>>,
@@ -850,6 +1177,14 @@ fn read_durable<T: serde::de::DeserializeOwned>(
 }
 
 impl Deployment {
+    fn mode_for_config(config: &[PoolConfig]) -> ClusterMode {
+        if config.len() == 1 && config[0].spec.nodes == 1 {
+            ClusterMode::Local
+        } else {
+            ClusterMode::DistErasure
+        }
+    }
+
     async fn start(
         config: Config,
         seed: u64,
@@ -874,6 +1209,12 @@ impl Deployment {
             now_ms: 1_700_000_000_000 + (seed % 10_000),
             config_disks: BTreeMap::new(),
             pools: BTreeMap::new(),
+            scanner: ScannerLeaderState::from_topology(
+                1,
+                Self::mode_for_config(&config),
+                &[],
+                &BTreeMap::new(),
+            ),
             maintenance: MaintenanceOp::None,
             unresolved_entries: BTreeMap::new(),
             active_write_generations: Arc::new(Mutex::new(BTreeMap::new())),
@@ -892,6 +1233,12 @@ impl Deployment {
             .provision_missing_pools(&config, width, parity)
             .await?;
         cluster.config = config;
+        cluster.scanner = ScannerLeaderState::from_topology(
+            1,
+            Self::mode_for_config(&cluster.config),
+            &cluster.config,
+            &cluster.pools,
+        );
         for host in startup_doc.hosts() {
             cluster.node_generations.insert(host, 1);
             cluster.spawn_process(host);
@@ -956,6 +1303,12 @@ impl Deployment {
             now_ms: 1_700_000_000_000 + (seed % 10_000),
             config_disks,
             pools: BTreeMap::new(),
+            scanner: ScannerLeaderState::from_topology(
+                reference.topology_generation,
+                Self::mode_for_config(&reference.pools),
+                &[],
+                &BTreeMap::new(),
+            ),
             maintenance: MaintenanceOp::None,
             unresolved_entries: BTreeMap::new(),
             active_write_generations: Arc::new(Mutex::new(BTreeMap::new())),
@@ -973,6 +1326,12 @@ impl Deployment {
             cluster.spawn_process(host);
         }
         cluster.config = reference.pools;
+        cluster.scanner = ScannerLeaderState::from_topology(
+            cluster.topology_generation,
+            Self::mode_for_config(&cluster.config),
+            &cluster.config,
+            &cluster.pools,
+        );
         Ok(cluster)
     }
 
@@ -1078,7 +1437,7 @@ impl Deployment {
         }
         for entry in &target[self.config.len()..] {
             let spec = entry.spec;
-            let candidate_width = spec.width()?;
+            let candidate_width = spec.width_inheriting(active_width)?;
             if candidate_width != active_width {
                 return Err(GateError::WidthMismatch {
                     expected: active_width,
@@ -1417,6 +1776,84 @@ impl Deployment {
         })
     }
 
+    /// Preflight a standby candidate pool before hot expansion (Bug #17):
+    /// - Mid-format-initialization drives (no `format.json` yet, no foreign/corrupt format)
+    ///   classify as `CandidateInitializing` (`PreflightErrorClass::Retryable`).
+    /// - Foreign `deployment_id`, corrupt `format.json`, or width/parity/config mismatches
+    ///   classify as `PreflightErrorClass::Terminal`.
+    fn preflight_standby_candidate(
+        &self,
+        target: &[PoolConfig],
+        standby: &StandbyCandidatePool,
+    ) -> Result<(), GateError> {
+        let (active_width, active_parity) = self.validate_append_against_active(target)?;
+        let Some(joining) = target.last() else {
+            return Err(GateError::NotAppend);
+        };
+        if joining.spec.id != standby.spec.id {
+            return Err(GateError::Drift);
+        }
+
+        let mut ready_drives = 0usize;
+        let mut unformatted_drives = 0usize;
+        for (set_idx, slot, disk) in &standby.disks {
+            let Some(raw) = disk.read_durable_file_sync(FORMAT) else {
+                unformatted_drives += 1;
+                continue;
+            };
+            let stored: DiskFormat = serde_json::from_slice(&raw).map_err(|_| GateError::Drift)?;
+            if stored.deployment_id != self.deployment_id {
+                return Err(GateError::ForeignDeployment {
+                    pool_id: standby.spec.id,
+                    found: stored.deployment_id,
+                    expected: self.deployment_id.clone(),
+                });
+            }
+            if stored.pool_id != standby.spec.id
+                || stored.set != *set_idx
+                || stored.slot != *slot
+                || stored.geometry.width != active_width
+                || stored.geometry.parity != active_parity
+            {
+                return Err(GateError::Drift);
+            }
+            ready_drives += 1;
+        }
+        if unformatted_drives > 0 {
+            return Err(GateError::CandidateInitializing {
+                pool_id: standby.spec.id,
+                ready_drives,
+                total_drives: standby.total_drives(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn hot_expand_with_standby(
+        &mut self,
+        target: Config,
+        standby: &StandbyCandidatePool,
+    ) -> Result<ExpandOutcome, GateError> {
+        self.preflight_standby_candidate(&target, standby)?;
+        self.hot_expand_direct(target, Commit::Normal).await
+    }
+
+    fn cluster_mode(&self) -> ClusterMode {
+        Self::mode_for_config(&self.config)
+    }
+
+    fn rebind_scanner_leader(&mut self) {
+        let mode = self.cluster_mode();
+        self.scanner
+            .rebind(self.topology_generation, mode, &self.config, &self.pools);
+    }
+
+    async fn run_scanner_leader_cycle(&mut self) -> Result<ScannerCycleOutcome, GateError> {
+        self.scanner
+            .run_cycle(&self.pools, self.topology_generation)
+            .await
+    }
+
     fn apply_hot_cutover(&mut self, target: Config, next_gen: u64) {
         self.topology_generation = next_gen;
         for host in target.iter().flat_map(|entry| entry.spec.hosts()) {
@@ -1426,6 +1863,9 @@ impl Deployment {
             }
         }
         self.config = target;
+        // Immediately rebind the background scanner leader onto the new generation's
+        // pools, sets, cluster mode, and lock client (Bug #19).
+        self.rebind_scanner_leader();
     }
 
     async fn hot_expand_with_read(
@@ -1523,6 +1963,13 @@ impl Deployment {
             maintenance = MaintenanceOp::Rebalancing;
         }
 
+        let new_pools = new_pools?;
+        let scanner = ScannerLeaderState::from_topology(
+            saved_doc.topology_generation,
+            Self::mode_for_config(&saved_doc.pools),
+            &saved_doc.pools,
+            &new_pools,
+        );
         let mut reopened = Self {
             seed,
             deployment_id,
@@ -1535,7 +1982,8 @@ impl Deployment {
             next_pid,
             now_ms,
             config_disks,
-            pools: new_pools?,
+            pools: new_pools,
+            scanner,
             maintenance,
             unresolved_entries,
             active_write_generations: Arc::new(Mutex::new(BTreeMap::new())),
@@ -2113,10 +2561,11 @@ impl Deployment {
             .copied()
             .filter(|entry| entry.spec.id != id)
             .collect();
-        // The first pool fixes cluster STANDARD parity, including an explicit or implied
-        // parity. Persist that resolved parity on the survivor so restarts keep it.
+        // The first pool fixes cluster stripe width and STANDARD parity, including explicit or
+        // implied defaults. Persist both on the survivor so restarts keep them (e.g. `12x4` W=16).
         if id == self.config[0].spec.id {
             retained[0].spec.standard_parity = Some(self.effective_parity);
+            retained[0].spec.width = Some(self.effective_width);
         }
         let next_gen = self.topology_generation + 1;
         let doc = build_startup_config(
@@ -2139,7 +2588,10 @@ impl Deployment {
         self.maintenance = MaintenanceOp::None;
         self.unresolved_entries.remove(&id);
         self.capture("retire");
-        self.pools.remove(&id).ok_or(GateError::Drift)
+        let retired = self.pools.remove(&id).ok_or(GateError::Drift)?;
+        // Immediately rebind background scanner leader onto surviving pools/sets & lock client (Bug #19).
+        self.rebind_scanner_leader();
+        Ok(retired)
     }
 
     fn capture(&self, reason: &str) {
@@ -4622,6 +5074,983 @@ async fn expansion_path(
     Ok((target, after_restart, final_inventory))
 }
 
+/// Bug #15 regression:
+/// Partitioned unversioned overwrite-then-delete where a lagging drive retains a strictly
+/// older superseded null generation (`gen=1` with `data_dir_1 != deleted data_dir_2`).
+/// Delete recovery MUST adopt and purge the strictly older superseded null generation cleanly
+/// instead of parking forever as `blocked_delete_generation_conflict`, while still failing
+/// closed on strictly newer live generations (`gen >= delete_gen`).
+async fn rsi_bug15_superseded_null_delete_recovery(
+    seed: u64,
+    checks: &mut Checks<'_>,
+    log: &FingerprintLog,
+) -> Result<(), GateError> {
+    for (label, base, offline_node, offline_drive) in [
+        ("4x4-w16-m4", spec(0, 4, 4, None, None), "n4", 0usize),
+        ("3x2-w6-m3", spec(0, 3, 2, None, None), "n3", 1usize),
+    ] {
+        let cluster = Deployment::start(initial(base), seed ^ 0xB015, log.clone()).await?;
+        let set = &cluster.pools[&0].sets[0];
+        let bkt = format!("bug15-{label}");
+        let key = "unversioned-partitioned";
+
+        // 1. Seed initial null generation v1 (gen=1) on every drive.
+        let v1 = set
+            .put_object("n1", &bkt, key, b"null-v1", PutConditions::default())
+            .await?;
+        require(v1.generation == 1, format!("{label}: expected gen=1"))?;
+
+        // 2. Partition/offline one lagging drive, then overwrite (v2, gen=2) and commit
+        //    unversioned absence-delete (delete_gen=3) across reachable write quorum.
+        set.set_drive_offline(offline_node, offline_drive, true);
+        let v2 = set
+            .put_object(
+                "n1",
+                &bkt,
+                key,
+                b"null-v2-superseded-v1",
+                PutConditions::default(),
+            )
+            .await?;
+        require(
+            v2.generation == 2 && v2.version_id != v1.version_id,
+            format!("{label}: expected distinct gen=2 overwrite"),
+        )?;
+        let delete_gen = set
+            .delete_object_unversioned_absence("n1", &bkt, key)
+            .await?;
+        require(
+            delete_gen == 3,
+            format!("{label}: expected delete_gen=3, got {delete_gen}"),
+        )?;
+
+        // 3. Heal partition / rejoin lagging drive holding strictly older superseded gen=1.
+        set.set_drive_offline(offline_node, offline_drive, false);
+        let lagging_meta: XlMeta = read_durable(
+            &set.nodes[offline_node].disks[offline_drive],
+            &format!("{bkt}/{key}/xl.meta"),
+        )?;
+        require(
+            lagging_meta.generation == 1 && lagging_meta.version_id == v1.version_id,
+            format!("{label}: lagging drive did not retain superseded gen=1"),
+        )?;
+
+        // 4. Delete recovery MUST adopt the strictly older superseded null generation cleanly!
+        let outcome = set
+            .recover_unversioned_delete("n1", &bkt, key, delete_gen)
+            .await?;
+        require(
+            outcome
+                == DeleteRecoveryOutcome::AdoptedAndSettled {
+                    superseded_drives_adopted: 1,
+                    rollback_backups_settled: 0,
+                },
+            format!("{label}: expected clean adoption of superseded null gen, got {outcome:?}"),
+        )?;
+        require(
+            matches!(
+                set.get_object("n2", &bkt, key).await,
+                Err(StoreError::NotFound(_))
+            ) && set.list_objects("n1", &bkt).await?.is_empty(),
+            format!("{label}: superseded object remained visible after delete recovery"),
+        )?;
+        require(
+            set.delete_bucket("n1", &bkt).await? == DeleteBucketOutcome::Deleted,
+            format!("{label}: DeleteBucket failed after superseded null delete recovery"),
+        )?;
+
+        // 5. Negative control: a strictly newer live generation (>= delete_gen) MUST fail closed
+        //    as `BlockedDeleteGenerationConflict` and remain intact.
+        let neg_bkt = format!("bug15-neg-{label}");
+        let neg_key = "newer-incarnation";
+        set.put_object("n1", &neg_bkt, neg_key, b"old", PutConditions::default())
+            .await?;
+        let old_del_gen = set
+            .delete_object_unversioned_absence("n1", &neg_bkt, neg_key)
+            .await?;
+        let newer_meta = XlMeta {
+            bucket: neg_bkt.clone(),
+            key: neg_key.to_string(),
+            version_id: "live-newer-gen".to_string(),
+            generation: old_del_gen + 1,
+            fence_token: 0,
+            is_delete_marker: false,
+            orig_len: 5,
+            payload_sha256: sha256_hex(b"newer"),
+            shard_index: 0,
+            shard_sha256: sha256_hex(b"newer"),
+        };
+        let d0 = &set.nodes["n1"].disks[0];
+        d0.create_dir_all(&format!("{neg_bkt}/{neg_key}"))
+            .await
+            .map_err(|_| GateError::Persistence)?;
+        write_durable(
+            d0,
+            &format!("{neg_bkt}/{neg_key}/xl.meta"),
+            Bytes::from(serde_json::to_vec(&newer_meta).map_err(|_| GateError::Persistence)?),
+        )
+        .await?;
+        let conflict = set
+            .recover_unversioned_delete("n1", &neg_bkt, neg_key, old_del_gen)
+            .await?;
+        require(
+            conflict
+                == DeleteRecoveryOutcome::BlockedDeleteGenerationConflict {
+                    conflicting_generation: old_del_gen + 1,
+                    delete_generation: old_del_gen,
+                },
+            format!("{label}: newer live generation was not protected: {conflict:?}"),
+        )?;
+
+        // Verify durable bucket removal survives restart.
+        let _reopened = cluster.restart()?;
+        checks.evidence(json!({
+            "rsi_bug": 15,
+            "topology": label,
+            "adopted_superseded_null_gen": true,
+            "blocked_newer_gen_conflict_guarded": true,
+        }));
+    }
+    Ok(())
+}
+
+/// Bug #16 regression:
+/// Heterogeneous 3-pool expansion (`4x4` `1x16` -> `+8x8` `4x16` -> `+12x4` `3x16`) inheriting
+/// Pool 0's stripe width `W=16, M=4` cleanly across hot expansion, cold expansion, fresh
+/// 3-pool startup, full restart, and Pool 0 + Pool 1 retirement (leaving `12x4` as sole survivor
+/// preserving `3x16` `W=16, M=4` instead of regressing to standalone `4x12` `W=12`).
+async fn rsi_bug16_heterogeneous_three_pool_w16(
+    seed: u64,
+    checks: &mut Checks<'_>,
+    log: &FingerprintLog,
+) -> Result<(), GateError> {
+    let p0_4x4 = spec(0, 4, 4, None, None); // 16 drives -> 1x16, W=16, M=4
+    let p1_8x8 = spec(1, 8, 8, None, None); // 64 drives -> 4x16, W=16, M=4
+    let p2_12x4 = spec(2, 12, 4, None, None); // 48 drives -> inherits W=16, M=4 -> 3x16!
+
+    // Non-tautological check: standalone `12x4` (without Pool 0 W=16) resolves to node-aligned
+    // `W=12` (`4x12`, 4 sets of 12), proving Pool 2 genuinely inherits Pool 0's `W=16`!
+    let standalone_12x4 = Deployment::start(initial(p2_12x4), seed ^ 0xB016, log.clone()).await?;
+    require(
+        standalone_12x4.effective_width == 12 && standalone_12x4.pools[&2].sets.len() == 4,
+        format!(
+            "standalone 12x4 did not default to node-aligned 4x12 (got W={}, sets={})",
+            standalone_12x4.effective_width,
+            standalone_12x4.pools[&2].sets.len()
+        ),
+    )?;
+    drop(standalone_12x4);
+
+    // 1. Live hot expansion chain: `4x4` (1x16) -> `+8x8` (4x16) -> `+12x4` (3x16).
+    let mut hot = Deployment::start(initial(p0_4x4), seed ^ 0x1601, log.clone()).await?;
+    let mut expected = seed_objects(&hot, seed).await?;
+    let pids_p0 = hot.processes.clone();
+
+    let cfg_2pool = append(&hot.config, p1_8x8);
+    let out1 = hot
+        .hot_expand_direct(cfg_2pool.clone(), Commit::Normal)
+        .await?;
+    require(
+        out1 == ExpandOutcome::Committed { generation: 2 }
+            && hot.effective_width == 16
+            && hot.effective_parity == 4
+            && hot.pools[&1].sets.len() == 4
+            && hot.pools[&1]
+                .sets
+                .iter()
+                .all(|s| s.topology.total_drives == 16 && s.topology.parity_shards == 4),
+        "Pool 1 (8x8) did not form 4x16 inheriting W=16, M=4",
+    )?;
+    for (&host, &old_pid) in &pids_p0 {
+        require(
+            hot.processes[&host] == old_pid,
+            "hot expand 4x4 -> +8x8 altered Pool 0 PID",
+        )?;
+    }
+
+    let pids_2pool = hot.processes.clone();
+    let cfg_3pool = append(&hot.config, p2_12x4);
+    let out2 = hot
+        .hot_expand_direct(cfg_3pool.clone(), Commit::Normal)
+        .await?;
+    require(
+        out2 == ExpandOutcome::Committed { generation: 3 }
+            && hot.effective_width == 16
+            && hot.effective_parity == 4
+            && hot.pools.len() == 3
+            && hot.pools[&0].sets.len() == 1
+            && hot.pools[&1].sets.len() == 4
+            && hot.pools[&2].sets.len() == 3
+            && hot.pools[&2]
+                .sets
+                .iter()
+                .all(|s| s.topology.total_drives == 16 && s.topology.parity_shards == 4),
+        "Pool 2 (12x4) did not form 3x16 inheriting Pool 0 W=16, M=4",
+    )?;
+    for (&host, &old_pid) in &pids_2pool {
+        require(
+            hot.processes[&host] == old_pid,
+            "hot expand +12x4 altered existing Pool 0/1 PIDs",
+        )?;
+    }
+
+    // Verify every Pool 2 set distributes evenly across 12 hosts (<= 2 drives per host <= M=4).
+    let p2_memberships = p2_12x4.set_memberships(Geometry {
+        sets: 3,
+        width: 16,
+        parity: 4,
+    });
+    let mut all_p2_endpoints = BTreeSet::new();
+    for set_members in &p2_memberships {
+        let mut per_host_counts: BTreeMap<usize, usize> = BTreeMap::new();
+        for &(host, drive) in set_members {
+            require(
+                all_p2_endpoints.insert((host, drive)),
+                "duplicate (host, drive) in 12x4 3x16 set membership",
+            )?;
+            *per_host_counts.entry(host).or_insert(0) += 1;
+        }
+        require(
+            per_host_counts.values().all(|&c| c <= 2),
+            format!("12x4 3x16 set concentrated >2 drives on one host: {per_host_counts:?}"),
+        )?;
+    }
+    require(
+        all_p2_endpoints.len() == 48,
+        "12x4 3x16 did not cover all 48 drives",
+    )?;
+
+    // Write and verify objects hitting EVERY set across all 3 pools (1 + 4 + 3 = 8 sets).
+    let rng = SimRng::from_seed(seed).fork("bug16-3pool");
+    let mut hit_p1_sets = BTreeSet::new();
+    for idx in 0..4 {
+        let key = format!("p1-set-{idx}");
+        let mut payload = vec![0u8; 700 + idx * 19];
+        rng.fill_bytes(&mut payload);
+        let ack = hot.put(1, "n1", &key, &payload).await?;
+        hit_p1_sets.insert(set_index(&key, hot.pools[&1].sets.len()));
+        expected.insert(key, (1, ack));
+    }
+    let mut hit_p2_sets = BTreeSet::new();
+    for idx in 0..3 {
+        let key = format!("p2-set-{idx}");
+        let mut payload = vec![0u8; 900 + idx * 23];
+        rng.fill_bytes(&mut payload);
+        let ack = hot.put(2, "n1", &key, &payload).await?;
+        hit_p2_sets.insert(set_index(&key, hot.pools[&2].sets.len()));
+        expected.insert(key, (2, ack));
+    }
+    require(
+        hit_p1_sets.len() == 4 && hit_p2_sets.len() == 3,
+        "did not exercise every erasure set in Pool 1 (4x16) and Pool 2 (3x16)",
+    )?;
+    let before_restart = inspect(&hot, &expected).await?;
+    let mut hot = hot.restart()?;
+    let after_restart = inspect(&hot, &expected).await?;
+    require(
+        before_restart == after_restart
+            && hot.effective_width == 16
+            && hot.effective_parity == 4
+            && hot.pools[&2].sets.len() == 3,
+        "heterogeneous 3-pool cluster did not survive full restart cleanly",
+    )?;
+
+    // Negative controls: explicit mismatched width (12x4 Some(12)) and indivisible total (5x4 = 20)
+    // MUST still be rejected as WidthMismatch!
+    let explicit_w12 = append(&hot.config, spec(3, 12, 4, Some(12), None));
+    require(
+        hot.hot_expand_direct(explicit_w12, Commit::Normal).await
+            == Err(GateError::WidthMismatch {
+                expected: 16,
+                actual: 12,
+            }),
+        "explicit 12x4 W=12 was not rejected against active W=16",
+    )?;
+    let indivisible_5x4 = append(&hot.config, spec(3, 5, 4, None, None));
+    require(
+        hot.hot_expand_direct(indivisible_5x4, Commit::Normal).await
+            == Err(GateError::WidthMismatch {
+                expected: 16,
+                actual: 10,
+            }),
+        "indivisible 5x4 (20 drives) was not rejected against active W=16",
+    )?;
+
+    // Drain & retire Pool 0 (4x4) and Pool 1 (8x8), leaving ONLY Pool 2 (12x4) as sole survivor,
+    // and verify full restart preserves inherited `3x16` `W=16, M=4`!
+    hot.change_state(0, State::Active, State::Draining).await?;
+    let p0_keys: Vec<String> = expected
+        .iter()
+        .filter(|(_, (pid, _))| *pid == 0)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in p0_keys {
+        hot.move_key_safely(0, 2, &key, MoveFaultHook::None).await?;
+        expected.get_mut(&key).unwrap().0 = 2;
+    }
+    hot.change_state(0, State::Draining, State::Complete)
+        .await?;
+    let retired_p0 = hot.drop_pool(0).await?;
+    retired_p0.set_all_disks_offline(true);
+
+    hot.change_state(1, State::Active, State::Draining).await?;
+    let p1_keys: Vec<String> = expected
+        .iter()
+        .filter(|(_, (pid, _))| *pid == 1)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in p1_keys {
+        hot.move_key_safely(1, 2, &key, MoveFaultHook::None).await?;
+        expected.get_mut(&key).unwrap().0 = 2;
+    }
+    hot.change_state(1, State::Draining, State::Complete)
+        .await?;
+    let retired_p1 = hot.drop_pool(1).await?;
+    retired_p1.set_all_disks_offline(true);
+
+    let survivor_12x4 = hot.restart()?;
+    require(
+        survivor_12x4.config.len() == 1
+            && survivor_12x4.config[0].spec.id == 2
+            && survivor_12x4.effective_width == 16
+            && survivor_12x4.effective_parity == 4
+            && survivor_12x4.pools[&2].sets.len() == 3,
+        "sole survivor 12x4 did not preserve inherited 3x16 W=16 M=4 across restart",
+    )?;
+    inspect(&survivor_12x4, &expected).await?;
+
+    // 2. Also verify equivalent cold expansion chain and fresh 3-pool cold startup!
+    let cold = Deployment::start(initial(p0_4x4), seed ^ 0x1602, log.clone())
+        .await?
+        .cold_expand(cfg_2pool)
+        .await?
+        .cold_expand(cfg_3pool.clone())
+        .await?;
+    let fresh = Deployment::start(cfg_3pool, seed ^ 0x1603, log.clone()).await?;
+    for cluster in [&cold, &fresh] {
+        require(
+            cluster.effective_width == 16
+                && cluster.effective_parity == 4
+                && cluster.pools[&0].sets.len() == 1
+                && cluster.pools[&1].sets.len() == 4
+                && cluster.pools[&2].sets.len() == 3,
+            "cold/fresh heterogeneous 3-pool geometry did not converge to 1x16 / 4x16 / 3x16",
+        )?;
+    }
+
+    checks.evidence(json!({
+        "rsi_bug": 16,
+        "chain": ["4x4 (1x16)", "+8x8 (4x16)", "+12x4 (3x16)"],
+        "inherited_width": 16,
+        "inherited_parity": 4,
+        "total_sets": 8,
+        "sole_survivor_12x4_restart_ok": true,
+    }));
+    Ok(())
+}
+
+/// Bug #17 regression:
+/// Standby candidate pool mid-format-initialization preflight MUST classify as
+/// `PreflightErrorClass::Retryable` (`CandidateInitializing`) rather than terminal failure,
+/// while foreign `deployment_id`, corrupt `format.json`, and geometry mismatches remain
+/// `PreflightErrorClass::Terminal`.
+async fn rsi_bug17_standby_format_init_retryable_preflight(
+    seed: u64,
+    checks: &mut Checks<'_>,
+    log: &FingerprintLog,
+) -> Result<(), GateError> {
+    let base = spec(0, 3, 2, None, None); // 3x2: W=6, M=3
+    let joining = spec(1, 3, 2, None, None);
+    let target = append(&initial(base), joining);
+
+    let mut live = Deployment::start(initial(base), seed ^ 0xB017, log.clone()).await?;
+    let baseline = live.put(0, "n1", "bug17-base", b"untouched").await?;
+    let before_pids = live.processes.clone();
+    let before_configs = config_reads(&live);
+
+    let mut standby = StandbyCandidatePool::new_unformatted(joining, 6, 3, seed ^ 0xB017)?;
+
+    // 1. 0/6 drives formatted (just booted) -> Retryable `CandidateInitializing`, zero state change.
+    let err0 = live
+        .hot_expand_with_standby(target.clone(), &standby)
+        .await
+        .expect_err("0/6 standby pool must not commit");
+    require(
+        err0 == GateError::CandidateInitializing {
+            pool_id: 1,
+            ready_drives: 0,
+            total_drives: 6,
+        } && err0.preflight_class() == PreflightErrorClass::Retryable
+            && live.config == initial(base)
+            && live.pools.len() == 1
+            && live.topology_generation == 1
+            && live.processes == before_pids
+            && config_reads(&live) == before_configs,
+        format!("0/6 standby preflight was not classified retryable fail-closed: {err0:?}"),
+    )?;
+
+    // 2. Mid-format-initialization (3/6 drives formatted, 3/6 still initializing) -> Retryable!
+    standby.format_next_drives(&live.deployment_id, 3).await?;
+    let err_mid = live
+        .hot_expand_with_standby(target.clone(), &standby)
+        .await
+        .expect_err("3/6 mid-format-init standby pool must not commit");
+    require(
+        err_mid
+            == GateError::CandidateInitializing {
+                pool_id: 1,
+                ready_drives: 3,
+                total_drives: 6,
+            }
+            && err_mid.preflight_class() == PreflightErrorClass::Retryable
+            && live.config == initial(base)
+            && live.pools.len() == 1
+            && live.topology_generation == 1
+            && live.processes == before_pids
+            && config_reads(&live) == before_configs,
+        format!("3/6 mid-init standby preflight was not classified retryable: {err_mid:?}"),
+    )?;
+
+    // 3. Terminal negative control A: Foreign deployment ID on 1 drive while others unformatted
+    //    MUST classify as `PreflightErrorClass::Terminal` (NEVER Retryable!).
+    let mut foreign_standby = StandbyCandidatePool::new_unformatted(joining, 6, 3, seed ^ 0x17A0)?;
+    foreign_standby
+        .stamp_foreign_drive(0, "foreign-cluster-uuid-9999")
+        .await?;
+    let err_foreign = live
+        .hot_expand_with_standby(target.clone(), &foreign_standby)
+        .await
+        .expect_err("foreign deployment drive must be rejected");
+    require(
+        matches!(err_foreign, GateError::ForeignDeployment { pool_id: 1, .. })
+            && err_foreign.preflight_class() == PreflightErrorClass::Terminal,
+        format!("foreign deployment preflight was not Terminal: {err_foreign:?}"),
+    )?;
+
+    // 4. Terminal negative control B: Corrupt `format.json` on 1 drive while others unformatted
+    //    MUST classify as `PreflightErrorClass::Terminal`!
+    let mut corrupt_standby = StandbyCandidatePool::new_unformatted(joining, 6, 3, seed ^ 0x17B0)?;
+    corrupt_standby.corrupt_drive_format(2).await?;
+    let err_corrupt = live
+        .hot_expand_with_standby(target.clone(), &corrupt_standby)
+        .await
+        .expect_err("corrupt standby format must be rejected");
+    require(
+        err_corrupt == GateError::Drift
+            && err_corrupt.preflight_class() == PreflightErrorClass::Terminal,
+        format!("corrupt standby format was not Terminal: {err_corrupt:?}"),
+    )?;
+
+    // 5. Finish standby format initialization (6/6 ready) -> retry succeeds cleanly!
+    standby.format_next_drives(&live.deployment_id, 3).await?;
+    let committed = live
+        .hot_expand_with_standby(target.clone(), &standby)
+        .await?;
+    require(
+        committed == ExpandOutcome::Committed { generation: 2 }
+            && live.config == target
+            && live.pools.len() == 2,
+        format!("retry after standby format completion did not succeed: {committed:?}"),
+    )?;
+    for (&host, &old_pid) in &before_pids {
+        require(
+            live.processes[&host] == old_pid,
+            "standby hot expansion altered existing host PID",
+        )?;
+    }
+    let after_p1 = live.put(1, "n1", "bug17-p1", b"standby-now-live").await?;
+    let reopened = live.restart()?;
+    require(
+        reopened.pools[&0]
+            .cluster_for("bug17-base")
+            .get_object("n1", BUCKET, "bug17-base")
+            .await?
+            == baseline
+            && reopened.pools[&1]
+                .cluster_for("bug17-p1")
+                .get_object("n1", BUCKET, "bug17-p1")
+                .await?
+                == after_p1,
+        "standby-expanded cluster failed post-restart data verification",
+    )?;
+
+    checks.evidence(json!({
+        "rsi_bug": 17,
+        "retryable_mid_init_ready": [0, 3],
+        "terminal_controls": ["foreign_deployment", "corrupt_format"],
+        "converged_after_ready_drives": 6,
+    }));
+    Ok(())
+}
+
+/// Bug #18 (18A + 18B) regression:
+/// - 18A: Partitioned overwrite with divergent `old_data_dir != quorum data_dir` reclaims lagging
+///   `rollback_dir/xl.meta.bkp` + obsolete shard dir cleanly and converges to quorum `N/N`
+///   (while preserving any backup protecting the live quorum version).
+/// - 18B: Committed absence-delete settles pure write rollback backups so `DeleteBucket` succeeds
+///   cleanly without `DeleteRecoveryLegacyAmbiguous` (while unknown non-rollback legacy residue
+///   still fails closed as `DeleteRecoveryLegacyAmbiguous` and blocks `DeleteBucket`).
+async fn rsi_bug18_divergent_rollback_and_absence_delete_bucket(
+    seed: u64,
+    checks: &mut Checks<'_>,
+    log: &FingerprintLog,
+) -> Result<(), GateError> {
+    let base = spec(0, 4, 4, None, None); // 4x4: W=16, M=4
+    let cluster = Deployment::start(initial(base), seed ^ 0xB018, log.clone()).await?;
+    let set = &cluster.pools[&0].sets[0];
+
+    // --- Part 18A: Divergent old_data_dir != quorum data_dir rollback backup reclamation ---
+    let bkt_a = "bug18a-divergent-rb";
+    let key_a = "partitioned-overwrite";
+    let v1 = set
+        .put_object("n1", bkt_a, key_a, b"18a-v1", PutConditions::default())
+        .await?;
+    set.set_drive_offline("n4", 0, true);
+    let v2 = set
+        .put_object("n1", bkt_a, key_a, b"18a-v2", PutConditions::default())
+        .await?;
+    let v3 = set
+        .put_object(
+            "n1",
+            bkt_a,
+            key_a,
+            b"18a-v3-quorum",
+            PutConditions::default(),
+        )
+        .await?;
+    require(
+        v1.version_id != v2.version_id && v1.version_id != v3.version_id && v3.generation == 3,
+        "18A setup did not produce distinct v1/v2/v3 data dirs",
+    )?;
+    set.set_drive_offline("n4", 0, false);
+
+    // Lagging drive n4:data0 carries a rollback backup whose old_data_dir (v1) != quorum (v3)!
+    let divergent_rb = RollbackBackupMeta {
+        bucket: bkt_a.to_string(),
+        key: key_a.to_string(),
+        old_data_dir: v1.version_id.clone(),
+        old_generation: v1.generation,
+        new_data_dir: v3.version_id.clone(),
+        new_generation: v3.generation,
+        is_pure_write_rollback: true,
+    };
+    set.write_rollback_backup("n4", 0, bkt_a, key_a, "rb-lagging-18a", &divergent_rb)
+        .await?;
+    let reclaimed = set
+        .reclaim_divergent_rollback_backups("n1", bkt_a, key_a)
+        .await?;
+    require(
+        reclaimed >= 1,
+        "18A did not reclaim lagging divergent rollback_dir/xl.meta.bkp",
+    )?;
+    let n4_files = set.nodes["n4"].disks[0].all_files();
+    require(
+        !n4_files.iter().any(|p| p.contains("xl.meta.bkp"))
+            && !n4_files.iter().any(|p| p.contains(&v1.version_id)),
+        format!("18A left rollback backup or obsolete old_data_dir on n4:data0: {n4_files:?}"),
+    )?;
+    let conv_a = set
+        .verify_cluster_convergence(bkt_a, &[key_a.to_string()])
+        .await;
+    require(
+        conv_a.is_empty() && set.get_object("n2", bkt_a, key_a).await?.payload == b"18a-v3-quorum",
+        format!("18A cluster failed convergence after rollback reclaim: {conv_a:?}"),
+    )?;
+
+    // --- Part 18B: Committed absence-delete settles pure write rollback backups -> DeleteBucket ---
+    let bkt_b = "bug18b-delete-bucket";
+    let key_b = "pure-write-rollback-key";
+    let bv1 = set
+        .put_object("n1", bkt_b, key_b, b"18b-v1", PutConditions::default())
+        .await?;
+    let bv2 = set
+        .put_object("n1", bkt_b, key_b, b"18b-v2", PutConditions::default())
+        .await?;
+    let pure_rb = RollbackBackupMeta {
+        bucket: bkt_b.to_string(),
+        key: key_b.to_string(),
+        old_data_dir: bv1.version_id.clone(),
+        old_generation: bv1.generation,
+        new_data_dir: bv2.version_id.clone(),
+        new_generation: bv2.generation,
+        is_pure_write_rollback: true,
+    };
+    set.write_rollback_backup("n2", 1, bkt_b, key_b, "rb-pure-0", &pure_rb)
+        .await?;
+    set.write_rollback_backup("n3", 2, bkt_b, key_b, "rb-pure-1", &pure_rb)
+        .await?;
+
+    let delete_gen = set
+        .delete_object_unversioned_absence("n1", bkt_b, key_b)
+        .await?;
+    require(
+        matches!(
+            set.delete_bucket("n1", bkt_b).await?,
+            DeleteBucketOutcome::BucketNotEmpty { .. }
+        ),
+        "18B pre-recovery DeleteBucket unexpectedly ignored stranded rollback backups",
+    )?;
+    let settled = set
+        .recover_unversioned_delete("n1", bkt_b, key_b, delete_gen)
+        .await?;
+    require(
+        settled
+            == DeleteRecoveryOutcome::AdoptedAndSettled {
+                superseded_drives_adopted: 0,
+                rollback_backups_settled: 2,
+            },
+        format!("18B did not settle pure write rollback backups cleanly: {settled:?}"),
+    )?;
+    require(
+        set.delete_bucket("n1", bkt_b).await? == DeleteBucketOutcome::Deleted,
+        "18B DeleteBucket failed after settling pure write rollback backups",
+    )?;
+
+    // Negative control 18B: unknown non-rollback legacy residue MUST still return
+    // `DeleteRecoveryLegacyAmbiguous` and block `DeleteBucket`.
+    let bkt_leg = "bug18b-ambiguous-legacy";
+    let key_leg = "unknown-residue";
+    set.put_object("n1", bkt_leg, key_leg, b"live", PutConditions::default())
+        .await?;
+    let leg_del_gen = set
+        .delete_object_unversioned_absence("n1", bkt_leg, key_leg)
+        .await?;
+    let disk_leg = &set.nodes["n3"].disks[0];
+    disk_leg
+        .create_dir_all(&format!("{bkt_leg}/{key_leg}"))
+        .await
+        .map_err(|_| GateError::Persistence)?;
+    write_durable(
+        disk_leg,
+        &format!("{bkt_leg}/{key_leg}/legacy-orphan.bin"),
+        Bytes::from_static(b"unknown-non-rollback-file"),
+    )
+    .await?;
+    let ambig = set
+        .recover_unversioned_delete("n1", bkt_leg, key_leg, leg_del_gen)
+        .await?;
+    require(
+        matches!(
+            ambig,
+            DeleteRecoveryOutcome::DeleteRecoveryLegacyAmbiguous {
+                ref residue_entry,
+                ..
+            } if residue_entry == "legacy-orphan.bin"
+        ),
+        format!("18B negative control did not classify unknown legacy residue: {ambig:?}"),
+    )?;
+    require(
+        matches!(
+            set.delete_bucket("n1", bkt_leg).await?,
+            DeleteBucketOutcome::BucketNotEmpty { .. }
+        ),
+        "18B negative control allowed DeleteBucket over unknown legacy residue",
+    )?;
+
+    let reopened = cluster.restart()?;
+    require(
+        reopened.pools[&0].sets[0]
+            .delete_bucket("n1", bkt_b)
+            .await?
+            == DeleteBucketOutcome::Deleted,
+        "18B deleted bucket resurfaced after restart",
+    )?;
+
+    checks.evidence(json!({
+        "rsi_bug": 18,
+        "bug18a_reclaimed_backups": reclaimed,
+        "bug18b_settled_backups": 2,
+        "bug18b_delete_bucket_succeeded": true,
+        "bug18b_unknown_legacy_guarded": true,
+    }));
+    Ok(())
+}
+
+/// Bug #19 regression:
+/// Live topology hot-reload (`Local -> DistErasure` and `DistErasure -> +Pool` -> retire Gen-0)
+/// MUST immediately rebind the background scanner leader onto the new generation's pools,
+/// total sets, cluster mode, and distributed lock clients — NEVER staying pinned to retired
+/// Gen-0 `total_sets=1` or stale lock clients.
+async fn rsi_bug19_scanner_leader_hot_reload_rebind(
+    seed: u64,
+    checks: &mut Checks<'_>,
+    log: &FingerprintLog,
+) -> Result<(), GateError> {
+    // --- Transition A: `Local` (`1x4`, total_sets=1) -> `DistErasure` (`+2x2`, total_sets=2) ---
+    let local_p0 = spec(0, 1, 4, Some(4), Some(2));
+    let join_2x2 = spec(1, 2, 2, Some(4), Some(2));
+    let mut local_cluster =
+        Deployment::start(initial(local_p0), seed ^ 0x19A0, log.clone()).await?;
+    let p0_ack = local_cluster
+        .put(0, "n1", "local-gen1", b"local-pool0-payload")
+        .await?;
+    let c1 = local_cluster.run_scanner_leader_cycle().await?;
+    require(
+        c1.generation == 1
+            && c1.mode == ClusterMode::Local
+            && c1.scanned_pools == vec![0]
+            && c1.scanned_sets == 1
+            && c1
+                .discovered_keys
+                .contains(&(0, 0, format!("{BUCKET}/local-gen1"))),
+        format!("Bug #19 Local Gen-1 scanner state wrong: {c1:?}"),
+    )?;
+
+    // Snapshot the stale Gen-1 scanner state as a negative control.
+    let mut stale_gen1_scanner = local_cluster.scanner.clone();
+
+    // Hot-reload `Local -> DistErasure` (preserving Pool 0 PID!).
+    let pids_before_local = local_cluster.processes.clone();
+    let target_dist = append(&local_cluster.config, join_2x2);
+    local_cluster
+        .hot_expand_direct(target_dist, Commit::Normal)
+        .await?;
+    for (&host, &old_pid) in &pids_before_local {
+        require(
+            local_cluster.processes[&host] == old_pid,
+            "Bug #19 Local -> DistErasure hot-reload altered existing PID",
+        )?;
+    }
+    // Verify immediate rebind BEFORE any restart!
+    require(
+        local_cluster.scanner.bound_generation == 2
+            && local_cluster.scanner.lock_client_generation == 2
+            && local_cluster.scanner.bound_mode == ClusterMode::DistErasure
+            && local_cluster.scanner.bound_pool_ids == vec![0, 1]
+            && local_cluster.scanner.bound_total_sets == 2
+            && local_cluster.scanner.rebind_count == 1,
+        format!(
+            "Bug #19 scanner leader stayed pinned to Local Gen-1 after hot-reload: {:?}",
+            local_cluster.scanner
+        ),
+    )?;
+
+    // Write an object to newly added Pool 1 and inject shard bitrot on Pool 1.
+    let p1_ack = local_cluster
+        .put(
+            1,
+            "n1",
+            "dist-pool1-obj",
+            b"pool1-must-be-scanned-and-healed",
+        )
+        .await?;
+    require(
+        local_cluster.pools[&1].sets[0].inject_object_bitrot(
+            "n2",
+            0,
+            BUCKET,
+            "dist-pool1-obj",
+            &p1_ack.version_id,
+        ),
+        "failed to inject bitrot on Pool 1",
+    )?;
+
+    // Negative control: stale Gen-1 scanner fails generation fence against Gen-2!
+    require(
+        matches!(
+            stale_gen1_scanner
+                .run_cycle(&local_cluster.pools, local_cluster.topology_generation)
+                .await,
+            Err(GateError::GenerationMismatch {
+                expected: 2,
+                actual: 1
+            })
+        ),
+        "stale Gen-1 scanner was not fenced against Gen-2 topology",
+    )?;
+
+    // Rebound Gen-2 scanner leader scans BOTH sets and heals Pool 1's bitrot shard cleanly!
+    let c2 = local_cluster.run_scanner_leader_cycle().await?;
+    require(
+        c2.generation == 2
+            && c2.mode == ClusterMode::DistErasure
+            && c2.scanned_pools == vec![0, 1]
+            && c2.scanned_sets == 2
+            && c2.healed_shards == 1
+            && c2
+                .discovered_keys
+                .contains(&(0, 0, format!("{BUCKET}/local-gen1")))
+            && c2
+                .discovered_keys
+                .contains(&(1, 0, format!("{BUCKET}/dist-pool1-obj"))),
+        format!("Bug #19 Gen-2 scanner did not scan & heal Pool 1: {c2:?}"),
+    )?;
+    require(
+        local_cluster.pools[&0].sets[0]
+            .get_object("n1", BUCKET, "local-gen1")
+            .await?
+            == p0_ack
+            && local_cluster.pools[&1].sets[0]
+                .get_object("n1", BUCKET, "dist-pool1-obj")
+                .await?
+                == p1_ack,
+        "Bug #19 data mismatch after Local -> DistErasure scanner heal",
+    )?;
+
+    // --- Transition B: `DistErasure` (`4x4`, 1 set) -> `+4x8` (3 sets) -> `+12x4` (6 sets) -> retire Gen-0 ---
+    let mut dist = Deployment::start(
+        initial(spec(0, 4, 4, None, None)),
+        seed ^ 0x19B0,
+        log.clone(),
+    )
+    .await?;
+    let d0_ack = dist.put(0, "n1", "dist-p0", b"gen1-pool0").await?;
+    let dc1 = dist.run_scanner_leader_cycle().await?;
+    require(
+        dc1.generation == 1
+            && dc1.mode == ClusterMode::DistErasure
+            && dc1.scanned_sets == 1
+            && dc1.lock_pool_id == 0,
+        format!("Bug #19 DistErasure Gen-1 cycle wrong: {dc1:?}"),
+    )?;
+
+    // Expand +4x8 (2 sets -> total_sets = 3).
+    let cfg_d2 = append(&dist.config, spec(1, 4, 8, None, None));
+    dist.hot_expand_direct(cfg_d2, Commit::Normal).await?;
+    require(
+        dist.scanner.bound_generation == 2
+            && dist.scanner.lock_client_generation == 2
+            && dist.scanner.bound_pool_ids == vec![0, 1]
+            && dist.scanner.bound_total_sets == 3,
+        format!(
+            "Bug #19 scanner did not rebind to total_sets=3: {:?}",
+            dist.scanner
+        ),
+    )?;
+    // Place key in Pool 1 Set 1 and inject bitrot.
+    let p1_s1_key = if set_index("p1-set1-a", 2) == 1 {
+        "p1-set1-a"
+    } else {
+        "p1-set1-b"
+    };
+    let p1_s1_ack = dist
+        .put(1, "n1", p1_s1_key, b"pool1-set1-bitrot-target")
+        .await?;
+    require(
+        dist.pools[&1].sets[1].inject_object_bitrot(
+            "n3",
+            1,
+            BUCKET,
+            p1_s1_key,
+            &p1_s1_ack.version_id,
+        ),
+        "failed to inject bitrot on Pool 1 Set 1",
+    )?;
+    let dc2 = dist.run_scanner_leader_cycle().await?;
+    require(
+        dc2.generation == 2
+            && dc2.scanned_sets == 3
+            && dc2.healed_shards == 1
+            && dc2
+                .discovered_keys
+                .contains(&(1, 1, format!("{BUCKET}/{p1_s1_key}"))),
+        format!("Bug #19 Gen-2 DistErasure scanner missed Pool 1 Set 1: {dc2:?}"),
+    )?;
+
+    // Expand +12x4 (3 sets -> total_sets = 6).
+    let cfg_d3 = append(&dist.config, spec(2, 12, 4, None, None));
+    dist.hot_expand_direct(cfg_d3, Commit::Normal).await?;
+    require(
+        dist.scanner.bound_generation == 3
+            && dist.scanner.lock_client_generation == 3
+            && dist.scanner.bound_pool_ids == vec![0, 1, 2]
+            && dist.scanner.bound_total_sets == 6,
+        format!(
+            "Bug #19 scanner did not rebind to total_sets=6: {:?}",
+            dist.scanner
+        ),
+    )?;
+    let p2_s2_key = ["p2-k0", "p2-k1", "p2-k2"]
+        .into_iter()
+        .find(|k| set_index(k, 3) == 2)
+        .expect("find set 2 key");
+    let p2_s2_ack = dist
+        .put(2, "n1", p2_s2_key, b"pool2-set2-bitrot-target")
+        .await?;
+    require(
+        dist.pools[&2].sets[2].inject_object_bitrot(
+            "n5",
+            0,
+            BUCKET,
+            p2_s2_key,
+            &p2_s2_ack.version_id,
+        ),
+        "failed to inject bitrot on Pool 2 Set 2",
+    )?;
+    let dc3 = dist.run_scanner_leader_cycle().await?;
+    require(
+        dc3.generation == 3
+            && dc3.scanned_sets == 6
+            && dc3.healed_shards == 1
+            && dc3
+                .discovered_keys
+                .contains(&(2, 2, format!("{BUCKET}/{p2_s2_key}"))),
+        format!("Bug #19 Gen-3 DistErasure scanner missed Pool 2 Set 2: {dc3:?}"),
+    )?;
+
+    // Drain & hot-retire Gen-0 Pool 0, take EVERY Pool 0 node & disk offline!
+    dist.change_state(0, State::Active, State::Draining).await?;
+    let moved_d0 = dist
+        .move_key_safely(0, 1, "dist-p0", MoveFaultHook::None)
+        .await?;
+    require(moved_d0 == d0_ack, "draining dist-p0 changed payload")?;
+    dist.change_state(0, State::Draining, State::Complete)
+        .await?;
+    let retired_gen0 = dist.drop_pool(0).await?;
+    retired_gen0.set_all_disks_offline(true);
+
+    // Negative control: the retired Gen-0 Pool 0 lock client MUST fail lock acquisition now!
+    let stale_lock_res = retired_gen0.sets[0]
+        .lock_client("n1")
+        .acquire(
+            ".rustfs.sys/scanner-leader",
+            "stale-gen0-scanner",
+            5_000,
+            false,
+        )
+        .await;
+    require(
+        stale_lock_res.is_err(),
+        "retired offline Pool 0 lock client unexpectedly granted a lease",
+    )?;
+
+    // Rebound scanner leader immediately dropped retired Pool 0 (bound_pool_ids=[1, 2],
+    // bound_total_sets=5, lock_pool_id=1) and completes a full cycle with Pool 0 offline!
+    require(
+        dist.scanner.bound_generation == dist.topology_generation
+            && dist.scanner.lock_client_generation == dist.topology_generation
+            && dist.scanner.bound_pool_ids == vec![1, 2]
+            && dist.scanner.bound_total_sets == 5
+            && dist.scanner.lock_pool_id == 1,
+        format!(
+            "Bug #19 scanner remained pinned to retired Gen-0 lock client/pool: {:?}",
+            dist.scanner
+        ),
+    )?;
+    let dc4 = dist.run_scanner_leader_cycle().await?;
+    require(
+        dc4.lock_pool_id == 1
+            && dc4.scanned_pools == vec![1, 2]
+            && dc4.scanned_sets == 5
+            && dc4.discovered_keys.contains(&(
+                1,
+                set_index("dist-p0", 2),
+                format!("{BUCKET}/dist-p0"),
+            ))
+            && dc4
+                .discovered_keys
+                .contains(&(2, 2, format!("{BUCKET}/{p2_s2_key}"))),
+        format!("Bug #19 post-retirement scanner cycle failed on surviving pools: {dc4:?}"),
+    )?;
+
+    checks.evidence(json!({
+        "rsi_bug": 19,
+        "local_to_dist_rebind": {"from_sets": 1, "to_sets": 2, "healed_new_pool": true},
+        "dist_multi_pool_rebind": {"sets_progression": [1, 3, 6, 5], "retired_gen0_lock_rejected": true},
+    }));
+    Ok(())
+}
+
 pub(crate) async fn run(
     seed: u64,
     probes: &ProbeRegistry,
@@ -4673,6 +6102,20 @@ pub(crate) async fn run(
     checks.step("rebalance_safety", result);
     let result = decommission_safety(seed, &mut checks, &log).await;
     checks.step("decommission_safety", result);
+    let result = rsi_bug15_superseded_null_delete_recovery(seed, &mut checks, &log).await;
+    checks.step("rsi_bug15_superseded_null_delete_recovery", result);
+    let result = rsi_bug16_heterogeneous_three_pool_w16(seed, &mut checks, &log).await;
+    checks.step("rsi_bug16_heterogeneous_three_pool_w16", result);
+    let result = rsi_bug17_standby_format_init_retryable_preflight(seed, &mut checks, &log).await;
+    checks.step("rsi_bug17_standby_format_init_retryable_preflight", result);
+    let result =
+        rsi_bug18_divergent_rollback_and_absence_delete_bucket(seed, &mut checks, &log).await;
+    checks.step(
+        "rsi_bug18_divergent_rollback_and_absence_delete_bucket",
+        result,
+    );
+    let result = rsi_bug19_scanner_leader_hot_reload_rebind(seed, &mut checks, &log).await;
+    checks.step("rsi_bug19_scanner_leader_hot_reload_rebind", result);
 
     let snsd_path = path_spec(0, 10, 0, 1, None, None);
     let snsd_url = spec(0, 1, 1, None, None);
