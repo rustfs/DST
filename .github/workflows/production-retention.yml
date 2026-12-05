@@ -28,7 +28,7 @@ jobs:
         with:
           repository: rustfs/rustfs
           # Production test for the retention admission fix in rustfs/rustfs#9957.
-          ref: f6ce2c2780be818bc84c22775ae06ed92a96e15d
+          ref: 481252306503921b5aa750c795a91f3b961e6313
           path: rustfs-under-test
           persist-credentials: false
       - uses: ./rustfs-under-test/.github/actions/setup
