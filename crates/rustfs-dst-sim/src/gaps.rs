@@ -19,6 +19,9 @@
 //! itself has the same behavior. Issue numbers record the intended product
 //! invariant.
 
+mod peer_dns;
+pub(crate) use peer_dns::run_peer_dns_bootstrap_scenario;
+
 use crate::ecstore::{
     ConditionalRead, InlineObjectMeta, PutConditions, SimCluster, StoreError, conditional_read,
     fsync_dir_chain,
