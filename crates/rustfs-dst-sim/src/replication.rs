@@ -435,6 +435,80 @@ struct BucketReplRule {
     replicate_delete_markers: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplicationQueueAdmission {
+    Queued,
+    Skipped,
+    Missed,
+}
+
+/// Models `ReplicationPool::queue_replica_delete_task` (`rustfs/rustfs#9892-B5`):
+/// awaiting worker-list lookup (`workers.read()`) MUST happen BEFORE claiming an
+/// `in_flight` slot, so cancelling the admission future under `workers` write-lock
+/// contention never leaks the key in `in_flight` and leaves retries `Queued`.
+struct SimReplicationPool {
+    workers: tokio::sync::RwLock<Vec<tokio::sync::mpsc::Sender<ReplObject>>>,
+    in_flight: Mutex<BTreeSet<(String, String)>>,
+}
+
+impl SimReplicationPool {
+    fn new() -> Self {
+        Self {
+            workers: tokio::sync::RwLock::new(Vec::new()),
+            in_flight: Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    async fn worker_queue_channel(
+        &self,
+        key: &str,
+    ) -> Option<tokio::sync::mpsc::Sender<ReplObject>> {
+        let workers = self.workers.read().await;
+        if workers.is_empty() {
+            return None;
+        }
+        let idx = key
+            .bytes()
+            .fold(0usize, |acc, b| acc.wrapping_add(b as usize))
+            % workers.len();
+        Some(workers[idx].clone())
+    }
+
+    async fn queue_replica_delete_task(&self, obj: ReplObject) -> ReplicationQueueAdmission {
+        // Resolve the worker channel before mutating `in_flight` so a cancelled
+        // wait on `workers` never leaves an orphaned in-flight entry.
+        let Some(channel) = self.worker_queue_channel(&obj.key).await else {
+            return ReplicationQueueAdmission::Missed;
+        };
+        let entry = (obj.key.clone(), obj.version_id.clone());
+        {
+            let mut in_flight = self.in_flight.lock().expect("in_flight lock");
+            if !in_flight.insert(entry.clone()) {
+                return ReplicationQueueAdmission::Skipped;
+            }
+        }
+        if channel.try_send(obj).is_err() {
+            self.in_flight
+                .lock()
+                .expect("in_flight lock")
+                .remove(&entry);
+            return ReplicationQueueAdmission::Missed;
+        }
+        ReplicationQueueAdmission::Queued
+    }
+
+    fn finish_delete(&self, obj: &ReplObject) {
+        self.in_flight
+            .lock()
+            .expect("in_flight lock")
+            .remove(&(obj.key.clone(), obj.version_id.clone()));
+    }
+
+    fn in_flight_len(&self) -> usize {
+        self.in_flight.lock().expect("in_flight lock").len()
+    }
+}
+
 pub async fn run_bucket_replication_scenario(
     seed: u64,
     probes: ProbeRegistry,
@@ -707,6 +781,90 @@ pub async fn run_bucket_replication_scenario(
         );
     }
 
-    trace.push(format!("bucket_repl:replicated_keys={}", target_snap.len()));
+    // 5. PR #9892-B5: Cancelled `queue_replica_delete_task` admission under
+    //    `workers` write-lock contention must leave `in_flight` empty (0) so
+    //    subsequent retry returns `Queued` and replicates cleanly.
+    net.heal_all();
+    let pool = SimReplicationPool::new();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let mut workers_guard = pool.workers.write().await;
+    workers_guard.push(tx);
+
+    let cancel_delete = ReplObject {
+        key: "prod/orders/cancelled-delete".to_string(),
+        version_id: rng.gen_uuid_v4().to_string(),
+        generation: 1,
+        is_delete_marker: true,
+        payload: Vec::new(),
+        sha256: sha256_hex(&[]),
+        status: ReplStatus::Pending,
+        tags: BTreeMap::new(),
+        session_token: "sts-session-rustfs".to_string(),
+    };
+    let mut waiting = Box::pin(pool.queue_replica_delete_task(cancel_delete.clone()));
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    let was_pending = std::future::Future::poll(waiting.as_mut(), &mut cx).is_pending();
+    // Cancel the blocked admission before releasing the `workers` write lock.
+    drop(waiting);
+    let empty_after_cancel = pool.in_flight_len() == 0;
+    drop(workers_guard);
+
+    let retry_admission = pool.queue_replica_delete_task(cancel_delete.clone()).await;
+    let duplicate_while_in_flight = pool.queue_replica_delete_task(cancel_delete.clone()).await;
+    let replicated_after_retry = match rx.try_recv() {
+        Ok(queued_obj) => {
+            let body = serde_json::to_vec(&queued_obj).expect("serialize queued delete");
+            let acked = net
+                .call("source", "target", RpcFrame::new("repl.put", body))
+                .await
+                .is_ok();
+            pool.finish_delete(&queued_obj);
+            ops += 1;
+            acked
+        }
+        Err(_) => false,
+    };
+    let empty_after_finish = pool.in_flight_len() == 0;
+    let target_has_cancelled_delete = target_store
+        .lock()
+        .unwrap()
+        .get("prod/orders/cancelled-delete")
+        .is_some_and(|o| {
+            o.is_delete_marker
+                && o.version_id == cancel_delete.version_id
+                && o.status == ReplStatus::Replica
+        });
+
+    let cancelled_admission_ok = was_pending
+        && empty_after_cancel
+        && retry_admission == ReplicationQueueAdmission::Queued
+        && duplicate_while_in_flight == ReplicationQueueAdmission::Skipped
+        && replicated_after_retry
+        && empty_after_finish
+        && target_has_cancelled_delete;
+    probes.always(
+        "bucket_replication.cancelled_delete_admission_remains_retryable",
+        cancelled_admission_ok,
+        json!({
+            "was_pending": was_pending,
+            "empty_after_cancel": empty_after_cancel,
+            "retry_admission": format!("{retry_admission:?}"),
+            "duplicate_while_in_flight": format!("{duplicate_while_in_flight:?}"),
+            "empty_after_finish": empty_after_finish,
+            "replicated_after_retry": replicated_after_retry,
+            "target_has_cancelled_delete": target_has_cancelled_delete,
+        }),
+    );
+    if !cancelled_admission_ok {
+        oracle.record_violation(
+            "bucket_replication_cancelled_delete_admission",
+            "prod/orders/cancelled-delete",
+            "cancelled replica delete admission leaked in_flight state or failed retry replication",
+        );
+    }
+
+    let final_target_len = target_store.lock().unwrap().len();
+    trace.push(format!("bucket_repl:replicated_keys={final_target_len}"));
     ops
 }

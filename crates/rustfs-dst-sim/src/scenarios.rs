@@ -21,6 +21,7 @@
 //! Issue numbers cited by a scenario are the upstream `rustfs/rustfs` behavior
 //! the model is intended to pin. A green run is not a product pass.
 
+use crate::bulk_delete::run_bulk_delete_windowed_io_scenario;
 use crate::ecstore::{PartChecksum, PutConditions, SimCluster, StoreError};
 use crate::enterprise_data::{
     run_capacity_quota_scenario, run_on_demand_migration_scenario, run_s3_tables_scenario,
@@ -36,6 +37,7 @@ use crate::governance::{
     run_tiering_management_scenario, run_worm_scenario,
 };
 use crate::oracle::{ConsistencyOracle, InvariantViolation};
+use crate::overwrite_recovery::run_overwrite_recovery_fencing_scenario;
 use crate::pools::{
     run_decommission_consistency_safety_scenario, run_expansion_decommission_all_features_scenario,
     run_expansion_rebalance_all_features_scenario, run_pool_decommission_scenario,
@@ -189,6 +191,10 @@ pub enum ScenarioKind {
     Ec1Heal,
     /// HTTP/2 policy selection while peer DNS warms, goes stale and recovers (rustfs/rustfs#9811).
     PeerDnsBootstrap,
+    /// Failed overwrite abort-receipt recovery, incarnation/mixed-version fencing, EC:2 2+2 slowtail, and versioned tags across restart (rustfs/rustfs#9892).
+    OverwriteRecoveryFencing,
+    /// Windowed bulk-delete locks, path independence, alias/hot-key coalescing, per-row preconditions, degraded WORM AccessDenied, shared per-set I/O budgets, and S3C-1307 inventory (rustfs/rustfs#9707, #9893, #9892).
+    BulkDeleteWindowedIoAndCoalescing,
 }
 
 impl ScenarioKind {
@@ -285,7 +291,7 @@ impl ScenarioKind {
         ScenarioKind::PoolHotReloadDecommission,
     ];
 
-    pub const GAPS: [ScenarioKind; 8] = [
+    pub const GAPS: [ScenarioKind; 10] = [
         ScenarioKind::Ec0FailClosed,
         ScenarioKind::SuspendedVersioning,
         ScenarioKind::PostObjectSts,
@@ -294,9 +300,11 @@ impl ScenarioKind {
         ScenarioKind::ConditionalEtag,
         ScenarioKind::Ec1Heal,
         ScenarioKind::PeerDnsBootstrap,
+        ScenarioKind::OverwriteRecoveryFencing,
+        ScenarioKind::BulkDeleteWindowedIoAndCoalescing,
     ];
 
-    pub const ALL: [ScenarioKind; 50] = [
+    pub const ALL: [ScenarioKind; 52] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -347,6 +355,8 @@ impl ScenarioKind {
         ScenarioKind::ConditionalEtag,
         ScenarioKind::Ec1Heal,
         ScenarioKind::PeerDnsBootstrap,
+        ScenarioKind::OverwriteRecoveryFencing,
+        ScenarioKind::BulkDeleteWindowedIoAndCoalescing,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -403,6 +413,8 @@ impl ScenarioKind {
             Self::ConditionalEtag => "conditional-etag",
             Self::Ec1Heal => "ec1-heal",
             Self::PeerDnsBootstrap => "peer-dns-bootstrap",
+            Self::OverwriteRecoveryFencing => "overwrite-recovery-fencing",
+            Self::BulkDeleteWindowedIoAndCoalescing => "bulk-delete-windowed-io",
         }
     }
 
@@ -557,6 +569,12 @@ impl ScenarioKind {
             }
             Self::PeerDnsBootstrap => {
                 "HTTP/2 peer eligibility during warmup, expiry, and traffic-independent DNS recovery (intent: rustfs#9811)"
+            }
+            Self::OverwriteRecoveryFencing => {
+                "[#9892] Failed overwrite abort-receipt recovery, clock-skew & sub-WQ guards, mixed-version/incarnation fencing, mid-rollback cache invalidation, EC:2 2+2 slowtail, and versioned tags across restart"
+            }
+            Self::BulkDeleteWindowedIoAndCoalescing => {
+                "[#9707/#9893/#9892] Windowed bulk-delete early lock release, path independence, hot-key/alias coalescing & dedup cache invalidation, per-row preconditions, degraded WORM AccessDenied, shared 16/32 I/O budget, and S3C-1307 inventory"
             }
         }
     }
@@ -1097,6 +1115,26 @@ async fn run_scenario_async(
         }
         ScenarioKind::PeerDnsBootstrap => {
             ops = run_peer_dns_bootstrap_scenario(seed, &cluster.probes, &mut trace).await;
+        }
+        ScenarioKind::OverwriteRecoveryFencing => {
+            ops = run_overwrite_recovery_fencing_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::BulkDeleteWindowedIoAndCoalescing => {
+            ops = run_bulk_delete_windowed_io_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
         }
         ScenarioKind::TurmoilTcpCluster => {}
     }
