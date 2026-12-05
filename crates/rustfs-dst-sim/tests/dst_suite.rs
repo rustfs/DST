@@ -307,6 +307,26 @@ fn if_match_recovers_after_transient_contention_in_nightly_seeds() {
 }
 
 #[test]
+fn if_none_match_recovers_after_transient_contention_in_nightly_seeds() {
+    for (topology, seed) in [
+        (TopologyKind::ThreeByTwo, 3141),
+        (TopologyKind::ThreeByTwo, 4069),
+    ] {
+        let report = run_scenario(ScenarioKind::ErasureQuorum, topology, seed);
+        assert!(
+            report.passed,
+            "{topology} seed={seed}: {:?}",
+            report.violations
+        );
+        let retry = &report.probes["ecstore.if_none_match_retried_after_lock_contention"];
+        assert_eq!(retry.pass_count, 1, "{topology} seed={seed}");
+        let rejected = &report.probes["invariant.if_none_match_rejects_after_success"];
+        assert_eq!(rejected.pass_count, 1, "{topology} seed={seed}");
+        assert_eq!(rejected.fail_count, 0, "{topology} seed={seed}");
+    }
+}
+
+#[test]
 fn gap_scenarios_pass_on_1x1_1x4_and_3x1() {
     for topo in [
         TopologyKind::OneByOne,

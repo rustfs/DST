@@ -55,6 +55,11 @@ enum Command {
         /// Emit machine-readable JSON summary.
         #[arg(long)]
         json: bool,
+        /// Include verbose per-seed `model_trace` and per-seed `probes` in passing
+        /// `expansion_gate_reports` when `--json` is set. Failures always include
+        /// full `model_trace` and `probes`.
+        #[arg(long)]
+        include_model_trace: bool,
     },
     /// Replay one specific `(scenario, topology, seed)` deterministically.
     Repro {
@@ -196,6 +201,143 @@ fn run_case(
     }
 }
 
+struct CaseOutcome {
+    report: ScenarioReport,
+    model_trace_events: usize,
+    admission_policy_commit: Option<String>,
+}
+
+fn extract_admission_policy_commit(model_trace: &[serde_json::Value]) -> Option<String> {
+    model_trace.iter().find_map(|event| {
+        event
+            .get("admission_policy_commit")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned)
+    })
+}
+
+fn run_campaign_case(
+    scenario: ScenarioKind,
+    topology: TopologyKind,
+    seed: u64,
+    include_model_trace: bool,
+    simulate: impl FnOnce(ScenarioKind, TopologyKind, u64) -> ScenarioReport + UnwindSafe,
+) -> CaseOutcome {
+    let mut report = run_case(scenario, topology, seed, simulate);
+    let model_trace_events = report.model_trace.len();
+    let admission_policy_commit = extract_admission_policy_commit(&report.model_trace);
+    // Drop verbose model_trace immediately on passing runs unless explicitly requested,
+    // keeping both peak campaign RAM and Nightly JSON artifacts compact. Failures always
+    // retain their full model_trace and probes.
+    if report.passed && !include_model_trace {
+        report.model_trace.clear();
+        report.model_trace.shrink_to_fit();
+    }
+    CaseOutcome {
+        report,
+        model_trace_events,
+        admission_policy_commit,
+    }
+}
+
+fn format_expansion_gate_report(
+    outcome: CaseOutcome,
+    include_model_trace: bool,
+) -> serde_json::Value {
+    if include_model_trace {
+        return serde_json::to_value(outcome.report).expect("serialize ScenarioReport");
+    }
+    let report = outcome.report;
+    let mut entry = serde_json::json!({
+        "scenario": report.scenario,
+        "topology": report.topology,
+        "seed": report.seed,
+        "passed": report.passed,
+        "operations": report.operations,
+        "trace_sha256": report.trace_sha256,
+        "violations": report.violations,
+        "probe_count": report.probes.len(),
+        "model_trace_events": outcome.model_trace_events,
+    });
+    if let Some(commit) = outcome.admission_policy_commit {
+        entry["admission_policy_commit"] = serde_json::Value::String(commit);
+    }
+    entry
+}
+
+struct CampaignAggregation {
+    aggregate_probes: ProbeRegistry,
+    failures: Vec<ScenarioReport>,
+    expansion_gate_reports: Vec<serde_json::Value>,
+    total_ops: u64,
+    unhit: Vec<rustfs_dst_faults::probe::ProbeStats>,
+}
+
+fn aggregate_campaign(
+    outcomes: Vec<CaseOutcome>,
+    scenarios: &[ScenarioKind],
+    seeds: u64,
+    include_model_trace: bool,
+) -> CampaignAggregation {
+    let aggregate_probes = ProbeRegistry::new();
+    let mut failures = Vec::new();
+    let mut expansion_gate_reports = Vec::new();
+    let mut total_ops = 0u64;
+    for outcome in outcomes {
+        total_ops += outcome.report.operations;
+        aggregate_probes.merge_from(&outcome.report.probes);
+        if !outcome.report.passed {
+            failures.push(outcome.report);
+        } else if outcome.report.scenario == ScenarioKind::PoolExpansionGates {
+            expansion_gate_reports.push(format_expansion_gate_report(outcome, include_model_trace));
+        }
+    }
+
+    let unhit = if seeds >= 5 {
+        aggregate_probes
+            .unhit_must_hit()
+            .into_iter()
+            .filter(|probe| coverage_applies(&probe.id, scenarios))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    CampaignAggregation {
+        aggregate_probes,
+        failures,
+        expansion_gate_reports,
+        total_ops,
+        unhit,
+    }
+}
+
+fn build_run_json_summary(
+    topology: TopologyKind,
+    scenarios: &[ScenarioKind],
+    range: &RangeInclusive<u64>,
+    seeds: u64,
+    total_runs: usize,
+    agg: &CampaignAggregation,
+) -> serde_json::Value {
+    serde_json::json!({
+        "evidence_kind": "dst_model",
+        "topology": topology.to_string(),
+        "scenarios": scenarios.iter().map(|scenario| scenario.slug()).collect::<Vec<_>>(),
+        "start_seed": range.start(),
+        "end_seed": range.end(),
+        "seeds_per_scenario": seeds,
+        "total_runs": total_runs,
+        "passed_runs": total_runs - agg.failures.len(),
+        "failed_runs": agg.failures.len(),
+        "total_operations": agg.total_ops,
+        "probes": agg.aggregate_probes.snapshot(),
+        "unhit_must_hit_probes": agg.unhit,
+        "expansion_gate_reports": agg.expansion_gate_reports,
+        "failures": agg.failures,
+    })
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
@@ -282,6 +424,7 @@ fn main() -> ExitCode {
             start_seed,
             seeds,
             json,
+            include_model_trace,
         } => {
             let scenarios = match parse_scenarios(&scenario) {
                 Ok(s) => s,
@@ -316,68 +459,33 @@ fn main() -> ExitCode {
                 "seeds": seeds,
             }));
 
-            let reports: Vec<_> = (0..total_runs)
+            let outcomes: Vec<_> = (0..total_runs)
                 .into_par_iter()
                 .map(|index| {
                     let scenario = scenarios[index / seeds_per_scenario];
                     let seed = range.start() + (index % seeds_per_scenario) as u64;
-                    run_case(scenario, topology, seed, run_scenario)
+                    run_campaign_case(scenario, topology, seed, include_model_trace, run_scenario)
                 })
                 .collect();
 
-            let aggregate_probes = ProbeRegistry::new();
-            let mut failures = Vec::new();
-            let mut model_runs = Vec::new();
-            let mut total_ops = 0u64;
-            for report in reports {
-                total_ops += report.operations;
-                aggregate_probes.merge_from(&report.probes);
-                if !report.passed {
-                    failures.push(report);
-                } else if report.scenario == ScenarioKind::PoolExpansionGates {
-                    model_runs.push(report);
-                }
-            }
-
-            let unhit = if seeds >= 5 {
-                aggregate_probes
-                    .unhit_must_hit()
-                    .into_iter()
-                    .filter(|probe| coverage_applies(&probe.id, &scenarios))
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let agg = aggregate_campaign(outcomes, &scenarios, seeds, include_model_trace);
 
             if json {
-                let summary = serde_json::json!({
-                    "evidence_kind": "dst_model",
-                    "topology": topology.to_string(),
-                    "scenarios": scenarios.iter().map(|scenario| scenario.slug()).collect::<Vec<_>>(),
-                    "start_seed": range.start(),
-                    "end_seed": range.end(),
-                    "seeds_per_scenario": seeds,
-                    "total_runs": total_runs,
-                    "passed_runs": total_runs - failures.len(),
-                    "failed_runs": failures.len(),
-                    "total_operations": total_ops,
-                    "probes": aggregate_probes.snapshot(),
-                    "unhit_must_hit_probes": unhit,
-                    "expansion_gate_reports": model_runs,
-                    "failures": failures,
-                });
+                let summary =
+                    build_run_json_summary(topology, &scenarios, &range, seeds, total_runs, &agg);
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&summary).expect("serialize summary")
                 );
             } else {
                 println!(
-                    "RustFS DST Summary: topology={topology} seeds={range:?} runs={} passed={} failed={} ops={total_ops}",
+                    "RustFS DST Summary: topology={topology} seeds={range:?} runs={} passed={} failed={} ops={}",
                     total_runs,
-                    total_runs - failures.len(),
-                    failures.len(),
+                    total_runs - agg.failures.len(),
+                    agg.failures.len(),
+                    agg.total_ops,
                 );
-                let probes = aggregate_probes.snapshot();
+                let probes = agg.aggregate_probes.snapshot();
                 if !probes.is_empty() {
                     println!(
                         "CodeProbe / Antithesis Coverage ({} properties):",
@@ -390,13 +498,13 @@ fn main() -> ExitCode {
                         );
                     }
                 }
-                for st in &unhit {
+                for st in &agg.unhit {
                     eprintln!(
                         "UNHIT MUST-HIT PROBE: [{:?}] {} had pass_count=0 across {seeds} seeds",
                         st.kind, st.id
                     );
                 }
-                for fail in &failures {
+                for fail in &agg.failures {
                     eprintln!(
                         "FAILURE: scenario={} topology={} seed={} -> repro: rustfs-dst repro --scenario {} --topology {} --seed {}",
                         fail.scenario,
@@ -412,7 +520,7 @@ fn main() -> ExitCode {
                 }
             }
 
-            if failures.is_empty() && unhit.is_empty() {
+            if agg.failures.is_empty() && agg.unhit.is_empty() {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
@@ -486,5 +594,154 @@ mod tests {
         for expected in ScenarioKind::SCANNER {
             assert!(combined.contains(&expected), "missing {expected:?}");
         }
+    }
+
+    fn sample_expansion_report(seed: u64, passed: bool) -> ScenarioReport {
+        let probes = ProbeRegistry::new();
+        probes.reachable("pool_expansion_gates.startup_matrix", serde_json::json!({}));
+        probes.always(
+            "pool_expansion_gates.startup_matrix.success",
+            passed,
+            serde_json::json!({}),
+        );
+        ScenarioReport {
+            scenario: ScenarioKind::PoolExpansionGates,
+            topology: TopologyKind::ThreeByTwo.to_string(),
+            seed,
+            passed,
+            operations: 50,
+            trace_sha256: "a".repeat(64),
+            violations: if passed {
+                Vec::new()
+            } else {
+                vec![InvariantViolation {
+                    invariant: "pool_expansion_gates.startup_matrix.success".to_string(),
+                    key: "scenario".to_string(),
+                    detail: "assertion failed 1 times".to_string(),
+                }]
+            },
+            probes: probes.snapshot(),
+            model_trace: vec![
+                serde_json::json!({
+                    "evidence_kind": "dst_model",
+                    "admission_policy_commit": "7aac2a2c5b7c882e68c1ce017d8256be2feea27f",
+                }),
+                serde_json::json!({
+                    "pool_fingerprint": "reopen",
+                    "pools": [{"id": 0, "sets": [{"set": 0, "network": [{"seq": 1, "method": "put"}]}]}],
+                }),
+            ],
+        }
+    }
+
+    #[test]
+    fn default_json_omits_passing_model_trace_but_preserves_summary_and_failure_traces() {
+        let scenarios = vec![ScenarioKind::PoolExpansionGates];
+        let outcomes = vec![
+            run_campaign_case(
+                ScenarioKind::PoolExpansionGates,
+                TopologyKind::ThreeByTwo,
+                10,
+                false,
+                |_, _, seed| sample_expansion_report(seed, true),
+            ),
+            run_campaign_case(
+                ScenarioKind::PoolExpansionGates,
+                TopologyKind::ThreeByTwo,
+                11,
+                false,
+                |_, _, seed| sample_expansion_report(seed, false),
+            ),
+        ];
+        let agg = aggregate_campaign(outcomes, &scenarios, 2, false);
+        let summary =
+            build_run_json_summary(TopologyKind::ThreeByTwo, &scenarios, &(10..=11), 2, 2, &agg);
+
+        assert_eq!(summary["passed_runs"], 1);
+        assert_eq!(summary["failed_runs"], 1);
+        assert_eq!(
+            summary["probes"]["pool_expansion_gates.startup_matrix"]["pass_count"],
+            2
+        );
+
+        let passing = &summary["expansion_gate_reports"][0];
+        assert_eq!(passing["seed"], 10);
+        assert_eq!(passing["passed"], true);
+        assert_eq!(passing["operations"], 50);
+        assert_eq!(passing["probe_count"], 2);
+        assert_eq!(passing["model_trace_events"], 2);
+        assert_eq!(
+            passing["admission_policy_commit"],
+            "7aac2a2c5b7c882e68c1ce017d8256be2feea27f"
+        );
+        assert!(passing.get("model_trace").is_none());
+        assert!(passing.get("probes").is_none());
+        let decoded: ScenarioReport =
+            serde_json::from_value(passing.clone()).expect("compact report deserializes");
+        assert_eq!(decoded.seed, 10);
+        assert!(decoded.passed);
+        assert!(decoded.model_trace.is_empty());
+
+        let failing = &summary["failures"][0];
+        assert_eq!(failing["seed"], 11);
+        assert_eq!(failing["passed"], false);
+        assert_eq!(
+            failing["model_trace"].as_array().map(Vec::len),
+            Some(2),
+            "failing runs must retain full model_trace"
+        );
+        assert!(failing["probes"].is_object());
+    }
+
+    #[test]
+    fn include_model_trace_flag_retains_full_passing_expansion_report() {
+        let scenarios = vec![ScenarioKind::PoolExpansionGates];
+        let outcomes = vec![run_campaign_case(
+            ScenarioKind::PoolExpansionGates,
+            TopologyKind::ThreeByTwo,
+            2026,
+            true,
+            |_, _, seed| sample_expansion_report(seed, true),
+        )];
+        let agg = aggregate_campaign(outcomes, &scenarios, 1, true);
+        let summary = build_run_json_summary(
+            TopologyKind::ThreeByTwo,
+            &scenarios,
+            &(2026..=2026),
+            1,
+            1,
+            &agg,
+        );
+
+        let passing = &summary["expansion_gate_reports"][0];
+        assert_eq!(passing["seed"], 2026);
+        assert_eq!(passing["model_trace"].as_array().map(Vec::len), Some(2));
+        assert!(passing["probes"].is_object());
+    }
+
+    #[test]
+    fn cli_parses_include_model_trace_flag() {
+        let default_cli =
+            Cli::try_parse_from(["rustfs-dst", "run", "--json"]).expect("parse default run");
+        assert!(matches!(
+            default_cli.command,
+            Command::Run {
+                json: true,
+                include_model_trace: false,
+                ..
+            }
+        ));
+
+        let verbose_cli =
+            Cli::try_parse_from(["rustfs-dst", "run", "--json", "--include-model-trace"])
+                .expect("parse verbose run");
+        assert!(matches!(
+            verbose_cli.command,
+            Command::Run {
+                json: true,
+                include_model_trace: true,
+                ..
+            }
+        ));
     }
 }

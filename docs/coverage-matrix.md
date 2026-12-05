@@ -6,7 +6,7 @@
 
 | Scenario Slug | Verified Invariants & Fault Modes |
 |---|---|
-| `erasure-quorum` | Quorum PUT/GET/DELETE, concurrent `If-None-Match` / `If-Match` / `DeleteObject` races, at most one initial `If-Match` winner with exactly one success after a bounded retry on dual lock contention, stale ETag rejection, single-node degraded quorum, minority partition and sub-quorum rollback, `ListObjectsV2` convergence |
+| `erasure-quorum` | Quorum PUT/GET/DELETE, concurrent `If-None-Match` / `If-Match` / `DeleteObject` races, at most one initial concurrent `If-None-Match` and `If-Match` winner with exactly one success after a single bounded retry on dual lock contention, stale precondition rejection and exact readback, single-node degraded quorum, minority partition and sub-quorum rollback, `ListObjectsV2` convergence |
 | `crash-consistency` | Exhaustive `xl.meta` commit `CrashPoint` windows rotated across seeded drives + `SimDiskIo::crash_and_reboot` un-fsynced page-cache drop ("old-or-new-never-mixed") |
 | `bitrot-heal` | Silent bitrot up to `parity_shards` drives, SHA-256 detection, GF(2^8) RS reconstruction, online healing |
 | `multipart-commit` | Staged parts, both `MultipartBeforeCommitRename` and `MultipartAfterCommitBeforeCleanup` crash windows on seeded drives, all-or-nothing visibility, abort cleanup |
@@ -38,9 +38,9 @@
 | 18 | `capacity-quota` | Capacity Quota | `HARD` & `FIFO` quotas across `PUT`, `CopyObject` (`#7947`), multipart reserve/abort, deletes, and WORM-safe FIFO eviction -> zero over-quota breach or byte leak |
 | 19 | `on-demand-migration` | On-Demand Migration | Lazy pull-through from legacy S3/MinIO, legacy outage, background sync -> local `PutObject` & delete tombstones strictly shadow legacy source (zero resurrection) |
 
-## Scanner-Centric Issue-Driven Chaos Scenarios (7, `--scenario scanner`)
+## Scanner-Centric Issue-Driven Chaos Scenarios (11, `--scenario scanner`)
 
-Mapped to real `rustfs/rustfs` and `rustfs/backlog` scanner, heal, bitrot, MRF, delete-recovery, lifecycle, replication, and pool-fencing failure classes:
+Mapped to real `rustfs/rustfs` and `rustfs/backlog` scanner, heal, bitrot, MRF, delete-recovery, lifecycle, replication, and pool-fencing failure classes, plus the unified 6-duty concurrent scanner engine and virtual I/O isolation suites (`--scenario scanner-concurrent`, `--scenario scanner-perf`):
 
 | # | Scenario Slug | Upstream Issues Covered | Chaos States & Key Invariants |
 |---:|---|---|---|
@@ -51,6 +51,10 @@ Mapped to real `rustfs/rustfs` and `rustfs/backlog` scanner, heal, bitrot, MRF, 
 | S5 | `scanner-delete-recovery-and-enospc` | `#9517`, `#9560`, `#8464`, `#8666`, `#9673`, `#9594`, `#9461`, `#9647`, `#9015`, `backlog#3286` | Mid-delete crash consistency (zero phantom invisible keys or bucket resurrection), outdated generation reconciliation on rejoined drive, ignoring `.rustfs` system dirs, per-key exponential backoff + quarantine for ambiguous legacy residue, `SimCluster::delete_object` succeeding on 100%-full (`ENOSPC`) cluster to reclaim space for follow-up PUTs, sub-quorum stale multipart cleanup |
 | S6 | `scanner-ilm-repl-tier-coupling` | `#8620`, `#8454`, `#8768`, `#9354`, `#9670`, `#8834`, `#8758`, `#9434`, `#8321`, `#7959`, `#8362`, `backlog#2606` | Deleted lifecycle rule stops expiring across restart, `SimDiskIo` expiry batch handling 450 `NotFound` objects with O(1) error retention while capturing real `DiskError::Io`, replication existing-object backfill resume across restart & zero site-repl size inflation, `SimNetwork` HEAD 405 delete-marker propagation vs HTTP 500 retry control, restore copy-back atomicity, `SimDiskIo`-backed tierless no-op & single-leader tier recovery quarantining bitrotted orphans |
 | S7 | `scanner-pacing-memory-and-pool-fence` | `#8456`, `#8961`, `#8121`, `#8477`, `#9469`, `#9488`, `#7967`, `#8667`, `#7968`, `#9196`, `#8564`, `backlog#2932`, `backlog#3296`, `backlog#2147` | Strictly bounded scanner `old_cache` working set, dynamic concurrency recovery after transient `GetObject`, online local drive recovery from transient fault, lock-free periodic status reads, >64 `part.N` paginated probe, crash-persisted monotonic `PauseBacklogProof` rejecting stale epochs, real `QuorumLockClient` contention & retry on `SimCluster` source cleanup, `SimDiskIo` walker excluding internal MRF/usage-progress metadata |
+| S8 | `scanner-all-duties-concurrent` | Unified 6-duty engine (`INV-1..INV-6`, `--scenario scanner-concurrent`) | All 6 `ScannerWorkSource` duties (Usage, SiteRepl, Lifecycle, BucketRepl, Bitrot, Heal/MRF) executing concurrently on real `SimCluster`s + remote cold tier under foreground traffic and faults -> heal-before-propagate, zero resurrection, WORM supremacy, ILM-repl convergence, certified ground-truth usage, 6-source anti-starvation |
+| S9 | `scanner-cross-duty-ordering-chaos` | Unified 6-duty chaos (`INV-1..INV-7`, `--scenario scanner-concurrent`) | Adversarial cross-duty ordering across all 5 scanner `CrashPoint`s (`UsagePublishBeforeRename`, `IlmTierBeforeStubFsync`, `IlmDeleteBeforeRemoteFree`, `HealWriteBeforeMetaFsync`, `ReplBacklogBeforeFsync`), Swizzle-Clog faults, bitrot-before-propagate, and ILM-vs-SiteRepl anti-resurrection |
+| S10 | `scanner-fg-io-isolation-and-budget` | Virtual I/O contention (`INV-8`, `--scenario scanner-perf`) | Deterministic virtual-time A/B/C verification across Rotational (HDD) and Flash media under `SimDiskIoBudget` + `SimPacingController` + foreground-priority drive queues -> P95/P99 SLA bounds, background IOPS/BW budget adherence, 6-source anti-vacuity, and unthrottled counterexample sensitivity (`p99_C > p99_B`) |
+| S11 | `scanner-drive-replacement-and-unrecoverable-bitrot` | Drive rebuild & quarantine (`INV-7`, `--scenario scanner-concurrent`) | Full bare-drive wipe (`SimDiskIo::wipe_drive`) autonomously rebuilt by Data Scanner alongside `> parity_shards` unrecoverable bitrot quarantine (`StoreError::UnrecoverableBitrot`) and `ENOSPC` delete recovery without wedging healthy heal, ILM, replication, or usage accounting |
 
 ## Composite Multi-Pool & Zero-Downtime Hot-Reload Scenarios (4, `--scenario composite` / `--scenario hot-reload`)
 
