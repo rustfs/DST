@@ -3207,6 +3207,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delayed_partial_write_replay_preserves_a_newer_quorum_commit() {
+        for seed in [1, 42, 2026] {
+            let cluster = SimCluster::new(TopologyKind::FourByFour.spec(), seed);
+            cluster.crash_node("n4");
+            let first = cluster
+                .put_object(
+                    "n1",
+                    "bucket",
+                    "key",
+                    b"before-overwrite",
+                    PutConditions::default(),
+                )
+                .await
+                .expect("first degraded PUT reaches quorum");
+            let mut delayed = cluster.drain_mrf_intents();
+            assert_eq!(delayed.len(), 1);
+            assert_eq!(delayed[0].generation, first.generation);
+            assert_eq!(delayed[0].reason, MrfReason::DegradedWrite);
+
+            let second = cluster
+                .put_object(
+                    "n2",
+                    "bucket",
+                    "key",
+                    b"latest-overwrite",
+                    PutConditions::default(),
+                )
+                .await
+                .expect("second coordinator can overwrite while the first repair is delayed");
+            let mut newer = cluster.drain_mrf_intents();
+            assert_eq!(newer.len(), 1);
+            assert_eq!(newer[0].generation, second.generation);
+            assert!(second.generation > first.generation);
+
+            cluster.crash_node("n1");
+            cluster.restart_node("n1");
+            cluster.restart_node("n4");
+            // Force the newer notification to replay before the delayed older one.
+            newer.append(&mut delayed);
+            // Let any pre-crash lock votes expire before replay on the rejoined topology.
+            cluster.clock.advance(std::time::Duration::from_millis(
+                crate::lock::DEFAULT_MAX_LEASE_TTL_MS,
+            ));
+            for intent in newer {
+                cluster
+                    .heal_object_locked("n3", &intent.bucket, &intent.key)
+                    .await
+                    .expect("repair reads the current committed generation");
+                let actual = cluster
+                    .get_object("n4", "bucket", "key")
+                    .await
+                    .expect("returning peer can read");
+                assert_eq!(actual.generation, second.generation);
+                assert_eq!(actual.payload, b"latest-overwrite");
+            }
+            let errors = cluster
+                .verify_cluster_convergence("bucket", &["key".to_owned()])
+                .await;
+            assert!(errors.is_empty(), "seed={seed}: {errors:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn rollback_cleans_uncommitted_meta_when_drive_missed_first_generation() {
         let cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 22);
         // Take n3:data2 offline during gen=1 so it has no xl.meta and no xl.meta.bkp.
