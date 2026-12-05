@@ -27,7 +27,8 @@ use crate::enterprise_data::{
 };
 use crate::gaps::{
     run_conditional_etag_scenario, run_ec0_fail_closed_scenario, run_ec1_heal_scenario,
-    run_format_bootstrap_scenario, run_lock_congestion_scenario, run_suspended_versioning_scenario,
+    run_format_bootstrap_scenario, run_lock_congestion_scenario, run_peer_dns_bootstrap_scenario,
+    run_suspended_versioning_scenario,
 };
 use crate::governance::{
     run_lifecycle_expiration_scenario, run_lifecycle_tag_scenario,
@@ -186,6 +187,8 @@ pub enum ScenarioKind {
     ConditionalEtag,
     /// EC:1 heal of one missing shard (rustfs/rustfs#8953).
     Ec1Heal,
+    /// HTTP/2 policy selection while peer DNS warms, goes stale and recovers (rustfs/rustfs#9811).
+    PeerDnsBootstrap,
 }
 
 impl ScenarioKind {
@@ -282,7 +285,7 @@ impl ScenarioKind {
         ScenarioKind::PoolHotReloadDecommission,
     ];
 
-    pub const GAPS: [ScenarioKind; 7] = [
+    pub const GAPS: [ScenarioKind; 8] = [
         ScenarioKind::Ec0FailClosed,
         ScenarioKind::SuspendedVersioning,
         ScenarioKind::PostObjectSts,
@@ -290,9 +293,10 @@ impl ScenarioKind {
         ScenarioKind::FormatBootstrap,
         ScenarioKind::ConditionalEtag,
         ScenarioKind::Ec1Heal,
+        ScenarioKind::PeerDnsBootstrap,
     ];
 
-    pub const ALL: [ScenarioKind; 49] = [
+    pub const ALL: [ScenarioKind; 50] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -342,6 +346,7 @@ impl ScenarioKind {
         ScenarioKind::FormatBootstrap,
         ScenarioKind::ConditionalEtag,
         ScenarioKind::Ec1Heal,
+        ScenarioKind::PeerDnsBootstrap,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -397,6 +402,7 @@ impl ScenarioKind {
             Self::FormatBootstrap => "format-bootstrap",
             Self::ConditionalEtag => "conditional-etag",
             Self::Ec1Heal => "ec1-heal",
+            Self::PeerDnsBootstrap => "peer-dns-bootstrap",
         }
     }
 
@@ -548,6 +554,9 @@ impl ScenarioKind {
             }
             Self::Ec1Heal => {
                 "[G10] 3-node EC:1 heals one missing data shard and fails closed past parity (intent: rustfs#8953)"
+            }
+            Self::PeerDnsBootstrap => {
+                "HTTP/2 peer eligibility during warmup, expiry, and traffic-independent DNS recovery (intent: rustfs#9811)"
             }
         }
     }
@@ -1085,6 +1094,9 @@ async fn run_scenario_async(
                 &mut trace,
             )
             .await;
+        }
+        ScenarioKind::PeerDnsBootstrap => {
+            ops = run_peer_dns_bootstrap_scenario(seed, &cluster.probes, &mut trace).await;
         }
         ScenarioKind::TurmoilTcpCluster => {}
     }

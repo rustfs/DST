@@ -23,8 +23,8 @@ use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 49);
-    assert_eq!(ScenarioKind::GAPS.len(), 7);
+    assert_eq!(ScenarioKind::ALL.len(), 50);
+    assert_eq!(ScenarioKind::GAPS.len(), 8);
     assert_eq!(ScenarioKind::CORE.len(), 7);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
     assert_eq!(ScenarioKind::SCANNER.len(), 11);
@@ -137,6 +137,31 @@ fn gap_scenarios_pass_on_1x1_1x4_and_3x1() {
                 report.violations
             );
         }
+    }
+}
+
+#[test]
+fn peer_dns_bootstrap_checks_warmup_timeout_expiry_and_quiet_recovery() {
+    let report = run_scenario(
+        ScenarioKind::PeerDnsBootstrap,
+        TopologyKind::ThreeByTwo,
+        9811,
+    );
+    assert!(report.passed, "{:?}", report.violations);
+    for (name, count) in [
+        ("bootstrap_peer", 1),
+        ("bootstrap_timeout", 1),
+        ("before_expiry", 2),
+        ("expired_peer", 2),
+        ("quiet_recovery", 2),
+        ("removed_peer", 2),
+        ("public_client", 2),
+        ("console_peer", 2),
+        ("progress", 2),
+    ] {
+        let probe = &report.probes[&format!("peer_dns.{name}")];
+        assert_eq!(probe.pass_count, count, "{name}");
+        assert_eq!(probe.fail_count, 0, "{name}");
     }
 }
 

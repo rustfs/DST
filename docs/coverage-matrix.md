@@ -1,6 +1,6 @@
 # RustFS DST Coverage Matrix
 
-> All 49 scenarios execute against standalone deterministic behavioral models (`SimECStore`, `QuorumLockClient`, the Turmoil TCP quorum model, and domain simulators in `crates/rustfs-dst-sim`) built over `rustfs-dst-runtime`. Use the live RustFS binary suites for release evidence.
+> All 50 scenarios execute against standalone deterministic behavioral models (`SimECStore`, `QuorumLockClient`, the Turmoil TCP quorum model, and domain simulators in `crates/rustfs-dst-sim`) built over `rustfs-dst-runtime`. Use the live RustFS binary suites for release evidence.
 
 ## Core Storage & Consensus Scenarios (7, `--scenario core`)
 
@@ -73,9 +73,9 @@ Mapped to real `rustfs/rustfs` and `rustfs/backlog` scanner, heal, bitrot, MRF, 
 |---:|---|---|---|
 | C5 | `pool-expansion-gates` | `backlog#3412` | Models RustFS STANDARD parity and documented CLI topology admission, including width 2 and 3, default width 6/EC:3 and compatible mixed widths. Paired cold and file-first hot adapter runs check persisted config, reject a runtime-only update after restart, validate set and shard inventories, exercise node-loss quorum, and resume decommission after a crash in the destination commit window. |
 
-## Gap Scenarios (7, `--scenario gaps`)
+## Gap Scenarios (8, `--scenario gaps`)
 
-These scenarios were added against the non-feature issue gap list. `ec0-fail-closed`, `suspended-versioning`, `lock-congestion`, `conditional-etag`, and `ec1-heal` drive `SimECStore`. `post-object-sts` is the security-layer token model. `format-bootstrap` is a `SimDiskIo` bootstrap state machine. None of them execute upstream `ecstore`.
+These scenarios were added against the non-feature issue gap list. `ec0-fail-closed`, `suspended-versioning`, `lock-congestion`, `conditional-etag`, and `ec1-heal` drive `SimECStore`. `post-object-sts` is the security-layer token model. `format-bootstrap` is a `SimDiskIo` bootstrap state machine. `peer-dns-bootstrap` drives a simulated resolver and listener with `SimClock` and models HTTP/2 transport policy selection without running DNS, Hyper, or RustFS.
 
 | Gap | Scenario | Intended rustfs/rustfs issues | What the simulator asserts |
 |---|---|---|---|
@@ -91,6 +91,7 @@ These scenarios were added against the non-feature issue gap list. `ec0-fail-clo
 | G14 | `bucket-replication` (extended) | `#6826`, `#5442` | Replicated objects carry the target session token. `ReplicateDelete=false` does not write a target delete marker |
 | G15 | `oidc-sts-auth` (extended) | `#7330` | Discovery of only `issuer` + `jwks_uri` allows AssumeRoleWithWebIdentity. An empty document and a wrong `aud` fail |
 | G19 | scanner scenarios (strengthened) | `#8297`, `#8764`, `#8667` | Follower pause is latched by an unplanned outage and cleared by planned restart. Replacement generations are per wave, not per drive. Internal metadata is filtered by path, not a constant |
+| G21 | `peer-dns-bootstrap` | `#9811` | A queued connection sees the first bounded DNS result. A timeout yields the external policy, failed refreshes cannot extend peer eligibility past expiry, and quiet retries admit a newly resolved peer. Removed peers, public clients, and console connections retain the external policy. |
 
 Not implemented here, on purpose:
 
