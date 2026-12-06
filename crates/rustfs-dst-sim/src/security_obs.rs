@@ -717,7 +717,55 @@ pub async fn run_bucket_notification_scenario(
     }
 
     trace.push(format!("notification:delivered={}", wh_ids.len()));
-    ops
+    ops + check_bucket_configuration_clear_recovery(&rng, &probes).await
+}
+
+/// Model an atomic bucket-metadata replacement at the crash boundary before and after commit.
+async fn check_bucket_configuration_clear_recovery(rng: &SimRng, probes: &ProbeRegistry) -> u64 {
+    const METADATA: &str = "bucket/metadata";
+    const STAGED: &str = "bucket/metadata.next";
+    const OBJECT: &str = "bucket/object";
+    let payload = bytes::Bytes::from_static(b"bucket object canary");
+    let mut cases = 0;
+
+    for config in ["notification", "logging"] {
+        for committed in [false, true] {
+            let disk = SimDiskIo::new("bucket-config", rng.fork(config));
+            let before =
+                json!({"incarnation": "fixture", "notification": "notify", "logging": "logs"});
+            let mut replacement = before.clone();
+            replacement.as_object_mut().unwrap().remove(config);
+            let write =
+                |value: &serde_json::Value| bytes::Bytes::from(serde_json::to_vec(value).unwrap());
+
+            disk.write_file(METADATA, write(&before)).await.unwrap();
+            disk.write_file(OBJECT, payload.clone()).await.unwrap();
+            disk.fsync_file(METADATA).await.unwrap();
+            disk.fsync_file(OBJECT).await.unwrap();
+            crate::ecstore::fsync_dir_chain(&disk, "bucket")
+                .await
+                .unwrap();
+
+            disk.write_file(STAGED, write(&replacement)).await.unwrap();
+            disk.fsync_file(STAGED).await.unwrap();
+            disk.rename(STAGED, METADATA).await.unwrap();
+            if committed {
+                disk.fsync_dir("bucket").await.unwrap();
+            }
+            disk.crash_and_reboot();
+
+            let expected = if committed { &replacement } else { &before };
+            let actual = disk.read_file(METADATA).await.unwrap();
+            probes.always(
+                "notification.config_clear_recovery_preserves_other_state",
+                serde_json::from_slice::<serde_json::Value>(&actual).unwrap() == *expected
+                    && disk.read_file(OBJECT).await.unwrap() == payload,
+                json!({"configuration": config, "committed": committed}),
+            );
+            cases += 1;
+        }
+    }
+    cases
 }
 
 // ---------------------------------------------------------------------------
