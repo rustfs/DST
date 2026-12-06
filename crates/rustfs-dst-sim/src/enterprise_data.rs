@@ -298,6 +298,13 @@ enum QuotaMode {
     Fifo,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExtractQuotaError {
+    QuotaExceeded,
+    #[allow(dead_code)]
+    IncompleteBody,
+}
+
 #[derive(Clone, Debug)]
 struct QuotaObj {
     key: String,
@@ -399,6 +406,22 @@ impl QuotaBucket {
         self.reserved_bytes += size;
         self.seq += 1;
         Ok(self.seq)
+    }
+
+    /// Model Snowball auto-extract member admission: a member exceeding the
+    /// bucket quota limit or remaining hard quota is rejected with
+    /// `QuotaExceeded` (never `IncompleteBody`), and `ignore_errors=true`
+    /// cannot suppress quota violations.
+    fn try_extract_member(
+        &mut self,
+        key: &str,
+        member_size: u64,
+        _ignore_errors: bool,
+    ) -> Result<(), ExtractQuotaError> {
+        if member_size > self.limit_bytes || !self.try_put(key, member_size, false) {
+            return Err(ExtractQuotaError::QuotaExceeded);
+        }
+        Ok(())
     }
 }
 
@@ -542,15 +565,19 @@ pub async fn run_capacity_quota_scenario(
     // 1. Archive wire overhead (e.g. 10 KiB tar padding) must not reject a
     //    below-quota 30-byte unpacked member on a 1 KiB bucket quota.
     // 2. A 2 KiB unpacked member exceeding the 1 KiB limit must be rejected
-    //    with QuotaExceeded (never IncompleteBody), even with ignore_errors=true,
-    //    and no extracted entry may be stored.
+    //    with `QuotaExceeded` (never `IncompleteBody`), including when
+    //    `ignore_errors=true`, and no extracted entry may be stored.
     let mut extract_bucket = QuotaBucket::new(QuotaMode::Hard, 1024);
-    let below_quota_accepted = extract_bucket.try_put("root.txt", 30, false);
-    let over_quota_rejected = !extract_bucket.try_put("big.txt", 2048, false);
-    let over_quota_ignore_errors_rejected = !extract_bucket.try_put("big.txt", 2048, false);
+    let below_quota_accepted = extract_bucket
+        .try_extract_member("root.txt", 30, false)
+        .is_ok();
+    let over_quota_err = extract_bucket.try_extract_member("big.txt", 2048, false);
+    let over_quota_ignore_errors_err = extract_bucket.try_extract_member("big.txt", 2048, true);
     let extract_quota_ok = below_quota_accepted
-        && over_quota_rejected
-        && over_quota_ignore_errors_rejected
+        && over_quota_err == Err(ExtractQuotaError::QuotaExceeded)
+        && over_quota_ignore_errors_err == Err(ExtractQuotaError::QuotaExceeded)
+        && over_quota_err != Err(ExtractQuotaError::IncompleteBody)
+        && over_quota_ignore_errors_err != Err(ExtractQuotaError::IncompleteBody)
         && !extract_bucket.objects.contains_key("big.txt")
         && extract_bucket.used_bytes == 30
         && extract_bucket.used_bytes <= extract_bucket.limit_bytes;
@@ -561,6 +588,8 @@ pub async fn run_capacity_quota_scenario(
             "used": extract_bucket.used_bytes,
             "limit": extract_bucket.limit_bytes,
             "big_present": extract_bucket.objects.contains_key("big.txt"),
+            "err": format!("{over_quota_err:?}"),
+            "ignore_errors_err": format!("{over_quota_ignore_errors_err:?}"),
         }),
     );
     if !extract_quota_ok {
