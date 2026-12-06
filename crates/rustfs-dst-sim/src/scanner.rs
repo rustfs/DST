@@ -18,7 +18,7 @@
 //! replication, and pool-fencing issues:
 //!
 //! 1. `scanner-checkpoint-failover` (`#7108`, `#8494`, `#7964`, `#8461`, `#8457`,
-//!    `#8618`, `#8141`, `#8297`, `#8888`, `#9462`, `backlog#3118`, `backlog#3282`)
+//!    `#8618`, `#8141`, `#8297`, `#8888`, `#9462`, `#9934`, `backlog#3118`, `backlog#3282`)
 //! 2. `scanner-usage-census-durability` (`#9520`, `#9471`, `#9664`, `#9672`,
 //!    `#8305`, `#8478`, `#9543`, `#8670`, `#6907`, `#6951`, `#6958`, `#8106`,
 //!    `#8924`, `backlog#3350`)
@@ -61,7 +61,7 @@ fn scanner_skips_internal_metadata(path: &str) -> bool {
 
 // ---------------------------------------------------------------------------
 // 1. Scanner Checkpoint Failover & SATB Convergence
-//    (#7108, #8494, #7964, #8461, #8457, #8618, #8141, #8297, #8888, #3118)
+//    (#7108, #8494, #7964, #8461, #8457, #8618, #8141, #8297, #8888, #9934, #3118)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +136,320 @@ struct ScannerHeartbeatHandler;
 impl RpcHandler for ScannerHeartbeatHandler {
     async fn handle(&self, _from: &str, _req: RpcFrame) -> Result<RpcFrame, NetError> {
         Ok(RpcFrame::new("scanner.heartbeat.ok", b"ok".as_slice()))
+    }
+}
+
+/// Reason a local scanner worker requests a non-fatal bucket retry (`#9934`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BucketRetryReason {
+    PreconditionFailed,
+    UnconfirmedPrimaryRevision,
+}
+
+/// Outcome returned by a local scanner worker when processing a bucket work item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalWorkerOutcome {
+    Certified,
+    RetryBucket(BucketRetryReason),
+    HardFailed,
+}
+
+/// Persisted checkpoint record with a monotonic CAS revision number.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CasCheckpointRecord {
+    revision: u64,
+    checkpoint: ScannerCheckpoint,
+}
+
+/// Failure classification returned by `persist_checkpoint_cas`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CheckpointCasError {
+    PreconditionFailed { expected_rev: u64, actual_rev: u64 },
+    Io(String),
+}
+
+/// Tracks bucket failure debt separately from bounded transient CAS retries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct BucketFailures {
+    hard: BTreeSet<String>,
+    transient_retries: BTreeMap<String, u32>,
+}
+
+/// RAII bucket lock guard ensuring the bucket lock is always released on return
+/// (including `RetryBucket` early returns).
+struct BucketLockGuard {
+    bucket: String,
+    active_locks: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl Drop for BucketLockGuard {
+    fn drop(&mut self) {
+        self.active_locks
+            .lock()
+            .expect("active locks mutex")
+            .remove(&self.bucket);
+    }
+}
+
+/// Deterministic checkpoint store backed by `SimDiskIo` supporting CAS precondition
+/// checks and simulated unconfirmed primary revisions (`Ok(None)`).
+struct ScannerCheckpointCasStore {
+    disk: SimDiskIo,
+    pending_unconfirmed: Mutex<BTreeMap<String, u32>>,
+    always_conflict: Mutex<BTreeSet<String>>,
+    always_unconfirmed: Mutex<BTreeSet<String>>,
+}
+
+impl ScannerCheckpointCasStore {
+    fn new(disk: SimDiskIo) -> Self {
+        Self {
+            disk,
+            pending_unconfirmed: Mutex::new(BTreeMap::new()),
+            always_conflict: Mutex::new(BTreeSet::new()),
+            always_unconfirmed: Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    fn ckpt_path(bucket: &str) -> String {
+        format!(".rustfs.sys/scanner/buckets/{bucket}/checkpoint.json")
+    }
+
+    fn inject_unconfirmed_primary(&self, bucket: &str, count: u32) {
+        self.pending_unconfirmed
+            .lock()
+            .expect("pending_unconfirmed mutex")
+            .insert(bucket.to_string(), count);
+    }
+
+    fn set_always_conflict(&self, bucket: &str, enabled: bool) {
+        let mut set = self.always_conflict.lock().expect("always_conflict mutex");
+        if enabled {
+            set.insert(bucket.to_string());
+        } else {
+            set.remove(bucket);
+        }
+    }
+
+    #[cfg(test)]
+    fn set_always_unconfirmed(&self, bucket: &str, enabled: bool) {
+        let mut set = self
+            .always_unconfirmed
+            .lock()
+            .expect("always_unconfirmed mutex");
+        if enabled {
+            set.insert(bucket.to_string());
+        } else {
+            set.remove(bucket);
+        }
+    }
+
+    async fn read_revision(&self, bucket: &str) -> Option<u64> {
+        let path = Self::ckpt_path(bucket);
+        let bytes = self.disk.read_file(&path).await.ok()?;
+        let rec: CasCheckpointRecord = serde_json::from_slice(&bytes).ok()?;
+        Some(rec.revision)
+    }
+
+    async fn bump_concurrent_revision(&self, bucket: &str, checkpoint: ScannerCheckpoint) -> u64 {
+        let current = self.read_revision(bucket).await.unwrap_or(0);
+        let next_rev = current + 1;
+        let path = Self::ckpt_path(bucket);
+        let rec = CasCheckpointRecord {
+            revision: next_rev,
+            checkpoint,
+        };
+        let bytes = Bytes::from(serde_json::to_vec(&rec).expect("serialize cas checkpoint"));
+        self.disk
+            .write_file(&path, bytes)
+            .await
+            .expect("write concurrent checkpoint");
+        self.disk
+            .fsync_file(&path)
+            .await
+            .expect("fsync concurrent checkpoint");
+        fsync_dir_chain(&self.disk, &format!(".rustfs.sys/scanner/buckets/{bucket}"))
+            .await
+            .expect("fsync dir chain");
+        next_rev
+    }
+
+    /// Persist checkpoint with CAS revision check.
+    ///
+    /// Returns:
+    /// - `Ok(Some(new_rev))` when primary revision confirmation succeeds.
+    /// - `Ok(None)` when the write was not confirmed on primary (`#9934`).
+    /// - `Err(CheckpointCasError::PreconditionFailed)` on CAS revision mismatch.
+    async fn persist_checkpoint_cas(
+        &self,
+        bucket: &str,
+        expected_rev: u64,
+        checkpoint: ScannerCheckpoint,
+    ) -> Result<Option<u64>, CheckpointCasError> {
+        let path = Self::ckpt_path(bucket);
+        let actual_rev = self.read_revision(bucket).await.unwrap_or(0);
+        let force_conflict = self
+            .always_conflict
+            .lock()
+            .expect("always_conflict mutex")
+            .contains(bucket);
+        if force_conflict || actual_rev != expected_rev {
+            return Err(CheckpointCasError::PreconditionFailed {
+                expected_rev,
+                actual_rev: if force_conflict && actual_rev == expected_rev {
+                    expected_rev + 1
+                } else {
+                    actual_rev
+                },
+            });
+        }
+
+        let always_unconf = self
+            .always_unconfirmed
+            .lock()
+            .expect("always_unconfirmed mutex")
+            .contains(bucket);
+        let consume_unconfirmed = {
+            let mut pending = self
+                .pending_unconfirmed
+                .lock()
+                .expect("pending_unconfirmed mutex");
+            match pending.get_mut(bucket) {
+                Some(rem) if *rem > 0 => {
+                    *rem -= 1;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if always_unconf || consume_unconfirmed {
+            return Ok(None);
+        }
+
+        let new_rev = expected_rev + 1;
+        let rec = CasCheckpointRecord {
+            revision: new_rev,
+            checkpoint,
+        };
+        let bytes = Bytes::from(serde_json::to_vec(&rec).expect("serialize cas checkpoint"));
+        self.disk
+            .write_file(&path, bytes)
+            .await
+            .map_err(|e| CheckpointCasError::Io(e.to_string()))?;
+        self.disk
+            .fsync_file(&path)
+            .await
+            .map_err(|e| CheckpointCasError::Io(e.to_string()))?;
+        fsync_dir_chain(&self.disk, &format!(".rustfs.sys/scanner/buckets/{bucket}"))
+            .await
+            .map_err(|e| CheckpointCasError::Io(e.to_string()))?;
+        Ok(Some(new_rev))
+    }
+}
+
+/// Local worker scheduler modeling `#9934` (`RetryBucket` on CAS conflicts /
+/// unconfirmed primary revision, lock-guard release, bounded `requeue_bucket_work`
+/// without inserting into `bucket_failures.hard`, and bounded retry cap).
+struct LocalWorkerCasCoordinator {
+    active_locks: Arc<Mutex<BTreeSet<String>>>,
+    queue: VecDeque<String>,
+    expected_revs: BTreeMap<String, u64>,
+    bucket_failures: BucketFailures,
+    certified_buckets: BTreeSet<String>,
+    retry_cap_exhausted: BTreeSet<String>,
+    max_bucket_retries: u32,
+}
+
+impl LocalWorkerCasCoordinator {
+    fn new(max_bucket_retries: u32) -> Self {
+        Self {
+            active_locks: Arc::new(Mutex::new(BTreeSet::new())),
+            queue: VecDeque::new(),
+            expected_revs: BTreeMap::new(),
+            bucket_failures: BucketFailures::default(),
+            certified_buckets: BTreeSet::new(),
+            retry_cap_exhausted: BTreeSet::new(),
+            max_bucket_retries,
+        }
+    }
+
+    fn enqueue_bucket(&mut self, bucket: &str, expected_rev: u64) {
+        self.expected_revs.insert(bucket.to_string(), expected_rev);
+        self.queue.push_back(bucket.to_string());
+    }
+
+    fn is_bucket_locked(&self, bucket: &str) -> bool {
+        self.active_locks
+            .lock()
+            .expect("active locks mutex")
+            .contains(bucket)
+    }
+
+    fn acquire_guard(&self, bucket: &str) -> BucketLockGuard {
+        let inserted = self
+            .active_locks
+            .lock()
+            .expect("active locks mutex")
+            .insert(bucket.to_string());
+        assert!(inserted, "double lock acquisition on bucket {bucket}");
+        BucketLockGuard {
+            bucket: bucket.to_string(),
+            active_locks: Arc::clone(&self.active_locks),
+        }
+    }
+
+    /// Requeue transient bucket work up to `max_bucket_retries` without
+    /// inserting the bucket into `bucket_failures.hard`.
+    fn requeue_bucket_work(&mut self, bucket: &str) -> bool {
+        let retries = self
+            .bucket_failures
+            .transient_retries
+            .entry(bucket.to_string())
+            .or_insert(0);
+        if *retries >= self.max_bucket_retries {
+            self.retry_cap_exhausted.insert(bucket.to_string());
+            return false;
+        }
+        *retries += 1;
+        self.queue.push_back(bucket.to_string());
+        true
+    }
+
+    async fn process_bucket_once(
+        &mut self,
+        store: &ScannerCheckpointCasStore,
+        bucket: &str,
+        checkpoint: ScannerCheckpoint,
+    ) -> LocalWorkerOutcome {
+        let _guard = self.acquire_guard(bucket);
+        let expected_rev = self.expected_revs.get(bucket).copied().unwrap_or(0);
+        match store
+            .persist_checkpoint_cas(bucket, expected_rev, checkpoint)
+            .await
+        {
+            Ok(Some(new_rev)) => {
+                self.expected_revs.insert(bucket.to_string(), new_rev);
+                self.certified_buckets.insert(bucket.to_string());
+                LocalWorkerOutcome::Certified
+            }
+            Ok(None) => {
+                // Unconfirmed primary revision: guard drops on return, caller
+                // refreshes revision and requeues without marking hard failure.
+                if let Some(actual) = store.read_revision(bucket).await {
+                    self.expected_revs.insert(bucket.to_string(), actual);
+                }
+                LocalWorkerOutcome::RetryBucket(BucketRetryReason::UnconfirmedPrimaryRevision)
+            }
+            Err(CheckpointCasError::PreconditionFailed { actual_rev, .. }) => {
+                // CAS conflict: refresh expected revision for next bounded retry
+                // and drop lock guard before returning RetryBucket.
+                self.expected_revs.insert(bucket.to_string(), actual_rev);
+                LocalWorkerOutcome::RetryBucket(BucketRetryReason::PreconditionFailed)
+            }
+            Err(CheckpointCasError::Io(_)) => {
+                self.bucket_failures.hard.insert(bucket.to_string());
+                LocalWorkerOutcome::HardFailed
+            }
+        }
     }
 }
 
@@ -424,8 +738,109 @@ pub async fn run_scanner_checkpoint_failover_scenario(
         && restarted.recovered_probes == 1;
     cycle_id += 1;
     let next_cycle_can_start = yielded_on_max_dirs && final_outcome == CycleOutcome::Completed;
+
+    // 7. Local worker RetryBucket CAS conflict & unconfirmed primary revision (#9934):
+    //    PreconditionFailed CAS conflict and Ok(None) primary confirmation must release
+    //    the bucket lock guard, call bounded `requeue_bucket_work` without inserting into
+    //    `bucket_failures.hard`, converge to Certified once contention clears, and cap
+    //    retries cleanly when conflicts persist indefinitely.
+    let cas_store = ScannerCheckpointCasStore::new(shared_store.clone());
+    let mut cas_coord = LocalWorkerCasCoordinator::new(3);
+    let base_ckpt = ScannerCheckpoint {
+        cycle_id,
+        fence_epoch,
+        bucket: "hot-ingest-cas".to_string(),
+        cursor_index: checkpoint.cursor_index,
+        scanned_objects: checkpoint.scanned_objects,
+        failed_objects: Vec::new(),
+        satb_snapshot_cutoff: checkpoint.satb_snapshot_cutoff,
+    };
+
+    // (a) Concurrent revision bump induces PreconditionFailed -> RetryBucket -> requeue -> Certified.
+    cas_coord.enqueue_bucket("hot-ingest-cas", 0);
+    let _bumped_rev = cas_store
+        .bump_concurrent_revision("hot-ingest-cas", base_ckpt.clone())
+        .await;
+    let first_b = cas_coord.queue.pop_front().expect("cas bucket queued");
+    let outcome_cas_conflict = cas_coord
+        .process_bucket_once(&cas_store, &first_b, base_ckpt.clone())
+        .await;
+    let lock_released_after_cas = !cas_coord.is_bucket_locked(&first_b);
+    let requeued_cas = matches!(
+        outcome_cas_conflict,
+        LocalWorkerOutcome::RetryBucket(BucketRetryReason::PreconditionFailed)
+    ) && cas_coord.requeue_bucket_work(&first_b);
+    let second_b = cas_coord.queue.pop_front().expect("cas bucket requeued");
+    let outcome_cas_converged = cas_coord
+        .process_bucket_once(&cas_store, &second_b, base_ckpt.clone())
+        .await;
+    ops += 2;
+
+    // (b) Unconfirmed primary revision (Ok(None)) -> RetryBucket -> requeue -> Certified.
+    let mut unconf_ckpt = base_ckpt.clone();
+    unconf_ckpt.bucket = "hot-ingest-unconfirmed".to_string();
+    cas_store.inject_unconfirmed_primary("hot-ingest-unconfirmed", 1);
+    cas_coord.enqueue_bucket("hot-ingest-unconfirmed", 0);
+    let ub1 = cas_coord
+        .queue
+        .pop_front()
+        .expect("unconfirmed bucket queued");
+    let outcome_unconf = cas_coord
+        .process_bucket_once(&cas_store, &ub1, unconf_ckpt.clone())
+        .await;
+    let lock_released_after_unconf = !cas_coord.is_bucket_locked(&ub1);
+    let requeued_unconf = matches!(
+        outcome_unconf,
+        LocalWorkerOutcome::RetryBucket(BucketRetryReason::UnconfirmedPrimaryRevision)
+    ) && cas_coord.requeue_bucket_work(&ub1);
+    let ub2 = cas_coord
+        .queue
+        .pop_front()
+        .expect("unconfirmed bucket requeued");
+    let outcome_unconf_converged = cas_coord
+        .process_bucket_once(&cas_store, &ub2, unconf_ckpt)
+        .await;
+    ops += 2;
+
+    // (c) Persistent CAS conflict hits bounded retry cap cleanly without hard failure.
+    let mut capped_ckpt = base_ckpt.clone();
+    capped_ckpt.bucket = "hot-ingest-capped".to_string();
+    cas_store.set_always_conflict("hot-ingest-capped", true);
+    cas_coord.enqueue_bucket("hot-ingest-capped", 0);
+    let mut capped_attempts = 0u32;
+    while let Some(b) = cas_coord.queue.pop_front() {
+        capped_attempts += 1;
+        let out = cas_coord
+            .process_bucket_once(&cas_store, &b, capped_ckpt.clone())
+            .await;
+        assert!(!cas_coord.is_bucket_locked(&b));
+        if matches!(out, LocalWorkerOutcome::RetryBucket(_)) {
+            let _ = cas_coord.requeue_bucket_work(&b);
+        }
+        ops += 1;
+    }
+
+    let retry_bucket_cas_ok = outcome_cas_conflict
+        == LocalWorkerOutcome::RetryBucket(BucketRetryReason::PreconditionFailed)
+        && outcome_cas_converged == LocalWorkerOutcome::Certified
+        && requeued_cas
+        && lock_released_after_cas
+        && outcome_unconf
+            == LocalWorkerOutcome::RetryBucket(BucketRetryReason::UnconfirmedPrimaryRevision)
+        && outcome_unconf_converged == LocalWorkerOutcome::Certified
+        && requeued_unconf
+        && lock_released_after_unconf
+        && cas_coord.certified_buckets.contains("hot-ingest-cas")
+        && cas_coord
+            .certified_buckets
+            .contains("hot-ingest-unconfirmed")
+        && !cas_coord.certified_buckets.contains("hot-ingest-capped")
+        && cas_coord.bucket_failures.hard.is_empty()
+        && cas_coord.retry_cap_exhausted.contains("hot-ingest-capped")
+        && capped_attempts == 4;
+
     trace.push(format!(
-        "cycle_done:id={cycle_id}:scanned={}:dirty_next={next_cycle_dirty_objects}:lc_updates={lifecycle_config_updates}:retries={}",
+        "cycle_done:id={cycle_id}:scanned={}:dirty_next={next_cycle_dirty_objects}:lc_updates={lifecycle_config_updates}:retries={}:cas_retry_ok={retry_bucket_cas_ok}",
         checkpoint.scanned_objects, follower.retry_attempts
     ));
 
@@ -462,12 +877,17 @@ pub async fn run_scanner_checkpoint_failover_scenario(
         next_cycle_can_start,
         json!({"yielded_on_max_dirs": yielded_on_max_dirs, "passes": passes}),
     );
+    probes.always(
+        "invariant.scanner_retry_bucket_cas_converges_and_caps",
+        retry_bucket_cas_ok,
+        json!({"capped_attempts": capped_attempts, "hard_failures": cas_coord.bucket_failures.hard.len()}),
+    );
 
-    if !converged {
+    if !converged || !retry_bucket_cas_ok {
         oracle.record_violation(
             "scanner_satb_convergence",
             "hot-ingest",
-            format!("scanner did not converge under continuous writes: {final_outcome:?}"),
+            format!("scanner did not converge under continuous writes or CAS retry: {final_outcome:?}, cas_ok={retry_bucket_cas_ok}"),
         );
     }
     ops
@@ -2610,4 +3030,148 @@ pub async fn run_scanner_pacing_memory_pool_fence_scenario(
         );
     }
     ops
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_checkpoint(bucket: &str, cursor: usize) -> ScannerCheckpoint {
+        ScannerCheckpoint {
+            cycle_id: 1,
+            fence_epoch: 1,
+            bucket: bucket.to_string(),
+            cursor_index: cursor,
+            scanned_objects: cursor,
+            failed_objects: Vec::new(),
+            satb_snapshot_cutoff: 16,
+        }
+    }
+
+    #[tokio::test]
+    async fn local_worker_retry_bucket_on_cas_conflict_and_unconfirmed_primary_converges() {
+        let rng = SimRng::from_seed(9934);
+        let disk = SimDiskIo::new("cas-ckpt-disk", rng);
+        let store = ScannerCheckpointCasStore::new(disk);
+        let mut coord = LocalWorkerCasCoordinator::new(3);
+
+        // 1. PreconditionFailed CAS conflict: concurrent leader advanced revision from 0 -> 1.
+        let b_cas = "bucket-cas";
+        let ckpt_cas = sample_checkpoint(b_cas, 8);
+        let bumped = store
+            .bump_concurrent_revision(b_cas, ckpt_cas.clone())
+            .await;
+        assert_eq!(bumped, 1);
+        coord.enqueue_bucket(b_cas, 0);
+
+        let item = coord.queue.pop_front().expect("queued");
+        let out1 = coord
+            .process_bucket_once(&store, &item, ckpt_cas.clone())
+            .await;
+        assert_eq!(
+            out1,
+            LocalWorkerOutcome::RetryBucket(BucketRetryReason::PreconditionFailed)
+        );
+        assert!(
+            !coord.is_bucket_locked(b_cas),
+            "lock guard must be released on RetryBucket(PreconditionFailed)"
+        );
+        assert!(coord.requeue_bucket_work(b_cas));
+        assert!(
+            !coord.bucket_failures.hard.contains(b_cas),
+            "RetryBucket must not insert into bucket_failures.hard"
+        );
+        assert_eq!(coord.bucket_failures.transient_retries.get(b_cas), Some(&1));
+
+        // Contention clears -> retry with refreshed revision succeeds and certifies bucket.
+        let retry_item = coord.queue.pop_front().expect("requeued");
+        let out2 = coord
+            .process_bucket_once(&store, &retry_item, ckpt_cas)
+            .await;
+        assert_eq!(out2, LocalWorkerOutcome::Certified);
+        assert!(!coord.is_bucket_locked(b_cas));
+        assert!(coord.certified_buckets.contains(b_cas));
+        assert!(coord.bucket_failures.hard.is_empty());
+
+        // 2. Unconfirmed primary revision (Ok(None)): releases lock, requeues, and converges.
+        let b_unconf = "bucket-unconfirmed";
+        let ckpt_unconf = sample_checkpoint(b_unconf, 12);
+        store.inject_unconfirmed_primary(b_unconf, 2);
+        coord.enqueue_bucket(b_unconf, 0);
+
+        for attempt in 1..=2u32 {
+            let next = coord.queue.pop_front().expect("queued");
+            let out = coord
+                .process_bucket_once(&store, &next, ckpt_unconf.clone())
+                .await;
+            assert_eq!(
+                out,
+                LocalWorkerOutcome::RetryBucket(BucketRetryReason::UnconfirmedPrimaryRevision)
+            );
+            assert!(
+                !coord.is_bucket_locked(b_unconf),
+                "lock guard must be released on RetryBucket(UnconfirmedPrimaryRevision)"
+            );
+            assert!(coord.requeue_bucket_work(b_unconf));
+            assert!(!coord.bucket_failures.hard.contains(b_unconf));
+            assert_eq!(
+                coord.bucket_failures.transient_retries.get(b_unconf),
+                Some(&attempt)
+            );
+        }
+
+        let final_item = coord.queue.pop_front().expect("requeued after Ok(None)");
+        let out_final = coord
+            .process_bucket_once(&store, &final_item, ckpt_unconf)
+            .await;
+        assert_eq!(out_final, LocalWorkerOutcome::Certified);
+        assert!(!coord.is_bucket_locked(b_unconf));
+        assert!(coord.certified_buckets.contains(b_unconf));
+        assert!(coord.bucket_failures.hard.is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_worker_indefinite_cas_and_unconfirmed_conflicts_hit_bounded_retry_cap() {
+        let rng = SimRng::from_seed(19934);
+        let disk = SimDiskIo::new("cas-cap-disk", rng);
+        let store = ScannerCheckpointCasStore::new(disk);
+        let max_retries = 3u32;
+        let mut coord = LocalWorkerCasCoordinator::new(max_retries);
+
+        store.set_always_conflict("always-cas-conflict", true);
+        store.set_always_unconfirmed("always-unconfirmed", true);
+        coord.enqueue_bucket("always-cas-conflict", 0);
+        coord.enqueue_bucket("always-unconfirmed", 0);
+
+        let mut attempts_by_bucket: BTreeMap<String, u32> = BTreeMap::new();
+        while let Some(bucket) = coord.queue.pop_front() {
+            *attempts_by_bucket.entry(bucket.clone()).or_insert(0) += 1;
+            let ckpt = sample_checkpoint(&bucket, 4);
+            let out = coord.process_bucket_once(&store, &bucket, ckpt).await;
+            assert!(
+                !coord.is_bucket_locked(&bucket),
+                "lock guard must be released on every conflict attempt"
+            );
+            assert!(matches!(out, LocalWorkerOutcome::RetryBucket(_)));
+            let requeued = coord.requeue_bucket_work(&bucket);
+            if *attempts_by_bucket.get(&bucket).unwrap() <= max_retries {
+                assert!(requeued, "expected requeue within bounded cap for {bucket}");
+            } else {
+                assert!(
+                    !requeued,
+                    "requeue_bucket_work must enforce bounded cap for {bucket}"
+                );
+            }
+        }
+
+        assert_eq!(attempts_by_bucket["always-cas-conflict"], max_retries + 1);
+        assert_eq!(attempts_by_bucket["always-unconfirmed"], max_retries + 1);
+        assert!(coord.retry_cap_exhausted.contains("always-cas-conflict"));
+        assert!(coord.retry_cap_exhausted.contains("always-unconfirmed"));
+        assert!(coord.certified_buckets.is_empty());
+        assert!(
+            coord.bucket_failures.hard.is_empty(),
+            "bounded RetryBucket exhaustion must not insert into bucket_failures.hard"
+        );
+    }
 }
