@@ -193,9 +193,9 @@ pub enum ScenarioKind {
     Ec1Heal,
     /// HTTP/2 policy selection while peer DNS warms, goes stale and recovers (rustfs/rustfs#9811).
     PeerDnsBootstrap,
-    /// Failed overwrite abort-receipt recovery, incarnation/mixed-version fencing, EC:2 2+2 slowtail, and versioned tags across restart (rustfs/rustfs#9892).
+    /// Failed overwrite abort-receipt recovery, incarnation/mixed-version fencing, EC:2 2+2 slowtail, versioned tags across restart, R < W sub-write-quorum recovery, and degraded-set heal delete-recovery quorum gating (rustfs/rustfs#9892, #9991).
     OverwriteRecoveryFencing,
-    /// Windowed bulk-delete locks, path independence, alias/hot-key coalescing, per-row preconditions, degraded WORM AccessDenied, shared per-set I/O budgets, and S3C-1307 inventory (rustfs/rustfs#9707, #9893, #9892).
+    /// Windowed bulk-delete locks, healthy multi-pool marker windowing, proportional window sizing, parallel suspended null-version lock checks, batched prepared-delete RPCs with legacy fallback, path independence, coalescing, per-row preconditions, degraded WORM AccessDenied, shared per-set I/O budgets, and S3C-1307 inventory (rustfs/rustfs#9707, #9893, #9892, #9991).
     BulkDeleteWindowedIoAndCoalescing,
 }
 
@@ -579,10 +579,10 @@ impl ScenarioKind {
                 "HTTP/2 peer eligibility during warmup, expiry, and traffic-independent DNS recovery (intent: rustfs#9811)"
             }
             Self::OverwriteRecoveryFencing => {
-                "[#9892] Failed overwrite abort-receipt recovery, clock-skew & sub-WQ guards, mixed-version/incarnation fencing, mid-rollback cache invalidation, EC:2 2+2 slowtail, and versioned tags across restart"
+                "[#9892/#9991] Failed overwrite abort-receipt recovery, R < W sub-WQ overwrite recovery & P6b 2-vs-2 split, degraded-set delete-recovery quorum gating, clock-skew & incarnation fencing, mid-rollback cache invalidation, EC:2 2+2 slowtail, and versioned tags across restart"
             }
             Self::BulkDeleteWindowedIoAndCoalescing => {
-                "[#9707/#9893/#9892] Windowed bulk-delete early lock release, path independence, hot-key/alias coalescing & dedup cache invalidation, per-row preconditions, degraded WORM AccessDenied, shared 16/32 I/O budget, and S3C-1307 inventory"
+                "[#9707/#9893/#9892/#9991] Windowed bulk-delete locks, healthy multi-pool marker windowing, proportional 32..96 window sizing, parallel suspended null-version lock checks, batched prepared-delete RPCs with legacy fallback, path independence, coalescing, degraded WORM AccessDenied, 16/32 I/O budget, and S3C-1307 inventory"
             }
         }
     }
