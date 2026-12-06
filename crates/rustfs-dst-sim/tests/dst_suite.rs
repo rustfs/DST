@@ -23,8 +23,8 @@ use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 53);
-    assert_eq!(ScenarioKind::GAPS.len(), 11);
+    assert_eq!(ScenarioKind::ALL.len(), 54);
+    assert_eq!(ScenarioKind::GAPS.len(), 12);
     assert_eq!(ScenarioKind::CORE.len(), 7);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
     assert_eq!(ScenarioKind::SCANNER.len(), 11);
@@ -570,5 +570,48 @@ fn bucket_replication_cancelled_delete_admission_probe_passes() {
             .expect("missing cancelled delete admission probe");
         assert_eq!(probe.pass_count, 1);
         assert_eq!(probe.fail_count, 0);
+    }
+}
+
+#[test]
+fn fleet_capability_protocol_pr9973_probes_are_deterministic() {
+    let required = [
+        "fleet_cap.schema_v1_fail_closed_decode",
+        "fleet_cap.simdiskio_crash_atomic_persistence",
+        "fleet_cap.cas_rejects_missing_historical_watermark",
+        "fleet_cap.cas_rejects_deleted_truncated_rewritten_or_inconsistent_history",
+        "fleet_cap.a4_transport_strictness_reversible_without_watermark_change",
+        "fleet_cap.runtime_monotonic_concurrent_reloads",
+        "fleet_cap.rpc_supported_on_valid_bound_proof",
+        "fleet_cap.rpc_unsupported_on_10x_omitted_headers_zero_failure",
+        "fleet_cap.rpc_rejected_on_tampered_wrong_topo_partial_no_evict",
+        "fleet_cap.rpc_cutover_invalidates_and_discards_inflight_and_reordered",
+    ];
+    for topo in [
+        TopologyKind::OneByOne,
+        TopologyKind::ThreeByTwo,
+        TopologyKind::FourByFour,
+    ] {
+        for seed in [1u64, 2, 9973] {
+            let first = run_scenario(ScenarioKind::FleetCapabilityProtocol, topo, seed);
+            let second = run_scenario(ScenarioKind::FleetCapabilityProtocol, topo, seed);
+            assert!(
+                first.passed,
+                "FleetCapabilityProtocol failed on {topo} seed={seed}: {:?}",
+                first.violations
+            );
+            assert_eq!(
+                first, second,
+                "non-determinism in FleetCapabilityProtocol ({topo} seed={seed})"
+            );
+            for probe_id in required {
+                let stats = first
+                    .probes
+                    .get(probe_id)
+                    .unwrap_or_else(|| panic!("missing probe {probe_id}"));
+                assert!(stats.pass_count > 0, "{probe_id} was not hit");
+                assert_eq!(stats.fail_count, 0, "{probe_id} had failures");
+            }
+        }
     }
 }
