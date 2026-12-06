@@ -369,6 +369,56 @@ fn peer_dns_bootstrap_checks_warmup_timeout_expiry_and_quiet_recovery() {
     }
 }
 
+#[tokio::test]
+async fn rolling_restart_preserves_reads_after_peer_readmission() {
+    use rustfs_dst_sim::ecstore::{PutConditions, SimCluster, StoreError};
+
+    let topology = TopologyKind::ThreeByOne.spec();
+    let cluster = SimCluster::new(topology, 3467);
+    let bucket = "restart";
+    let key = "acknowledged-object";
+    let payload = b"acknowledged before restart";
+    cluster
+        .put_object("n1", bucket, key, payload, PutConditions::default())
+        .await
+        .expect("seed the erasure set before restarting members");
+
+    cluster.crash_node("n1");
+    // Model a survivor still dialing the previous address after n1 starts again.
+    cluster.network.partition_one_way("n3", "n1");
+    cluster.restart_node("n1");
+    assert!(!cluster.network.is_node_down("n1"));
+    assert_eq!(
+        cluster.get_object("n1", bucket, key).await.unwrap().payload,
+        payload,
+        "the restarted member can already read using n2"
+    );
+    assert_eq!(
+        cluster.get_object("n3", bucket, key).await.unwrap().payload,
+        payload,
+        "n2 still carries reads for the survivor that has not re-admitted n1"
+    );
+
+    // A rollout advancing on liveness or local read quorum stops n2 too soon.
+    cluster.crash_node("n2");
+    assert!(matches!(
+        cluster.get_object("n3", bucket, key).await,
+        Err(StoreError::ReadQuorumNotMet {
+            healthy: 1,
+            required: 2,
+        })
+    ));
+    cluster.restart_node("n2");
+
+    cluster.network.heal_all();
+    cluster.crash_node("n2");
+    assert_eq!(
+        cluster.get_object("n3", bucket, key).await.unwrap().payload,
+        payload,
+        "the same next restart preserves the acknowledged bytes after peer readmission"
+    );
+}
+
 #[test]
 fn turmoil_tcp_scenario_follows_topology_node_count() {
     let four = run_scenario(ScenarioKind::TurmoilTcpCluster, TopologyKind::FourByFour, 7);
