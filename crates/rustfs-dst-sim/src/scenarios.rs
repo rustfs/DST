@@ -478,7 +478,7 @@ impl ScenarioKind {
                 "[#12] OIDC/STS JWT validation, JWKS rotation, IdP outage caching, clock skew, and subject revocation"
             }
             Self::BucketNotification => {
-                "[#13] Multi-target bucket notification fan-out, filters, crash-durable spill queue, and non-blocking S3 writes"
+                "[#13] Multi-target notification fan-out, filters, durable spill queue, data-path isolation, and configuration clear recovery"
             }
             Self::AuditLogging => {
                 "[#14] Hash-chained crash-durable audit trail with zero missing entries and strict credential redaction"
