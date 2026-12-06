@@ -29,7 +29,7 @@ use crate::enterprise_data::{
 use crate::gaps::{
     run_conditional_etag_scenario, run_ec0_fail_closed_scenario, run_ec1_heal_scenario,
     run_format_bootstrap_scenario, run_lock_congestion_scenario, run_peer_dns_bootstrap_scenario,
-    run_suspended_versioning_scenario,
+    run_sse_key_routing_scenario, run_suspended_versioning_scenario,
 };
 use crate::governance::{
     run_lifecycle_expiration_scenario, run_lifecycle_tag_scenario,
@@ -187,6 +187,8 @@ pub enum ScenarioKind {
     FormatBootstrap,
     /// Quoted and unquoted conditional ETags (rustfs/rustfs#1458, #9136).
     ConditionalEtag,
+    /// SSE-S3 wrapping-key selection and recovery across missing KMS default (backlog#3465).
+    SseKeyRouting,
     /// EC:1 heal of one missing shard (rustfs/rustfs#8953).
     Ec1Heal,
     /// HTTP/2 policy selection while peer DNS warms, goes stale and recovers (rustfs/rustfs#9811).
@@ -291,20 +293,21 @@ impl ScenarioKind {
         ScenarioKind::PoolHotReloadDecommission,
     ];
 
-    pub const GAPS: [ScenarioKind; 10] = [
+    pub const GAPS: [ScenarioKind; 11] = [
         ScenarioKind::Ec0FailClosed,
         ScenarioKind::SuspendedVersioning,
         ScenarioKind::PostObjectSts,
         ScenarioKind::LockCongestion,
         ScenarioKind::FormatBootstrap,
         ScenarioKind::ConditionalEtag,
+        ScenarioKind::SseKeyRouting,
         ScenarioKind::Ec1Heal,
         ScenarioKind::PeerDnsBootstrap,
         ScenarioKind::OverwriteRecoveryFencing,
         ScenarioKind::BulkDeleteWindowedIoAndCoalescing,
     ];
 
-    pub const ALL: [ScenarioKind; 52] = [
+    pub const ALL: [ScenarioKind; 53] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -353,6 +356,7 @@ impl ScenarioKind {
         ScenarioKind::LockCongestion,
         ScenarioKind::FormatBootstrap,
         ScenarioKind::ConditionalEtag,
+        ScenarioKind::SseKeyRouting,
         ScenarioKind::Ec1Heal,
         ScenarioKind::PeerDnsBootstrap,
         ScenarioKind::OverwriteRecoveryFencing,
@@ -411,6 +415,7 @@ impl ScenarioKind {
             Self::LockCongestion => "lock-congestion",
             Self::FormatBootstrap => "format-bootstrap",
             Self::ConditionalEtag => "conditional-etag",
+            Self::SseKeyRouting => "sse-key-routing",
             Self::Ec1Heal => "ec1-heal",
             Self::PeerDnsBootstrap => "peer-dns-bootstrap",
             Self::OverwriteRecoveryFencing => "overwrite-recovery-fencing",
@@ -563,6 +568,9 @@ impl ScenarioKind {
             }
             Self::ConditionalEtag => {
                 "[G06] Quoted and unquoted ETags plus conditional GET metadata (intent: rustfs#1458, #9136)"
+            }
+            Self::SseKeyRouting => {
+                "[G16] SSE-S3 wrapping-key receipts survive restart and KMS outage (intent: backlog#3465)"
             }
             Self::Ec1Heal => {
                 "[G10] 3-node EC:1 heals one missing data shard and fails closed past parity (intent: rustfs#8953)"
@@ -1102,6 +1110,11 @@ async fn run_scenario_async(
                 &mut trace,
             )
             .await;
+        }
+        ScenarioKind::SseKeyRouting => {
+            ops =
+                run_sse_key_routing_scenario(seed, cluster.probes.clone(), &mut oracle, &mut trace)
+                    .await;
         }
         ScenarioKind::Ec1Heal => {
             ops = run_ec1_heal_scenario(

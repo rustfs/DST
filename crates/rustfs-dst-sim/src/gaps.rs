@@ -20,7 +20,9 @@
 //! invariant.
 
 mod peer_dns;
+mod sse_key_routing;
 pub(crate) use peer_dns::run_peer_dns_bootstrap_scenario;
+pub(crate) use sse_key_routing::run_sse_key_routing_scenario;
 
 use crate::ecstore::{
     ConditionalRead, InlineObjectMeta, PutConditions, SimCluster, StoreError, conditional_read,
