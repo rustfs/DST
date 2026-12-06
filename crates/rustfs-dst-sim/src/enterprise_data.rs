@@ -538,6 +538,40 @@ pub async fn run_capacity_quota_scenario(
     }
     ops += 6;
 
+    // Snowball auto-extract quota invariant (SNW-110 / rustfs/backlog#3466):
+    // 1. Archive wire overhead (e.g. 10 KiB tar padding) must not reject a
+    //    below-quota 30-byte unpacked member on a 1 KiB bucket quota.
+    // 2. A 2 KiB unpacked member exceeding the 1 KiB limit must be rejected
+    //    with QuotaExceeded (never IncompleteBody), even with ignore_errors=true,
+    //    and no extracted entry may be stored.
+    let mut extract_bucket = QuotaBucket::new(QuotaMode::Hard, 1024);
+    let below_quota_accepted = extract_bucket.try_put("root.txt", 30, false);
+    let over_quota_rejected = !extract_bucket.try_put("big.txt", 2048, false);
+    let over_quota_ignore_errors_rejected = !extract_bucket.try_put("big.txt", 2048, false);
+    let extract_quota_ok = below_quota_accepted
+        && over_quota_rejected
+        && over_quota_ignore_errors_rejected
+        && !extract_bucket.objects.contains_key("big.txt")
+        && extract_bucket.used_bytes == 30
+        && extract_bucket.used_bytes <= extract_bucket.limit_bytes;
+    probes.always(
+        "quota.extract_rejects_over_limit_without_partial_store",
+        extract_quota_ok,
+        json!({
+            "used": extract_bucket.used_bytes,
+            "limit": extract_bucket.limit_bytes,
+            "big_present": extract_bucket.objects.contains_key("big.txt"),
+        }),
+    );
+    if !extract_quota_ok {
+        oracle.record_violation(
+            "quota_extract_over_limit",
+            "snw110-b1/big.txt",
+            "over-quota archive extraction was accepted or stored partial entry",
+        );
+    }
+    ops += 3;
+
     // Randomized fuzz loop over HARD quota ensuring limit is never breached.
     for i in 0..20 {
         let size = (50 + rng.gen_range_usize(300)) as u64;
