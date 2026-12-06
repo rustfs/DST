@@ -1869,28 +1869,34 @@ impl RpcHandler for PreparedDeletePeer {
     }
 }
 
-async fn dispatch_prepared_delete_batch(
-    net: &SimNetwork,
-    peers: &[String],
+struct PreparedBatchDispatchTarget<'a> {
+    peers: &'a [String],
     drives_per_peer: usize,
     write_quorum: usize,
-    io_budget: &Arc<BulkDeleteIoBudget>,
+    io_budget: &'a Arc<BulkDeleteIoBudget>,
     pool_index: usize,
     set_index: usize,
+}
+
+async fn dispatch_prepared_delete_batch(
+    net: &SimNetwork,
+    target: &PreparedBatchDispatchTarget<'_>,
     bucket: &str,
     tx_id: Uuid,
     entries: &[PreparedPublishEntry],
 ) -> Vec<Option<BulkDeleteError>> {
-    let set_io = io_budget.for_set(pool_index, set_index);
+    let set_io = target
+        .io_budget
+        .for_set(target.pool_index, target.set_index);
     let mut publish_acks: BTreeMap<usize, usize> = BTreeMap::new();
     let mut entry_errors: BTreeMap<usize, BulkDeleteError> = BTreeMap::new();
     let mut peer_legacy: BTreeMap<String, bool> =
-        peers.iter().map(|p| (p.clone(), false)).collect();
+        target.peers.iter().map(|p| (p.clone(), false)).collect();
 
     // 1. Bounded-budget batched `TryPublishPreparedBatch` with automatic legacy fallback.
     for chunk in entries.chunks(BULK_DELETE_PREPARED_BATCH_CHUNK) {
-        let mut handles = Vec::with_capacity(peers.len());
-        for peer in peers {
+        let mut handles = Vec::with_capacity(target.peers.len());
+        for peer in target.peers {
             let net = net.clone();
             let peer = peer.clone();
             let bucket = bucket.to_string();
@@ -1980,7 +1986,7 @@ async fn dispatch_prepared_delete_batch(
                 if let Some(err) = st.error {
                     entry_errors.entry(st.entry_id).or_insert(err);
                 } else {
-                    *publish_acks.entry(st.entry_id).or_insert(0) += drives_per_peer;
+                    *publish_acks.entry(st.entry_id).or_insert(0) += target.drives_per_peer;
                 }
             }
         }
@@ -1991,7 +1997,7 @@ async fn dispatch_prepared_delete_batch(
         .iter()
         .map(|e| {
             let acks = publish_acks.get(&e.entry_id).copied().unwrap_or(0);
-            let commit = acks >= write_quorum && !entry_errors.contains_key(&e.entry_id);
+            let commit = acks >= target.write_quorum && !entry_errors.contains_key(&e.entry_id);
             PreparedFinalizeEntry {
                 entry_id: e.entry_id,
                 physical_key: e.physical_key.clone(),
@@ -2002,8 +2008,8 @@ async fn dispatch_prepared_delete_batch(
 
     let mut finalize_acks: BTreeMap<usize, usize> = BTreeMap::new();
     for chunk in finalize_entries.chunks(BULK_DELETE_PREPARED_BATCH_CHUNK) {
-        let mut handles = Vec::with_capacity(peers.len());
-        for peer in peers {
+        let mut handles = Vec::with_capacity(target.peers.len());
+        for peer in target.peers {
             let net = net.clone();
             let peer = peer.clone();
             let bucket = bucket.to_string();
@@ -2093,7 +2099,7 @@ async fn dispatch_prepared_delete_batch(
                 if let Some(err) = st.error {
                     entry_errors.entry(st.entry_id).or_insert(err);
                 } else {
-                    *finalize_acks.entry(st.entry_id).or_insert(0) += drives_per_peer;
+                    *finalize_acks.entry(st.entry_id).or_insert(0) += target.drives_per_peer;
                 }
             }
         }
@@ -2104,7 +2110,7 @@ async fn dispatch_prepared_delete_batch(
         .map(|e| {
             if let Some(err) = entry_errors.get(&e.entry_id) {
                 Some(*err)
-            } else if finalize_acks.get(&e.entry_id).copied().unwrap_or(0) >= write_quorum {
+            } else if finalize_acks.get(&e.entry_id).copied().unwrap_or(0) >= target.write_quorum {
                 None
             } else {
                 Some(BulkDeleteError::ErasureWriteQuorum)
@@ -3705,12 +3711,14 @@ pub async fn run_bulk_delete_windowed_io_scenario(
         let modern_entries = make_entries(48, None, "mod");
         let modern_errs = dispatch_prepared_delete_batch(
             &net,
-            &modern_peers,
-            rpc_topo.drives_per_node,
-            rpc_topo.write_quorum,
-            &modern_budget,
-            0,
-            0,
+            &PreparedBatchDispatchTarget {
+                peers: &modern_peers,
+                drives_per_peer: rpc_topo.drives_per_node,
+                write_quorum: rpc_topo.write_quorum,
+                io_budget: &modern_budget,
+                pool_index: 0,
+                set_index: 0,
+            },
             "prep-modern-bucket",
             rng.gen_uuid_v4(),
             &modern_entries,
@@ -3788,12 +3796,14 @@ pub async fn run_bulk_delete_windowed_io_scenario(
         let mixed_entries = make_entries(32, Some(5), "mix");
         let mixed_errs = dispatch_prepared_delete_batch(
             &net,
-            &mixed_peers,
-            rpc_topo.drives_per_node,
-            rpc_topo.write_quorum,
-            &mixed_budget,
-            0,
-            1,
+            &PreparedBatchDispatchTarget {
+                peers: &mixed_peers,
+                drives_per_peer: rpc_topo.drives_per_node,
+                write_quorum: rpc_topo.write_quorum,
+                io_budget: &mixed_budget,
+                pool_index: 0,
+                set_index: 1,
+            },
             "prep-mixed-bucket",
             rng.gen_uuid_v4(),
             &mixed_entries,
