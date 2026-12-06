@@ -14,8 +14,10 @@
 
 //! Deterministic simulation scenario covering failed overwrite recovery fencing,
 //! mixed-version and bucket-incarnation undo guards, mid-rollback fence loss and
-//! metadata cache invalidation, EC:2 `2+2` split slowtail reads, and versioned
-//! object tagging persistence across node restarts (`rustfs/rustfs#9892`).
+//! metadata cache invalidation, EC:2 `2+2` split slowtail reads, versioned
+//! object tagging persistence across node restarts (`rustfs/rustfs#9892`), and
+//! Round-4 `R < W` sub-write-quorum overwrite recovery plus degraded-set heal
+//! delete-recovery quorum gating (`rustfs/rustfs#9991`).
 
 use crate::ecstore::fsync_dir_chain;
 use crate::erasure::sha256_hex;
@@ -104,6 +106,8 @@ pub enum OverwriteDiskError {
     PermissionDenied,
     FileCorrupt,
     Timeout,
+    SlowDownRead,
+    SlowDown,
 }
 
 /// Determine whether a failed rename is provably below `write_quorum`.
@@ -708,14 +712,19 @@ struct IncompleteOverwriteResolution {
     rollbacks: Vec<IncompleteOverwriteSlotRollback>,
 }
 
-async fn read_all_live_metas(
+async fn read_all_live_metas_with_mask(
     disks: &[SimDiskIo],
+    online: &[bool],
     bucket: &str,
     key: &str,
 ) -> Vec<Option<OverwriteXlMeta>> {
     let mut out = Vec::with_capacity(disks.len());
     let path = live_meta_path(bucket, key);
-    for disk in disks {
+    for (idx, disk) in disks.iter().enumerate() {
+        if !online.get(idx).copied().unwrap_or(false) {
+            out.push(None);
+            continue;
+        }
         let meta = disk
             .read_file(&path)
             .await
@@ -754,18 +763,29 @@ fn may_have_incomplete_null_overwrite(
     metas: &[Option<OverwriteXlMeta>],
     write_quorum: usize,
 ) -> bool {
-    if metas.iter().any(Option::is_none) {
-        // Fail closed when any drive is missing metadata (e.g. replaced drive).
-        return false;
+    let mut any_present = false;
+    for meta in metas.iter().flatten() {
+        any_present = true;
+        if !meta.is_unversioned_single_live() {
+            return false;
+        }
     }
-    if !metas
-        .iter()
-        .flatten()
-        .all(OverwriteXlMeta::is_unversioned_single_live)
-    {
-        return false;
-    }
-    newest_live_generation_below_write_quorum(metas, write_quorum).is_some()
+    any_present && newest_live_generation_below_write_quorum(metas, write_quorum).is_some()
+}
+
+fn slot_has_any_backup(disk: &SimDiskIo, bucket: &str, key: &str) -> bool {
+    let obj_prefix = format!("{bucket}/{key}/");
+    disk.all_files().into_iter().any(|path| {
+        if let Some(rest) = path.strip_prefix(&obj_prefix)
+            && let Some((dir_name, file_name)) = rest.split_once('/')
+        {
+            !file_name.contains('/')
+                && Uuid::parse_str(dir_name).is_ok()
+                && file_name == STORAGE_FORMAT_FILE_BACKUP
+        } else {
+            false
+        }
+    })
 }
 
 /// Inspect a single drive's object directory for a uniquely witnessed
@@ -853,14 +873,16 @@ async fn load_witnessed_overwrite_backup(
 }
 
 /// Discover witnessed incomplete-overwrite rollbacks that reconstruct a
-/// predecessor present on at least `write_quorum` distinct slots.
-async fn discover_incomplete_overwrite_rollbacks(
+/// predecessor present on at least `write_quorum` distinct slots, tolerating
+/// offline or empty-replaced slots when surviving witnessed receipts suffice.
+async fn discover_incomplete_overwrite_rollbacks_with_mask(
     disks: &[SimDiskIo],
+    online: &[bool],
     bucket: &str,
     key: &str,
     write_quorum: usize,
 ) -> Option<IncompleteOverwriteResolution> {
-    let mut candidate_metas = read_all_live_metas(disks, bucket, key).await;
+    let mut candidate_metas = read_all_live_metas_with_mask(disks, online, bucket, key).await;
     if !may_have_incomplete_null_overwrite(&candidate_metas, write_quorum) {
         return None;
     }
@@ -873,10 +895,12 @@ async fn discover_incomplete_overwrite_rollbacks(
         let mut step_rolled_back = false;
 
         for (slot_index, disk) in disks.iter().enumerate() {
-            if rolled_back_slots[slot_index] {
+            if !online.get(slot_index).copied().unwrap_or(false) || rolled_back_slots[slot_index] {
                 continue;
             }
-            let live_fi = candidate_metas[slot_index].clone()?;
+            let Some(live_fi) = candidate_metas[slot_index].clone() else {
+                continue;
+            };
             if live_fi.quorum_key() != newest_key {
                 continue;
             }
@@ -914,7 +938,7 @@ async fn discover_incomplete_overwrite_rollbacks(
             let mut winner = None;
             for (idx, meta) in candidate_metas.iter().enumerate() {
                 let Some(m) = meta else {
-                    return None;
+                    continue;
                 };
                 if &m.quorum_key() == winning_qk {
                     copies += 1;
@@ -938,15 +962,52 @@ async fn discover_incomplete_overwrite_rollbacks(
     None
 }
 
-/// Quorum read with witnessed incomplete-overwrite discovery.
-async fn quorum_read_with_overwrite_discovery(
+async fn discover_incomplete_overwrite_rollbacks(
     disks: &[SimDiskIo],
+    bucket: &str,
+    key: &str,
+    write_quorum: usize,
+) -> Option<IncompleteOverwriteResolution> {
+    let online = vec![true; disks.len()];
+    discover_incomplete_overwrite_rollbacks_with_mask(disks, &online, bucket, key, write_quorum)
+        .await
+}
+
+async fn has_unwitnessed_sub_wq_overwrite(
+    disks: &[SimDiskIo],
+    online: &[bool],
+    metas: &[Option<OverwriteXlMeta>],
+    bucket: &str,
+    key: &str,
+    write_quorum: usize,
+) -> bool {
+    let Some(newest_qk) = newest_live_generation_below_write_quorum(metas, write_quorum) else {
+        return false;
+    };
+    for (idx, meta) in metas.iter().enumerate() {
+        if !online.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        if meta.as_ref().is_some_and(|m| m.quorum_key() == newest_qk)
+            && slot_has_any_backup(&disks[idx], bucket, key)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Quorum read with witnessed incomplete-overwrite discovery and `R < W`
+/// unwitnessed sub-write-quorum fail-closed protection (`SlowDownRead`).
+async fn quorum_read_with_overwrite_discovery_with_mask(
+    disks: &[SimDiskIo],
+    online: &[bool],
     bucket: &str,
     key: &str,
     read_quorum: usize,
     write_quorum: usize,
 ) -> Result<OverwriteXlMeta, OverwriteDiskError> {
-    let metas = read_all_live_metas(disks, bucket, key).await;
+    let metas = read_all_live_metas_with_mask(disks, online, bucket, key).await;
     let mut counts: BTreeMap<QuorumKey, (usize, usize)> = BTreeMap::new();
     for (idx, meta) in metas.iter().enumerate() {
         if let Some(m) = meta {
@@ -958,19 +1019,54 @@ async fn quorum_read_with_overwrite_discovery(
     }
     if let Some((_, (_, sample_idx))) = counts
         .iter()
-        .filter(|&(_, &(count, _))| count >= read_quorum)
-        .max_by_key(|&(_, &(count, _))| count)
+        .filter(|&(_, &(count, _))| count >= write_quorum)
+        .max_by_key(|&(qk, &(count, _))| (count, qk.1))
     {
         return Ok(metas[*sample_idx].clone().expect("sample meta"));
     }
 
     if let Some(resolution) =
-        discover_incomplete_overwrite_rollbacks(disks, bucket, key, write_quorum).await
+        discover_incomplete_overwrite_rollbacks_with_mask(disks, online, bucket, key, write_quorum)
+            .await
     {
         return Ok(resolution.winner);
     }
 
+    if has_unwitnessed_sub_wq_overwrite(disks, online, &metas, bucket, key, write_quorum).await {
+        return Err(OverwriteDiskError::SlowDownRead);
+    }
+
+    // Clean read-quorum split without un-consumed overwrite backups (e.g. P6b 2-vs-2 split)
+    // continues to serve the newest generation meeting `read_quorum`.
+    if let Some((_, (_, sample_idx))) = counts
+        .iter()
+        .filter(|&(_, &(count, _))| count >= read_quorum)
+        .max_by_key(|&(qk, &(count, _))| (qk.1, count))
+    {
+        return Ok(metas[*sample_idx].clone().expect("sample meta"));
+    }
+
     Err(OverwriteDiskError::DiskNotFound)
+}
+
+/// Quorum read with witnessed incomplete-overwrite discovery.
+async fn quorum_read_with_overwrite_discovery(
+    disks: &[SimDiskIo],
+    bucket: &str,
+    key: &str,
+    read_quorum: usize,
+    write_quorum: usize,
+) -> Result<OverwriteXlMeta, OverwriteDiskError> {
+    let online = vec![true; disks.len()];
+    quorum_read_with_overwrite_discovery_with_mask(
+        disks,
+        &online,
+        bucket,
+        key,
+        read_quorum,
+        write_quorum,
+    )
+    .await
 }
 
 #[derive(Clone)]
@@ -985,8 +1081,9 @@ struct OverwriteHealConfig<'a> {
 /// Fenced incomplete-overwrite rollback + repair mirroring
 /// `heal_incomplete_overwrite` and `try_recover_incomplete_overwrite_meta`.
 #[allow(clippy::too_many_arguments)]
-async fn heal_incomplete_overwrite_set<F, Fut>(
+async fn heal_incomplete_overwrite_set_with_mask<F, Fut>(
     disks: &[SimDiskIo],
+    online: &[bool],
     net: &SimNetwork,
     remote_peer: &str,
     cache: &Arc<Mutex<NodeMetadataCache>>,
@@ -1006,8 +1103,14 @@ where
     }
 
     let Some(resolution) =
-        discover_incomplete_overwrite_rollbacks(disks, bucket, key, write_quorum).await
+        discover_incomplete_overwrite_rollbacks_with_mask(disks, online, bucket, key, write_quorum)
+            .await
     else {
+        let metas = read_all_live_metas_with_mask(disks, online, bucket, key).await;
+        if has_unwitnessed_sub_wq_overwrite(disks, online, &metas, bucket, key, write_quorum).await
+        {
+            return Err(OverwriteDiskError::SlowDownRead);
+        }
         return Err(OverwriteDiskError::DiskNotFound);
     };
 
@@ -1077,10 +1180,13 @@ where
         return Err(OverwriteDiskError::DiskOngoingReq);
     }
 
-    // Repair remaining stale slots (e.g. V1 drives) to the recovered committed winner.
+    // Repair remaining stale online slots (including empty-replaced drives) to the recovered winner.
     let winner_bytes = resolution.winner.to_bytes();
     let xl_path = live_meta_path(bucket, key);
-    for disk in disks {
+    for (idx, disk) in disks.iter().enumerate() {
+        if !online.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
         let current = disk
             .read_file(&xl_path)
             .await
@@ -1095,6 +1201,38 @@ where
     }
 
     Ok(resolution.winner)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn heal_incomplete_overwrite_set<F, Fut>(
+    disks: &[SimDiskIo],
+    net: &SimNetwork,
+    remote_peer: &str,
+    cache: &Arc<Mutex<NodeMetadataCache>>,
+    bucket: &str,
+    key: &str,
+    write_quorum: usize,
+    cfg: OverwriteHealConfig<'_>,
+    after_slot_restored: F,
+) -> Result<OverwriteXlMeta, OverwriteDiskError>
+where
+    F: Fn(usize) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let online = vec![true; disks.len()];
+    heal_incomplete_overwrite_set_with_mask(
+        disks,
+        &online,
+        net,
+        remote_peer,
+        cache,
+        bucket,
+        key,
+        write_quorum,
+        cfg,
+        after_slot_restored,
+    )
+    .await
 }
 
 async fn seed_generation_on_all_drives(
@@ -1216,11 +1354,742 @@ async fn run_slowtail_metadata_fanout(
     }
 }
 
-/// Comprehensive PR `#9892` regression scenario covering overwrite abort receipts,
-/// clock-skew fail-closed protection, consecutive failure non-resurrection,
-/// generation/tag-fenced delayed undo, mixed-version & bucket-incarnation RPC
-/// fencing, mid-rollback fence loss + cache invalidation, EC:2 `2+2` split
-/// slowtail reads, and versioned object tagging survival across restarts.
+const DELETE_RECOVERY_TX_PREFIX: &str = ".rustfs.sys/delete-recovery";
+const RETIRED_MARKER_PREFIX: &str = ".rustfs.sys/retired-markers";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DeleteRecoveryTxRecord {
+    tx_id: Uuid,
+    bucket: String,
+    key: String,
+}
+
+async fn write_delete_recovery_tx(
+    disk: &SimDiskIo,
+    tx_id: Uuid,
+    bucket: &str,
+    key: &str,
+) -> Result<(), DiskError> {
+    let path = format!("{DELETE_RECOVERY_TX_PREFIX}/{tx_id}.json");
+    let payload = serde_json::to_vec(&DeleteRecoveryTxRecord {
+        tx_id,
+        bucket: bucket.to_string(),
+        key: key.to_string(),
+    })
+    .expect("serialize delete tx");
+    write_durable_bytes(disk, &path, &payload).await
+}
+
+async fn query_drive_delete_transactions(
+    disk: &SimDiskIo,
+    online: bool,
+    bucket: &str,
+    key: &str,
+) -> Result<bool, OverwriteDiskError> {
+    if !online {
+        return Err(OverwriteDiskError::DiskNotFound);
+    }
+    let prefix = format!("{DELETE_RECOVERY_TX_PREFIX}/");
+    let tx_files: Vec<String> = disk
+        .all_files()
+        .into_iter()
+        .filter(|path| path.starts_with(&prefix) && path.ends_with(".json"))
+        .collect();
+    for path in tx_files {
+        let bytes = disk
+            .read_file(&path)
+            .await
+            .map_err(|_| OverwriteDiskError::DiskOngoingReq)?;
+        if let Ok(rec) = serde_json::from_slice::<DeleteRecoveryTxRecord>(&bytes)
+            && rec.bucket == bucket
+            && rec.key == key
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Degraded-set delete-recovery quorum gate (`rustfs/rustfs#9991` Round-4):
+/// - Any online drive reporting an active delete transaction fails closed with `SlowDown`.
+/// - Otherwise, a strict majority (`> N/2`) of drives confirming zero delete
+///   transactions admits degraded heal / retired-marker deferral.
+/// - `<= N/2` clean confirmations fail closed with `SlowDown`.
+pub async fn check_delete_recovery_quorum_gate(
+    disks: &[SimDiskIo],
+    online: &[bool],
+    bucket: &str,
+    key: &str,
+) -> Result<usize, OverwriteDiskError> {
+    let mut clean_confirmations = 0usize;
+    for (idx, disk) in disks.iter().enumerate() {
+        let is_up = online.get(idx).copied().unwrap_or(false);
+        match query_drive_delete_transactions(disk, is_up, bucket, key).await {
+            Ok(true) => return Err(OverwriteDiskError::SlowDown),
+            Ok(false) => clean_confirmations += 1,
+            Err(_) => {}
+        }
+    }
+    let strict_majority = disks.len() / 2 + 1;
+    if clean_confirmations >= strict_majority {
+        Ok(clean_confirmations)
+    } else {
+        Err(OverwriteDiskError::SlowDown)
+    }
+}
+
+async fn heal_degraded_object_with_delete_recovery_gate(
+    disks: &[SimDiskIo],
+    online: &[bool],
+    bucket: &str,
+    key: &str,
+    read_quorum: usize,
+    write_quorum: usize,
+) -> Result<OverwriteXlMeta, OverwriteDiskError> {
+    check_delete_recovery_quorum_gate(disks, online, bucket, key).await?;
+    let winner = quorum_read_with_overwrite_discovery_with_mask(
+        disks,
+        online,
+        bucket,
+        key,
+        read_quorum,
+        write_quorum,
+    )
+    .await?;
+    let winner_bytes = winner.to_bytes();
+    let xl_path = live_meta_path(bucket, key);
+    for (idx, disk) in disks.iter().enumerate() {
+        if !online.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        let current = disk
+            .read_file(&xl_path)
+            .await
+            .ok()
+            .and_then(|b| OverwriteXlMeta::from_bytes(&b));
+        if current.as_ref().map(OverwriteXlMeta::quorum_key) != Some(winner.quorum_key()) {
+            write_durable_bytes(disk, &xl_path, &winner_bytes)
+                .await
+                .map_err(|_| OverwriteDiskError::DiskOngoingReq)?;
+        }
+    }
+    Ok(winner)
+}
+
+async fn defer_retired_marker_with_delete_recovery_gate(
+    disks: &[SimDiskIo],
+    online: &[bool],
+    bucket: &str,
+    key: &str,
+    marker_id: Uuid,
+) -> Result<(), OverwriteDiskError> {
+    check_delete_recovery_quorum_gate(disks, online, bucket, key).await?;
+    let marker_path = format!("{RETIRED_MARKER_PREFIX}/{bucket}/{key}/{marker_id}.deferred");
+    for (idx, disk) in disks.iter().enumerate() {
+        if !online.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        write_durable_bytes(disk, &marker_path, b"deferred")
+            .await
+            .map_err(|_| OverwriteDiskError::DiskOngoingReq)?;
+    }
+    Ok(())
+}
+
+/// Exercise `R < W` sub-write-quorum interrupted overwrites (`k = R = W - 1`)
+/// for a given erasure geometry (`1x4 EC:2` `R=2, W=3` or `3x2 EC:3` `R=3, W=4`).
+async fn verify_sub_wq_r_lt_w_geometry(
+    rng: &SimRng,
+    net: &SimNetwork,
+    topo: TopologySpec,
+) -> (bool, serde_json::Value) {
+    assert_eq!(
+        topo.read_quorum + 1,
+        topo.write_quorum,
+        "verify_sub_wq_r_lt_w_geometry requires R = W - 1"
+    );
+    let n = topo.total_drives;
+    let r = topo.read_quorum;
+    let w = topo.write_quorum;
+    let bucket = format!("sub-wq-{}", topo.name);
+
+    // 1. Witnessed rollback to V2 when k = R = W - 1 drives hold V3 + receipt.
+    let witnessed_ok = {
+        let key = "witnessed-k-r";
+        let disks: Vec<SimDiskIo> = (0..n)
+            .map(|i| {
+                SimDiskIo::new(
+                    format!("rltw-w-{}-d{i}", topo.name),
+                    rng.fork(&format!("w-{i}")),
+                )
+            })
+            .collect();
+        let v1_dir = rng.gen_uuid_v4();
+        let v2_dir = rng.gen_uuid_v4();
+        let v3_dir = rng.gen_uuid_v4();
+        let v1 = OverwriteXlMeta::new_null(
+            &bucket,
+            key,
+            100,
+            v1_dir,
+            &deterministic_body(rng, 0x11, 96),
+        );
+        let v2 = OverwriteXlMeta::new_null(
+            &bucket,
+            key,
+            200,
+            v2_dir,
+            &deterministic_body(rng, 0x22, 96),
+        );
+        let v3 = OverwriteXlMeta::new_null(
+            &bucket,
+            key,
+            300,
+            v3_dir,
+            &deterministic_body(rng, 0x33, 96),
+        );
+        let v1_bytes = v1.to_bytes();
+        let v2_bytes = v2.to_bytes();
+        let v3_bytes = v3.to_bytes();
+
+        for (slot, disk) in disks.iter().enumerate() {
+            if slot < r {
+                write_durable_bytes(disk, &live_meta_path(&bucket, key), &v3_bytes)
+                    .await
+                    .expect("write V3");
+                write_durable_bytes(disk, &backup_meta_path(&bucket, key, v2_dir), &v2_bytes)
+                    .await
+                    .expect("write V2 backup");
+                let proof = OverwriteRollbackProof::from_metadata(&v3_bytes, &v2_bytes);
+                write_durable_bytes(
+                    disk,
+                    &abort_receipt_path(&bucket, key, v2_dir),
+                    &proof.receipt(),
+                )
+                .await
+                .expect("write abort receipt");
+            } else if slot < n - 1 || n == 4 {
+                write_durable_bytes(disk, &live_meta_path(&bucket, key), &v2_bytes)
+                    .await
+                    .expect("write V2");
+            } else {
+                write_durable_bytes(disk, &live_meta_path(&bucket, key), &v1_bytes)
+                    .await
+                    .expect("write stale V1");
+            }
+        }
+        // Also plant an orphan `xl.meta.overwrite-aborted` without `xl.meta.bkp` on slot 0.
+        let orphan_dir = rng.gen_uuid_v4();
+        write_durable_bytes(
+            &disks[0],
+            &abort_receipt_path(&bucket, key, orphan_dir),
+            &[0xAB; 64],
+        )
+        .await
+        .expect("write orphan receipt");
+
+        let read_pre = quorum_read_with_overwrite_discovery(&disks, &bucket, key, r, w).await;
+        let cache = Arc::new(Mutex::new(NodeMetadataCache::default()));
+        let heal_res = heal_incomplete_overwrite_set(
+            &disks,
+            net,
+            "unused",
+            &cache,
+            &bucket,
+            key,
+            w,
+            OverwriteHealConfig {
+                has_write_lock: true,
+                has_namespace_owner: true,
+                commit_fence: None,
+                remote_slot: None,
+                bucket_incarnation_id: None,
+            },
+            |_| async {},
+        )
+        .await;
+        let mut converged = true;
+        for disk in &disks {
+            if disk
+                .read_file(&live_meta_path(&bucket, key))
+                .await
+                .as_deref()
+                .ok()
+                != Some(v2_bytes.as_slice())
+            {
+                converged = false;
+            }
+        }
+        read_pre.as_ref().is_ok_and(|m| m.etag == v2.etag)
+            && heal_res.as_ref().is_ok_and(|m| m.etag == v2.etag)
+            && converged
+    };
+
+    // 2. Unwitnessed k = R = W - 1 fails closed (`SlowDownRead` / refused heal).
+    let unwitnessed_ok = {
+        let key = "unwitnessed-k-r";
+        let disks: Vec<SimDiskIo> = (0..n)
+            .map(|i| {
+                SimDiskIo::new(
+                    format!("rltw-u-{}-d{i}", topo.name),
+                    rng.fork(&format!("u-{i}")),
+                )
+            })
+            .collect();
+        let v2_dir = rng.gen_uuid_v4();
+        let v3_dir = rng.gen_uuid_v4();
+        let v2 = OverwriteXlMeta::new_null(
+            &bucket,
+            key,
+            200,
+            v2_dir,
+            &deterministic_body(rng, 0x24, 96),
+        );
+        let v3 = OverwriteXlMeta::new_null(
+            &bucket,
+            key,
+            300,
+            v3_dir,
+            &deterministic_body(rng, 0x35, 96),
+        );
+        let v2_bytes = v2.to_bytes();
+        let v3_bytes = v3.to_bytes();
+
+        for (slot, disk) in disks.iter().enumerate() {
+            if slot < r {
+                write_durable_bytes(disk, &live_meta_path(&bucket, key), &v3_bytes)
+                    .await
+                    .expect("write unwitnessed V3");
+                // Backup exists WITHOUT `xl.meta.overwrite-aborted` receipt!
+                write_durable_bytes(disk, &backup_meta_path(&bucket, key, v2_dir), &v2_bytes)
+                    .await
+                    .expect("write unsigned V2 backup");
+            } else {
+                write_durable_bytes(disk, &live_meta_path(&bucket, key), &v2_bytes)
+                    .await
+                    .expect("write V2");
+            }
+        }
+
+        let read_res = quorum_read_with_overwrite_discovery(&disks, &bucket, key, r, w).await;
+        let cache = Arc::new(Mutex::new(NodeMetadataCache::default()));
+        let heal_res = heal_incomplete_overwrite_set(
+            &disks,
+            net,
+            "unused",
+            &cache,
+            &bucket,
+            key,
+            w,
+            OverwriteHealConfig {
+                has_write_lock: true,
+                has_namespace_owner: true,
+                commit_fence: None,
+                remote_slot: None,
+                bucket_incarnation_id: None,
+            },
+            |_| async {},
+        )
+        .await;
+        let mut live_intact = true;
+        for (slot, disk) in disks.iter().enumerate() {
+            let expected = if slot < r {
+                v3_bytes.as_slice()
+            } else {
+                v2_bytes.as_slice()
+            };
+            if disk
+                .read_file(&live_meta_path(&bucket, key))
+                .await
+                .as_deref()
+                .ok()
+                != Some(expected)
+            {
+                live_intact = false;
+            }
+        }
+        read_res == Err(OverwriteDiskError::SlowDownRead)
+            && heal_res == Err(OverwriteDiskError::SlowDownRead)
+            && live_intact
+    };
+
+    // 3. Offline drive AND empty-replaced drive still catch witnessed receipt.
+    let offline_and_empty_ok = {
+        let key = "offline-empty-receipt";
+        let v2_dir = rng.gen_uuid_v4();
+        let v3_dir = rng.gen_uuid_v4();
+        let v2 = OverwriteXlMeta::new_null(
+            &bucket,
+            key,
+            200,
+            v2_dir,
+            &deterministic_body(rng, 0x42, 96),
+        );
+        let v3 = OverwriteXlMeta::new_null(
+            &bucket,
+            key,
+            300,
+            v3_dir,
+            &deterministic_body(rng, 0x43, 96),
+        );
+        let v2_bytes = v2.to_bytes();
+        let v3_bytes = v3.to_bytes();
+        let proof = OverwriteRollbackProof::from_metadata(&v3_bytes, &v2_bytes);
+
+        let setup = |tag: &str| {
+            let disks: Vec<SimDiskIo> = (0..n)
+                .map(|i| {
+                    SimDiskIo::new(
+                        format!("rltw-{tag}-{}-d{i}", topo.name),
+                        rng.fork(&format!("{tag}-{i}")),
+                    )
+                })
+                .collect();
+            disks
+        };
+
+        // 3a. Offline last slot (`online[n - 1] = false`): surviving slots [0..r] witnessed V3->V2,
+        //     slots [r..n-1] have V2 => rolled back V2 count = n - 1 >= W!
+        let offline_disks = setup("off");
+        for (slot, disk) in offline_disks.iter().enumerate() {
+            if slot < r {
+                write_durable_bytes(disk, &live_meta_path(&bucket, key), &v3_bytes)
+                    .await
+                    .expect("write V3");
+                write_durable_bytes(disk, &backup_meta_path(&bucket, key, v2_dir), &v2_bytes)
+                    .await
+                    .expect("write V2 backup");
+                write_durable_bytes(
+                    disk,
+                    &abort_receipt_path(&bucket, key, v2_dir),
+                    &proof.receipt(),
+                )
+                .await
+                .expect("write receipt");
+            } else if slot < n - 1 {
+                write_durable_bytes(disk, &live_meta_path(&bucket, key), &v2_bytes)
+                    .await
+                    .expect("write V2");
+            }
+        }
+        let mut offline_mask = vec![true; n];
+        offline_mask[n - 1] = false;
+        let off_read = quorum_read_with_overwrite_discovery_with_mask(
+            &offline_disks,
+            &offline_mask,
+            &bucket,
+            key,
+            r,
+            w,
+        )
+        .await;
+        let off_cache = Arc::new(Mutex::new(NodeMetadataCache::default()));
+        let off_heal = heal_incomplete_overwrite_set_with_mask(
+            &offline_disks,
+            &offline_mask,
+            net,
+            "unused",
+            &off_cache,
+            &bucket,
+            key,
+            w,
+            OverwriteHealConfig {
+                has_write_lock: true,
+                has_namespace_owner: true,
+                commit_fence: None,
+                remote_slot: None,
+                bucket_incarnation_id: None,
+            },
+            |_| async {},
+        )
+        .await;
+        let mut off_online_converged = true;
+        for (slot, disk) in offline_disks.iter().enumerate() {
+            if offline_mask[slot]
+                && disk
+                    .read_file(&live_meta_path(&bucket, key))
+                    .await
+                    .as_deref()
+                    .ok()
+                    != Some(v2_bytes.as_slice())
+            {
+                off_online_converged = false;
+            }
+        }
+
+        // 3b. Empty-replaced online last slot (no `xl.meta` on slot `n - 1`):
+        let empty_disks = setup("empty");
+        for (slot, disk) in empty_disks.iter().enumerate() {
+            if slot < r {
+                write_durable_bytes(disk, &live_meta_path(&bucket, key), &v3_bytes)
+                    .await
+                    .expect("write V3");
+                write_durable_bytes(disk, &backup_meta_path(&bucket, key, v2_dir), &v2_bytes)
+                    .await
+                    .expect("write V2 backup");
+                write_durable_bytes(
+                    disk,
+                    &abort_receipt_path(&bucket, key, v2_dir),
+                    &proof.receipt(),
+                )
+                .await
+                .expect("write receipt");
+            } else if slot < n - 1 {
+                write_durable_bytes(disk, &live_meta_path(&bucket, key), &v2_bytes)
+                    .await
+                    .expect("write V2");
+            }
+        }
+        let emp_read = quorum_read_with_overwrite_discovery(&empty_disks, &bucket, key, r, w).await;
+        let emp_cache = Arc::new(Mutex::new(NodeMetadataCache::default()));
+        let emp_heal = heal_incomplete_overwrite_set(
+            &empty_disks,
+            net,
+            "unused",
+            &emp_cache,
+            &bucket,
+            key,
+            w,
+            OverwriteHealConfig {
+                has_write_lock: true,
+                has_namespace_owner: true,
+                commit_fence: None,
+                remote_slot: None,
+                bucket_incarnation_id: None,
+            },
+            |_| async {},
+        )
+        .await;
+        let mut emp_all_converged = true;
+        for disk in &empty_disks {
+            if disk
+                .read_file(&live_meta_path(&bucket, key))
+                .await
+                .as_deref()
+                .ok()
+                != Some(v2_bytes.as_slice())
+            {
+                emp_all_converged = false;
+            }
+        }
+
+        off_read.as_ref().is_ok_and(|m| m.etag == v2.etag)
+            && off_heal.as_ref().is_ok_and(|m| m.etag == v2.etag)
+            && off_online_converged
+            && emp_read.as_ref().is_ok_and(|m| m.etag == v2.etag)
+            && emp_heal.as_ref().is_ok_and(|m| m.etag == v2.etag)
+            && emp_all_converged
+    };
+
+    // 4. Clean `P6b` 2-vs-2 split (on 1x4 EC:2) + orphan receipt without backup still serves V2.
+    let p6b_split_ok = if n == 4 {
+        let key = "p6b-clean-2-vs-2";
+        let disks: Vec<SimDiskIo> = (0..n)
+            .map(|i| {
+                SimDiskIo::new(
+                    format!("rltw-p6b-{}-d{i}", topo.name),
+                    rng.fork(&format!("p6b-{i}")),
+                )
+            })
+            .collect();
+        let v1 = OverwriteXlMeta::new_null(
+            &bucket,
+            key,
+            100,
+            rng.gen_uuid_v4(),
+            &deterministic_body(rng, 0x51, 96),
+        );
+        let v2 = OverwriteXlMeta::new_null(
+            &bucket,
+            key,
+            200,
+            rng.gen_uuid_v4(),
+            &deterministic_body(rng, 0x52, 96),
+        );
+        for (slot, disk) in disks.iter().enumerate() {
+            let meta = if slot < 2 { &v2 } else { &v1 };
+            write_durable_bytes(disk, &live_meta_path(&bucket, key), &meta.to_bytes())
+                .await
+                .expect("write P6b slot");
+        }
+        // Orphan `xl.meta.overwrite-aborted` without `xl.meta.bkp` must be ignored safely.
+        write_durable_bytes(
+            &disks[0],
+            &abort_receipt_path(&bucket, key, rng.gen_uuid_v4()),
+            &[0xCD; 64],
+        )
+        .await
+        .expect("write orphan receipt");
+        let read_res = quorum_read_with_overwrite_discovery(&disks, &bucket, key, r, w).await;
+        read_res.as_ref().is_ok_and(|m| m.etag == v2.etag)
+    } else {
+        true
+    };
+
+    let ok = witnessed_ok && unwitnessed_ok && offline_and_empty_ok && p6b_split_ok;
+    let detail = json!({
+        "topology": topo.name,
+        "read_quorum": r,
+        "write_quorum": w,
+        "witnessed_ok": witnessed_ok,
+        "unwitnessed_ok": unwitnessed_ok,
+        "offline_and_empty_ok": offline_and_empty_ok,
+        "p6b_split_ok": p6b_split_ok,
+    });
+    (ok, detail)
+}
+
+/// Exercise degraded-set heal delete-recovery quorum gating (`rustfs/rustfs#9991` Round-4).
+async fn verify_degraded_delete_recovery_gate_for_geometry(
+    rng: &SimRng,
+    topo: TopologySpec,
+) -> (bool, serde_json::Value) {
+    let n = topo.total_drives;
+    let r = topo.read_quorum;
+    let w = topo.write_quorum;
+    let bucket = format!("degraded-delrec-{}", topo.name);
+    let key = "healed-obj";
+    let v2 = OverwriteXlMeta::new_null(
+        &bucket,
+        key,
+        200,
+        rng.gen_uuid_v4(),
+        &deterministic_body(rng, 0x66, 96),
+    );
+    let v2_bytes = v2.to_bytes();
+
+    // Case A: 1 drive offline (`n - 1 > n / 2` online) with 0 delete transactions ->
+    //         degraded heal AND retired-marker deferral proceed instead of SlowDown.
+    let one_offline_proceeds_ok = {
+        let disks: Vec<SimDiskIo> = (0..n)
+            .map(|i| {
+                SimDiskIo::new(
+                    format!("dr-ok-{}-d{i}", topo.name),
+                    rng.fork(&format!("dr-ok-{i}")),
+                )
+            })
+            .collect();
+        // When `n - 2 >= r` (e.g. `1x4`, `3x2`, `4x2`, `4x4`), leave `n - 2` empty-replaced
+        // (needs heal) and `n - 1` offline; when `n == 3` (`3x1`, `R=2`), `2` online drives
+        // (`0..n-1`) carry `R` copies while `n - 1` is offline.
+        let seed_end = if n.saturating_sub(2) >= r {
+            n - 2
+        } else {
+            n - 1
+        };
+        for disk in disks.iter().take(seed_end) {
+            write_durable_bytes(disk, &live_meta_path(&bucket, key), &v2_bytes)
+                .await
+                .expect("seed degraded v2");
+        }
+        let mut online = vec![true; n];
+        online[n - 1] = false;
+
+        let marker_id = rng.gen_uuid_v4();
+        let heal_res =
+            heal_degraded_object_with_delete_recovery_gate(&disks, &online, &bucket, key, r, w)
+                .await;
+        let defer_res = defer_retired_marker_with_delete_recovery_gate(
+            &disks, &online, &bucket, key, marker_id,
+        )
+        .await;
+
+        let healed_slot_ok = if seed_end < n - 1 {
+            disks[n - 2]
+                .read_file(&live_meta_path(&bucket, key))
+                .await
+                .as_deref()
+                .ok()
+                == Some(v2_bytes.as_slice())
+        } else {
+            true
+        };
+        let marker_path = format!("{RETIRED_MARKER_PREFIX}/{bucket}/{key}/{marker_id}.deferred");
+        let deferred_ok = disks[0].read_file(&marker_path).await.is_ok();
+
+        heal_res.as_ref().is_ok_and(|m| m.etag == v2.etag)
+            && defer_res.is_ok()
+            && healed_slot_ok
+            && deferred_ok
+    };
+
+    // Case B: 1 drive offline + active delete transaction on an online drive ->
+    //         both degraded heal AND retired-marker deferral MUST fail closed with `SlowDown`.
+    let active_tx_fails_closed_ok = {
+        let disks: Vec<SimDiskIo> = (0..n)
+            .map(|i| {
+                SimDiskIo::new(
+                    format!("dr-tx-{}-d{i}", topo.name),
+                    rng.fork(&format!("dr-tx-{i}")),
+                )
+            })
+            .collect();
+        for disk in disks.iter().take(n - 2) {
+            write_durable_bytes(disk, &live_meta_path(&bucket, key), &v2_bytes)
+                .await
+                .expect("seed degraded v2");
+        }
+        write_delete_recovery_tx(&disks[0], rng.gen_uuid_v4(), &bucket, key)
+            .await
+            .expect("write active delete tx");
+        let mut online = vec![true; n];
+        online[n - 1] = false;
+
+        let marker_id = rng.gen_uuid_v4();
+        let heal_res =
+            heal_degraded_object_with_delete_recovery_gate(&disks, &online, &bucket, key, r, w)
+                .await;
+        let defer_res = defer_retired_marker_with_delete_recovery_gate(
+            &disks, &online, &bucket, key, marker_id,
+        )
+        .await;
+        let empty_untouched = disks[n - 2]
+            .read_file(&live_meta_path(&bucket, key))
+            .await
+            .is_err();
+        let marker_path = format!("{RETIRED_MARKER_PREFIX}/{bucket}/{key}/{marker_id}.deferred");
+        let marker_not_written = disks[0].read_file(&marker_path).await.is_err();
+
+        heal_res == Err(OverwriteDiskError::SlowDown)
+            && defer_res == Err(OverwriteDiskError::SlowDown)
+            && empty_untouched
+            && marker_not_written
+    };
+
+    // Case C: No strict majority (`<= n / 2` online drives) with 0 delete tx ->
+    //         fails closed with `SlowDown`.
+    let sub_majority_fails_closed_ok = {
+        let disks: Vec<SimDiskIo> = (0..n)
+            .map(|i| {
+                SimDiskIo::new(
+                    format!("dr-sub-{}-d{i}", topo.name),
+                    rng.fork(&format!("dr-sub-{i}")),
+                )
+            })
+            .collect();
+        let half = n / 2;
+        let online: Vec<bool> = (0..n).map(|i| i < half).collect();
+        let gate_res = check_delete_recovery_quorum_gate(&disks, &online, &bucket, key).await;
+        gate_res == Err(OverwriteDiskError::SlowDown)
+    };
+
+    let ok = one_offline_proceeds_ok && active_tx_fails_closed_ok && sub_majority_fails_closed_ok;
+    let detail = json!({
+        "topology": topo.name,
+        "one_offline_proceeds_ok": one_offline_proceeds_ok,
+        "active_tx_fails_closed_ok": active_tx_fails_closed_ok,
+        "sub_majority_fails_closed_ok": sub_majority_fails_closed_ok,
+    });
+    (ok, detail)
+}
+
+/// Comprehensive PR `#9892` + `#9991` Round-4 regression scenario covering overwrite
+/// abort receipts, clock-skew fail-closed protection, consecutive failure
+/// non-resurrection, generation/tag-fenced delayed undo, mixed-version &
+/// bucket-incarnation RPC fencing, mid-rollback fence loss + cache invalidation,
+/// EC:2 `2+2` split slowtail reads, versioned object tagging survival across
+/// restarts, `R < W` sub-write-quorum interrupted overwrites (`1x4 EC:2` and
+/// `3x2 EC:3`), and degraded-set heal delete-recovery quorum gating.
 pub async fn run_overwrite_recovery_fencing_scenario(
     topology: TopologySpec,
     seed: u64,
@@ -1242,6 +2111,11 @@ pub async fn run_overwrite_recovery_fencing_scenario(
     );
     probes.register_must_hit(
         "tagging.versioned_restart_verified",
+        AssertionKind::Reachable,
+    );
+    probes.register_must_hit("overwrite.sub_wq_r_lt_w_verified", AssertionKind::Reachable);
+    probes.register_must_hit(
+        "overwrite.degraded_heal_proceeded_with_strict_majority",
         AssertionKind::Reachable,
     );
 
@@ -2537,6 +3411,97 @@ pub async fn run_overwrite_recovery_fencing_scenario(
         ops += 4;
     }
 
+    // =========================================================================
+    // Phase 9 (`#9991` Round-4): `R < W` sub-write-quorum interrupted
+    //          overwrites (`k = R = W - 1`) on `1x4 EC:2` (`R=2, W=3`) and
+    //          `3x2 EC:3` (`R=3, W=4`).
+    // =========================================================================
+    {
+        let rng = root_rng.fork("phase9-sub-wq-r-lt-w");
+        let (ok_1x4, detail_1x4) =
+            verify_sub_wq_r_lt_w_geometry(&rng.fork("1x4"), &net, TopologyKind::OneByFour.spec())
+                .await;
+        let (ok_3x2, detail_3x2) =
+            verify_sub_wq_r_lt_w_geometry(&rng.fork("3x2"), &net, TopologyKind::ThreeByTwo.spec())
+                .await;
+        let ok = ok_1x4 && ok_3x2;
+
+        probes.always(
+            "overwrite.sub_wq_r_lt_w_interrupted_overwrites",
+            ok,
+            json!({
+                "ec2_1x4": detail_1x4,
+                "ec3_3x2": detail_3x2,
+            }),
+        );
+        if ok {
+            probes.reachable(
+                "overwrite.sub_wq_r_lt_w_verified",
+                json!({"ok_1x4": ok_1x4, "ok_3x2": ok_3x2}),
+            );
+        } else {
+            oracle.record_violation(
+                "overwrite_sub_wq_r_lt_w",
+                "1x4-and-3x2",
+                "R < W sub-write-quorum interrupted overwrite invariant failed",
+            );
+        }
+        trace.push(format!("p9:ok={ok}:1x4={ok_1x4}:3x2={ok_3x2}"));
+        ops += 16;
+    }
+
+    // =========================================================================
+    // Phase 10 (`#9991` Round-4): Degraded-set heal delete-recovery quorum
+    //           gating (strict majority `> N/2` clean confirmations proceed;
+    //           online delete transaction or `<= N/2` fails closed with SlowDown).
+    // =========================================================================
+    {
+        let rng = root_rng.fork("phase10-degraded-delete-recovery-gate");
+        let (ok_1x4, detail_1x4) = verify_degraded_delete_recovery_gate_for_geometry(
+            &rng.fork("1x4"),
+            TopologyKind::OneByFour.spec(),
+        )
+        .await;
+        let (ok_3x2, detail_3x2) = verify_degraded_delete_recovery_gate_for_geometry(
+            &rng.fork("3x2"),
+            TopologyKind::ThreeByTwo.spec(),
+        )
+        .await;
+        let (ok_topo, detail_topo) = if topology.total_drives >= 3 {
+            verify_degraded_delete_recovery_gate_for_geometry(&rng.fork("active-topo"), topology)
+                .await
+        } else {
+            (true, json!({"skipped": topology.name}))
+        };
+        let ok = ok_1x4 && ok_3x2 && ok_topo;
+
+        probes.always(
+            "overwrite.degraded_heal_delete_recovery_quorum_gating",
+            ok,
+            json!({
+                "ec2_1x4": detail_1x4,
+                "ec3_3x2": detail_3x2,
+                "active_topo": detail_topo,
+            }),
+        );
+        if ok {
+            probes.reachable(
+                "overwrite.degraded_heal_proceeded_with_strict_majority",
+                json!({"topology": topology.name}),
+            );
+        } else {
+            oracle.record_violation(
+                "degraded_heal_delete_recovery_gate",
+                topology.name,
+                "degraded-set heal delete-recovery quorum gating invariant failed",
+            );
+        }
+        trace.push(format!(
+            "p10:ok={ok}:1x4={ok_1x4}:3x2={ok_3x2}:topo={ok_topo}"
+        ));
+        ops += 12;
+    }
+
     // Include deterministic network trace count in trace digest.
     let net_events = net.trace_snapshot().len();
     trace.push(format!("overwrite_recovery:net_events={net_events}"));
@@ -2588,5 +3553,29 @@ mod tests {
         assert!(rename_provably_below_quorum(6, &errs, &dispatch, 4));
         assert!(!rename_provably_below_quorum(6, &errs[..5], &dispatch, 4));
         assert!(!rename_provably_below_quorum(6, &errs, &dispatch[..5], 4));
+    }
+
+    #[tokio::test]
+    async fn r_lt_w_sub_wq_and_degraded_delete_recovery_gate_unit() {
+        let rng = SimRng::from_seed(9991);
+        let clock = SimClock::new();
+        let net = SimNetwork::new(clock, rng.fork("net"));
+
+        let (ok_1x4, _) =
+            verify_sub_wq_r_lt_w_geometry(&rng.fork("1x4"), &net, TopologyKind::OneByFour.spec())
+                .await;
+        assert!(ok_1x4);
+
+        let (ok_3x2, _) =
+            verify_sub_wq_r_lt_w_geometry(&rng.fork("3x2"), &net, TopologyKind::ThreeByTwo.spec())
+                .await;
+        assert!(ok_3x2);
+
+        let (gate_1x4, _) = verify_degraded_delete_recovery_gate_for_geometry(
+            &rng.fork("gate-1x4"),
+            TopologyKind::OneByFour.spec(),
+        )
+        .await;
+        assert!(gate_1x4);
     }
 }

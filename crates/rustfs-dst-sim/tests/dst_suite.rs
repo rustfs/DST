@@ -494,8 +494,14 @@ fn overwrite_recovery_fencing_verifies_all_pr9892_probes_deterministically() {
         "overwrite.mid_rollback_fence_loss_stops_and_invalidates_cache",
         "ec2.split_2_2_slowtail_waits_for_fourth_reply",
         "tagging.versioned_get_preserves_tag_count_after_restart",
+        "overwrite.sub_wq_r_lt_w_interrupted_overwrites",
+        "overwrite.degraded_heal_delete_recovery_quorum_gating",
     ];
-    for topo in [TopologyKind::ThreeByTwo, TopologyKind::FourByFour] {
+    for topo in [
+        TopologyKind::OneByFour,
+        TopologyKind::ThreeByTwo,
+        TopologyKind::FourByFour,
+    ] {
         for seed in 1..=5u64 {
             let first = run_scenario(ScenarioKind::OverwriteRecoveryFencing, topo, seed);
             let second = run_scenario(ScenarioKind::OverwriteRecoveryFencing, topo, seed);
@@ -529,6 +535,9 @@ fn bulk_delete_windowed_io_verifies_all_pr9707_pr9893_pr9892_probes_deterministi
         "bulk_delete.per_row_preconditions_and_degraded_worm_access_denied",
         "bulk_delete.shared_per_set_io_budget_16_reads_32_journals",
         "bulk_delete.s3c1307_deadline_suspended_null_and_post_restart_inventory",
+        "bulk_delete.healthy_multipool_windowing_and_proportional_sizing",
+        "bulk_delete.parallel_suspended_null_lock_checks",
+        "bulk_delete.batched_prepared_delete_rpcs_with_legacy_fallback",
     ];
     for topo in [TopologyKind::FourByFour, TopologyKind::ThreeByTwo] {
         for seed in 1..=5u64 {
