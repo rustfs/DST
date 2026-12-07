@@ -7315,6 +7315,127 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cold_restart_preserves_missing_drive_slot_and_degraded_quorum() {
+        let bucket = "cold-restart";
+        let original_key = "committed-before-loss";
+        let new_key = "written-after-restart";
+        let original_payload = b"acknowledged before the disk failure";
+        let new_payload = b"attempted with one disk missing";
+
+        for (topology, can_write) in [
+            (TopologySpec::new("1x2", 1, 2), false),
+            (TopologyKind::OneByFour.spec(), true),
+            (TopologyKind::FourByTwo.spec(), true),
+        ] {
+            let warm = SimCluster::new(topology, 10047);
+            let slots = warm.drive_slots();
+            let (node, drive, _) = &slots[1];
+            let original = warm
+                .put_object(
+                    node,
+                    bucket,
+                    original_key,
+                    original_payload,
+                    PutConditions::default(),
+                )
+                .await
+                .expect("commit before disk loss");
+            let shard_path = format!("{bucket}/{original_key}/{}/part.1", original.version_id);
+            let disk = &warm.nodes[node].disks[*drive];
+            let original_shard = disk
+                .read_durable_file_sync(&shard_path)
+                .expect("original slot holds its durable shard");
+            let disk_hash = disk.durable_state_hash();
+            let disk_files = disk.all_files();
+            warm.set_drive_offline(node, *drive, true);
+
+            let media = warm.media();
+            drop(warm);
+            let cold = SimCluster::reopen(topology, 10048, &media);
+            let disk = &cold.nodes[node].disks[*drive];
+            let offline_slots: Vec<_> = cold
+                .drive_slots()
+                .into_iter()
+                .filter(|(n, index, _)| cold.nodes[n].disks[*index].is_offline())
+                .collect();
+            assert_eq!(cold.drive_slots(), slots);
+
+            let head = cold
+                .head_object(node, bucket, original_key)
+                .await
+                .expect("surviving drives retain metadata read quorum");
+            assert_eq!(head.version_id, original.version_id);
+            assert_eq!(head.generation, original.generation);
+            assert_eq!(head.orig_len, original_payload.len());
+
+            if can_write {
+                // SimCluster's GET also requires observed write-quorum commit votes.
+                let got = cold
+                    .get_object(node, bucket, original_key)
+                    .await
+                    .expect("survivors provide enough commit votes for data reads");
+                assert_eq!(got.payload, original_payload);
+            }
+
+            let put = cold
+                .put_object(node, bucket, new_key, new_payload, PutConditions::default())
+                .await;
+            if can_write {
+                put.expect("surviving drives retain write quorum");
+                assert_eq!(
+                    cold.get_object(node, bucket, new_key)
+                        .await
+                        .unwrap()
+                        .payload,
+                    new_payload
+                );
+            } else {
+                assert!(
+                    matches!(put, Err(StoreError::WriteQuorumNotMet { .. })),
+                    "one of two drives cannot acknowledge a new write: {put:?}"
+                );
+            }
+            assert_eq!(
+                cold.heal_object(node, bucket, original_key).await.unwrap(),
+                0
+            );
+            assert_eq!(offline_slots, [slots[1].clone()]);
+            assert_eq!(disk.durable_state_hash(), disk_hash);
+            assert_eq!(disk.all_files(), disk_files);
+
+            if can_write {
+                cold.wipe_drive(node, *drive);
+                cold.set_drive_offline(node, *drive, false);
+                assert_eq!(
+                    cold.heal_object(node, bucket, original_key).await.unwrap(),
+                    1
+                );
+                assert_eq!(
+                    disk.read_durable_file_sync(&shard_path),
+                    Some(original_shard)
+                );
+            } else {
+                // The model has no surviving commit proof for a blank 1x2 replacement.
+                cold.set_drive_offline(node, *drive, false);
+                assert_eq!(
+                    cold.get_object(node, bucket, original_key)
+                        .await
+                        .unwrap()
+                        .payload,
+                    original_payload
+                );
+                assert!(
+                    matches!(
+                        cold.get_object(node, bucket, new_key).await,
+                        Err(StoreError::NotFound(_))
+                    ),
+                    "the rejected write must stay absent after the original disk returns"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn stale_if_match_preserves_committed_marker_across_node_restart() {
         let cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 3473);
         let bucket = "bkt";
