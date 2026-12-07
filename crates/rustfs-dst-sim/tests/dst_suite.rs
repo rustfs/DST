@@ -419,6 +419,53 @@ async fn rolling_restart_preserves_reads_after_peer_readmission() {
     );
 }
 
+#[tokio::test]
+async fn single_disk_range_reads_follow_overwrite_across_restart() {
+    use rustfs_dst_sim::ecstore::{PutConditions, SimCluster, StoreError};
+
+    // Model the data contract for rustfs/rustfs#10059. The in-memory disk only
+    // models readability and durability, so there is no allocator timing assertion.
+    const MIB: usize = 1024 * 1024;
+    let cluster = SimCluster::new(TopologyKind::OneByOne.spec(), 10_059);
+    let bucket = "range-reads";
+    let key = "analytical-object";
+    let original_len = 4 * MIB;
+    let replacement_len = 3 * MIB;
+
+    for (length, generation) in [(original_len, 1), (replacement_len, 2)] {
+        let payload: Vec<u8> = (0..length)
+            .map(|offset| (offset % 251 + offset / MIB + generation) as u8)
+            .collect();
+        cluster
+            .put_object("n1", bucket, key, &payload, PutConditions::default())
+            .await
+            .expect("commit the object before issuing range reads");
+        if generation == 2 {
+            cluster.crash_node("n1");
+            cluster.restart_node("n1");
+        }
+
+        let first_range = MIB - 7..2 * MIB + 9;
+        for range in [first_range.clone(), 2 * MIB - 11..2 * MIB + 13, first_range] {
+            let got = cluster
+                .get_object_range("n1", bucket, key, range.start, range.end)
+                .await
+                .expect("committed partial read");
+            assert_eq!(got.status, 206);
+            assert_eq!(got.total_len, length);
+            assert!(
+                got.body == payload[range.clone()],
+                "generation {generation}, range {range:?}"
+            );
+        }
+    }
+
+    assert!(matches!(
+        cluster.get_object_range("n1", bucket, key, replacement_len + 1, original_len).await,
+        Err(StoreError::InvalidRange { len, .. }) if len == replacement_len
+    ));
+}
+
 #[test]
 fn turmoil_tcp_scenario_follows_topology_node_count() {
     let four = run_scenario(ScenarioKind::TurmoilTcpCluster, TopologyKind::FourByFour, 7);
