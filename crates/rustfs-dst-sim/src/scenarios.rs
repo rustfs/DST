@@ -28,8 +28,9 @@ use crate::enterprise_data::{
 };
 use crate::gaps::{
     run_conditional_etag_scenario, run_ec0_fail_closed_scenario, run_ec1_heal_scenario,
-    run_format_bootstrap_scenario, run_lock_congestion_scenario, run_peer_dns_bootstrap_scenario,
-    run_sse_key_routing_scenario, run_suspended_versioning_scenario,
+    run_format_bootstrap_scenario, run_list_objects_v1_marker_scenario,
+    run_lock_congestion_scenario, run_peer_dns_bootstrap_scenario, run_sse_key_routing_scenario,
+    run_suspended_versioning_scenario,
 };
 use crate::governance::{
     run_lifecycle_expiration_scenario, run_lifecycle_tag_scenario,
@@ -197,6 +198,8 @@ pub enum ScenarioKind {
     OverwriteRecoveryFencing,
     /// Windowed bulk-delete locks, path independence, alias/hot-key coalescing, per-row preconditions, degraded WORM AccessDenied, shared per-set I/O budgets, and S3C-1307 inventory (rustfs/rustfs#9707, #9893, #9892).
     BulkDeleteWindowedIoAndCoalescing,
+    /// ListObjects V1 delimiter pagination with delete-marker-heavy common prefixes and `[rustfs_cache:v2,...]` NextMarker resumption (rustfs/rustfs#10053).
+    ListObjectsV1Marker,
 }
 
 impl ScenarioKind {
@@ -293,7 +296,7 @@ impl ScenarioKind {
         ScenarioKind::PoolHotReloadDecommission,
     ];
 
-    pub const GAPS: [ScenarioKind; 11] = [
+    pub const GAPS: [ScenarioKind; 12] = [
         ScenarioKind::Ec0FailClosed,
         ScenarioKind::SuspendedVersioning,
         ScenarioKind::PostObjectSts,
@@ -305,9 +308,10 @@ impl ScenarioKind {
         ScenarioKind::PeerDnsBootstrap,
         ScenarioKind::OverwriteRecoveryFencing,
         ScenarioKind::BulkDeleteWindowedIoAndCoalescing,
+        ScenarioKind::ListObjectsV1Marker,
     ];
 
-    pub const ALL: [ScenarioKind; 53] = [
+    pub const ALL: [ScenarioKind; 54] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -361,6 +365,7 @@ impl ScenarioKind {
         ScenarioKind::PeerDnsBootstrap,
         ScenarioKind::OverwriteRecoveryFencing,
         ScenarioKind::BulkDeleteWindowedIoAndCoalescing,
+        ScenarioKind::ListObjectsV1Marker,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -420,6 +425,7 @@ impl ScenarioKind {
             Self::PeerDnsBootstrap => "peer-dns-bootstrap",
             Self::OverwriteRecoveryFencing => "overwrite-recovery-fencing",
             Self::BulkDeleteWindowedIoAndCoalescing => "bulk-delete-windowed-io",
+            Self::ListObjectsV1Marker => "list-objects-v1-marker",
         }
     }
 
@@ -583,6 +589,9 @@ impl ScenarioKind {
             }
             Self::BulkDeleteWindowedIoAndCoalescing => {
                 "[#9707/#9893/#9892] Windowed bulk-delete early lock release, path independence, hot-key/alias coalescing & dedup cache invalidation, per-row preconditions, degraded WORM AccessDenied, shared 16/32 I/O budget, and S3C-1307 inventory"
+            }
+            Self::ListObjectsV1Marker => {
+                "[G24] ListObjects V1 delimiter pagination advances [rustfs_cache:v2,scan:1,payload:...] NextMarker over delete-marker-heavy prefixes without re-wrapping and preserves literal keys via [rustfs_cache:v2,return:] (intent: rustfs#10053)"
             }
         }
     }
@@ -1142,6 +1151,15 @@ async fn run_scenario_async(
         ScenarioKind::BulkDeleteWindowedIoAndCoalescing => {
             ops = run_bulk_delete_windowed_io_scenario(
                 topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::ListObjectsV1Marker => {
+            ops = run_list_objects_v1_marker_scenario(
                 seed,
                 cluster.probes.clone(),
                 &mut oracle,
