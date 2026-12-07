@@ -3690,17 +3690,22 @@ impl SimCluster {
                 return Err(StoreError::PreconditionFailed);
             }
         }
-        if let Some(expected_etag) = &conditions.if_match_sha256 {
-            let bare = etag_bare(expected_etag);
-            let matches = current_latest
+        if let Some(expected_etag) = &conditions.if_match_sha256
+            && let Some(error) = match current_latest
                 .as_ref()
-                .is_some_and(|m| !m.is_delete_marker && bare == m.payload_sha256);
-            if !matches {
-                if let Some(ref lease) = lease_opt {
-                    lock_client.release(lease).await;
+                .filter(|meta| !meta.is_delete_marker)
+            {
+                None => Some(StoreError::NotFound(resource.clone())),
+                Some(meta) if etag_bare(expected_etag) != meta.payload_sha256 => {
+                    Some(StoreError::PreconditionFailed)
                 }
-                return Err(StoreError::PreconditionFailed);
+                Some(_) => None,
             }
+        {
+            if let Some(ref lease) = lease_opt {
+                lock_client.release(lease).await;
+            }
+            return Err(error);
         }
 
         let max_seen_gen = found
@@ -7307,6 +7312,48 @@ mod tests {
             successes, 1,
             "expected exactly 1 CAS winner: a={res_a:?}, b={res_b:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn stale_if_match_preserves_committed_marker_across_node_restart() {
+        let cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 3473);
+        let bucket = "bkt";
+        let key = "conditional";
+        let original = cluster
+            .put_object("n1", bucket, key, b"original", PutConditions::default())
+            .await
+            .expect("seed version before deletion");
+        let marker = cluster
+            .delete_object("n2", bucket, key)
+            .await
+            .expect("commit delete marker before node failure");
+
+        cluster.crash_node("n2");
+        let result = cluster
+            .put_object(
+                "n3",
+                bucket,
+                key,
+                b"stale writer must not resurrect the key",
+                PutConditions {
+                    if_match_sha256: Some(original.payload_sha256),
+                    ..PutConditions::default()
+                },
+            )
+            .await;
+        assert!(matches!(result, Err(StoreError::NotFound(_))), "{result:?}");
+
+        cluster.restart_node("n2");
+        for node in cluster.topology.node_ids() {
+            let current = cluster
+                .inspect_object_state(&node, bucket, key)
+                .await
+                .expect("read current metadata after restart")
+                .expect("the acknowledged marker should survive");
+            assert!(current.is_delete_marker, "{node}: {current:?}");
+            assert_eq!(current.version_id, marker.version_id, "{node}");
+            assert_eq!(current.generation, marker.generation, "{node}");
+        }
     }
 
     #[tokio::test]
