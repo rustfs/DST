@@ -19,8 +19,10 @@
 //! itself has the same behavior. Issue numbers record the intended product
 //! invariant.
 
+mod list_objects_v1_marker;
 mod peer_dns;
 mod sse_key_routing;
+pub(crate) use list_objects_v1_marker::run_list_objects_v1_marker_scenario;
 pub(crate) use peer_dns::run_peer_dns_bootstrap_scenario;
 pub(crate) use sse_key_routing::run_sse_key_routing_scenario;
 

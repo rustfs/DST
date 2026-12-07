@@ -23,8 +23,8 @@ use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 53);
-    assert_eq!(ScenarioKind::GAPS.len(), 11);
+    assert_eq!(ScenarioKind::ALL.len(), 54);
+    assert_eq!(ScenarioKind::GAPS.len(), 12);
     assert_eq!(ScenarioKind::CORE.len(), 7);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
     assert_eq!(ScenarioKind::SCANNER.len(), 11);
@@ -570,5 +570,46 @@ fn bucket_replication_cancelled_delete_admission_probe_passes() {
             .expect("missing cancelled delete admission probe");
         assert_eq!(probe.pass_count, 1);
         assert_eq!(probe.fail_count, 0);
+    }
+}
+
+#[test]
+fn list_objects_v1_marker_verifies_issue_10053_probes_deterministically() {
+    let required = [
+        "list_v1.issue_10053_resumes_and_terminates_with_expected_prefixes",
+        "list_v1.scan_cursor_advances_strictly_without_nesting_and_stays_bounded",
+        "list_v1.all_delete_marker_prefix_omitted_across_cursor_pages",
+        "list_v1.dash_delimiter_resumes_and_preserves_direct_keys",
+        "list_v1.literal_cache_shaped_keys_preserved_via_return_escape",
+        "list_v1.legacy_rewrap_negative_control_proves_exponential_non_termination",
+    ];
+    for seed in [2026u64, 10053, 4242] {
+        let first = run_scenario(
+            ScenarioKind::ListObjectsV1Marker,
+            TopologyKind::FourByFour,
+            seed,
+        );
+        let second = run_scenario(
+            ScenarioKind::ListObjectsV1Marker,
+            TopologyKind::FourByFour,
+            seed,
+        );
+        assert!(
+            first.passed,
+            "ListObjectsV1Marker seed={seed} failed: {:?}",
+            first.violations
+        );
+        assert_eq!(
+            first, second,
+            "non-determinism detected in ListObjectsV1Marker seed={seed}"
+        );
+        for probe_id in required {
+            let stats = first
+                .probes
+                .get(probe_id)
+                .unwrap_or_else(|| panic!("missing probe {probe_id}"));
+            assert!(stats.pass_count > 0, "{probe_id} was not hit");
+            assert_eq!(stats.fail_count, 0, "{probe_id} had failures");
+        }
     }
 }
