@@ -28,8 +28,9 @@ use crate::enterprise_data::{
 };
 use crate::gaps::{
     run_conditional_etag_scenario, run_ec0_fail_closed_scenario, run_ec1_heal_scenario,
-    run_format_bootstrap_scenario, run_lock_congestion_scenario, run_peer_dns_bootstrap_scenario,
-    run_sse_key_routing_scenario, run_suspended_versioning_scenario,
+    run_fleet_capability_scenario, run_format_bootstrap_scenario, run_lock_congestion_scenario,
+    run_peer_dns_bootstrap_scenario, run_sse_key_routing_scenario,
+    run_suspended_versioning_scenario,
 };
 use crate::governance::{
     run_lifecycle_expiration_scenario, run_lifecycle_tag_scenario,
@@ -197,6 +198,8 @@ pub enum ScenarioKind {
     OverwriteRecoveryFencing,
     /// Windowed bulk-delete locks, path independence, alias/hot-key coalescing, per-row preconditions, degraded WORM AccessDenied, shared per-set I/O budgets, and S3C-1307 inventory (rustfs/rustfs#9707, #9893, #9892).
     BulkDeleteWindowedIoAndCoalescing,
+    /// Fleet Capability Protocol schema v1 ledger, monotonic CAS/runtime reloads, and observe-only RPC proof exchange (rustfs/rustfs#9973).
+    FleetCapabilityProtocol,
 }
 
 impl ScenarioKind {
@@ -293,7 +296,7 @@ impl ScenarioKind {
         ScenarioKind::PoolHotReloadDecommission,
     ];
 
-    pub const GAPS: [ScenarioKind; 11] = [
+    pub const GAPS: [ScenarioKind; 12] = [
         ScenarioKind::Ec0FailClosed,
         ScenarioKind::SuspendedVersioning,
         ScenarioKind::PostObjectSts,
@@ -305,9 +308,10 @@ impl ScenarioKind {
         ScenarioKind::PeerDnsBootstrap,
         ScenarioKind::OverwriteRecoveryFencing,
         ScenarioKind::BulkDeleteWindowedIoAndCoalescing,
+        ScenarioKind::FleetCapabilityProtocol,
     ];
 
-    pub const ALL: [ScenarioKind; 53] = [
+    pub const ALL: [ScenarioKind; 54] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -361,6 +365,7 @@ impl ScenarioKind {
         ScenarioKind::PeerDnsBootstrap,
         ScenarioKind::OverwriteRecoveryFencing,
         ScenarioKind::BulkDeleteWindowedIoAndCoalescing,
+        ScenarioKind::FleetCapabilityProtocol,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -420,6 +425,7 @@ impl ScenarioKind {
             Self::PeerDnsBootstrap => "peer-dns-bootstrap",
             Self::OverwriteRecoveryFencing => "overwrite-recovery-fencing",
             Self::BulkDeleteWindowedIoAndCoalescing => "bulk-delete-windowed-io",
+            Self::FleetCapabilityProtocol => "fleet-capability-protocol",
         }
     }
 
@@ -583,6 +589,9 @@ impl ScenarioKind {
             }
             Self::BulkDeleteWindowedIoAndCoalescing => {
                 "[#9707/#9893/#9892] Windowed bulk-delete early lock release, path independence, hot-key/alias coalescing & dedup cache invalidation, per-row preconditions, degraded WORM AccessDenied, shared 16/32 I/O budget, and S3C-1307 inventory"
+            }
+            Self::FleetCapabilityProtocol => {
+                "[#9973] Fleet capability ledger v1 fail-closed decoding, crash-atomic persistence, monotonic CAS & runtime reloads, and observe-only RPC proof exchange"
             }
         }
     }
@@ -1141,6 +1150,16 @@ async fn run_scenario_async(
         }
         ScenarioKind::BulkDeleteWindowedIoAndCoalescing => {
             ops = run_bulk_delete_windowed_io_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::FleetCapabilityProtocol => {
+            ops = run_fleet_capability_scenario(
                 topology,
                 seed,
                 cluster.probes.clone(),
