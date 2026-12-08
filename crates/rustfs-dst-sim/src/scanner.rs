@@ -915,7 +915,42 @@ enum MrfOutcome {
     DischargedHealthy,
     DischargedAbsent,
     HealedAndDischarged,
+    HeldUnverified,
     Requeued,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeldMrfIdentity {
+    incarnation: u64,
+    lease: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeldMrfDriveEvidence {
+    Absent,
+    Present,
+    Unavailable,
+}
+
+fn prove_held_mrf_absence(
+    identity: HeldMrfIdentity,
+    expected_drives: usize,
+    drives: &[HeldMrfDriveEvidence],
+    recovery_pending: bool,
+) -> Option<HeldMrfIdentity> {
+    (!recovery_pending
+        && expected_drives > 0
+        && drives.len() == expected_drives
+        && drives
+            .iter()
+            .all(|drive| *drive == HeldMrfDriveEvidence::Absent))
+    .then_some(identity)
+}
+
+fn apply_held_mrf_absence(checkpoint: &mut Option<HeldMrfIdentity>, proof: HeldMrfIdentity) {
+    if *checkpoint == Some(proof) {
+        *checkpoint = None;
+    }
 }
 
 pub async fn run_scanner_mrf_heal_starvation_scenario(
@@ -1037,7 +1072,7 @@ pub async fn run_scanner_mrf_heal_starvation_scenario(
     let mut scanner_heal_last_tick = 0usize;
     let mut mrf_last_tick = 0usize;
     let mut discharged_healthy = 0usize;
-    let mut discharged_legacy = 0usize;
+    let mut held_legacy = 0usize;
     let mut discharged_absent = 0usize;
     let mut stranded_backup_converged = false;
     let mut max_attempts_seen = 0u32;
@@ -1083,10 +1118,10 @@ pub async fn run_scanner_mrf_heal_starvation_scenario(
                 discharged_healthy += 1;
                 MrfOutcome::DischargedHealthy
             }
-            // #9370, #8192: MinIO-adopted legacy healthy -> MUST discharge!
+            // A healthy legacy shard set lacks independent content identity.
             Some(ObjectOnDiskState::HealthyMinioLegacy) => {
-                discharged_legacy += 1;
-                MrfOutcome::DischargedHealthy
+                held_legacy += 1;
+                MrfOutcome::HeldUnverified
             }
             // #7997, #8590, #8132, #8235: FileNotFound / deleted bucket -> classify `absent`
             // and discharge (NEVER `recreate_failed` infinite retry!).
@@ -1143,8 +1178,52 @@ pub async fn run_scanner_mrf_heal_starvation_scenario(
     let anti_starvation_verified =
         scanner_heal_last_tick < mrf_last_tick && read_repair_last_tick < mrf_last_tick;
 
+    let original = HeldMrfIdentity {
+        incarnation: 1,
+        lease: 1,
+    };
+    let mut drives = vec![HeldMrfDriveEvidence::Absent; topology.total_drives];
+    let blocked_slot = rng.gen_range_usize(topology.total_drives);
+    let blocked = [
+        HeldMrfDriveEvidence::Present,
+        HeldMrfDriveEvidence::Unavailable,
+    ]
+    .into_iter()
+    .all(|state| {
+        drives[blocked_slot] = state;
+        prove_held_mrf_absence(original, topology.total_drives, &drives, false).is_none()
+    });
+    drives[blocked_slot] = HeldMrfDriveEvidence::Absent;
+    let incomplete =
+        prove_held_mrf_absence(original, topology.total_drives, &drives[1..], false).is_none();
+    let recovery_blocked =
+        prove_held_mrf_absence(original, topology.total_drives, &drives, true).is_none();
+    let proof = prove_held_mrf_absence(original, topology.total_drives, &drives, false);
+    let mut checkpoint = Some(original);
+    let old_proof_safe = proof.is_some_and(|proof| {
+        let mut new_bucket = Some(HeldMrfIdentity {
+            incarnation: 2,
+            ..original
+        });
+        let mut rearmed = Some(HeldMrfIdentity {
+            lease: 2,
+            ..original
+        });
+        apply_held_mrf_absence(&mut new_bucket, proof);
+        apply_held_mrf_absence(&mut rearmed, proof);
+        apply_held_mrf_absence(&mut checkpoint, proof);
+        new_bucket.is_some() && rearmed.is_some()
+    });
+    let held_absence_safe =
+        blocked && incomplete && recovery_blocked && old_proof_safe && checkpoint.is_none();
+    probes.always(
+        "invariant.mrf_held_absence_requires_complete_evidence_and_original_responsibility",
+        held_absence_safe,
+        json!({"blocked_slot": blocked_slot, "blocked": blocked, "incomplete": incomplete, "recovery_blocked": recovery_blocked, "old_proof_safe": old_proof_safe}),
+    );
+
     trace.push(format!(
-        "mrf_done:healthy={discharged_healthy}:legacy={discharged_legacy}:absent={discharged_absent}:scanner={scanner_heal_executed}:rr={read_repair_executed}"
+        "mrf_done:healthy={discharged_healthy}:held_legacy={held_legacy}:absent={discharged_absent}:scanner={scanner_heal_executed}:rr={read_repair_executed}"
     ));
 
     probes.always(
@@ -1153,9 +1232,9 @@ pub async fn run_scanner_mrf_heal_starvation_scenario(
         json!({"discharged_healthy": discharged_healthy, "max_attempts": max_attempts_seen}),
     );
     probes.always(
-        "invariant.mrf_discharges_legacy_minio_adopted_objects",
-        discharged_legacy == 1 && no_endless_loop,
-        json!({"discharged_legacy": discharged_legacy}),
+        "invariant.mrf_parks_healthy_legacy_without_content_proof",
+        held_legacy == 1 && no_endless_loop,
+        json!({"held_legacy": held_legacy}),
     );
     probes.always(
         "invariant.mrf_discharges_absent_and_deleted_bucket_intents",
@@ -1179,7 +1258,11 @@ pub async fn run_scanner_mrf_heal_starvation_scenario(
         json!({"stranded_backup_converged": stranded_backup_converged, "valid_child_intact": valid_child_intact}),
     );
 
-    if !queues_drained || scanner_heal_executed != 8 || !stranded_backup_converged {
+    if !queues_drained
+        || scanner_heal_executed != 8
+        || !stranded_backup_converged
+        || !held_absence_safe
+    {
         oracle.record_violation(
             "scanner_mrf_heal_starvation",
             "mrf-queue",

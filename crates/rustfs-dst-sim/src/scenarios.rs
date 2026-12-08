@@ -141,7 +141,7 @@ pub enum ScenarioKind {
     ScannerCheckpointFailover,
     /// [S2] Scanner usage census durability, follower dirty-journal observation, ENOENT debt safety, read-only /tmp, and ILM decrement (#9520, #9471, #9664, #9672, #8478, #8670, #6958, #8106, #8924).
     ScannerUsageCensusDurability,
-    /// [S3] MRF discharge for healthy/legacy/absent objects, anti-starvation priority lanes, and stranded xl.meta.bkp convergence (#9629, #9370, #7951, #7997, #8608, #9671).
+    /// [S3] MRF absence proof, retained legacy responsibilities, anti-starvation lanes and stranded xl.meta.bkp convergence (#9810, #9629, #9370, #7951, #7997, #8608, #9671).
     ScannerMrfHealStarvation,
     /// [S4] Deep bitrot in-place heal (no EEXIST), xl.meta corruption, 1-byte tail truncation, stale delete-marker rejoin, and Deep pacing (#5821, #5837, #8005, #8007, #8015, #8764).
     ScannerDeepBitrotHeal,
@@ -510,7 +510,7 @@ impl ScenarioKind {
                 "[S2] Scanner usage census durability, follower dirty-journal observation, ENOENT debt safety, read-only /tmp fallback, and ILM decrement"
             }
             Self::ScannerMrfHealStarvation => {
-                "[S3] MRF discharge for healthy/legacy/absent objects, anti-starvation heal lanes, and stranded xl.meta.bkp convergence"
+                "[S3] Held MRF absence proof, anti-starvation heal lanes, and stranded xl.meta.bkp convergence"
             }
             Self::ScannerDeepBitrotHeal => {
                 "[S4] Deep bitrot in-place heal (no EEXIST), xl.meta corruption, 1-byte tail truncation, stale delete-marker rejoin, and Deep pacing"
