@@ -915,7 +915,179 @@ enum MrfOutcome {
     DischargedHealthy,
     DischargedAbsent,
     HealedAndDischarged,
+    HeldUnverified,
     Requeued,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeldMrfKind {
+    PartialWrite,
+    MetadataCorruption,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeldMrfIdentity {
+    kind: HeldMrfKind,
+    bucket: String,
+    object: String,
+    version_id: Option<u64>,
+    scope: Option<(usize, usize)>,
+    source_bucket_incarnation_id: Option<u64>,
+    lease: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeldMrfProbe {
+    Complete,
+    Residual,
+    Unavailable,
+    Incomplete,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HeldMrfStep {
+    BeginDelete,
+    FinishDelete,
+    Probe(HeldMrfProbe, bool),
+    RejectMismatchedReceipts,
+    Replay,
+    RecreateBucket,
+    RestoreWithoutSource,
+    Write,
+    Deliver(bool),
+}
+
+struct HeldMrfCheckpoint {
+    entry: Option<HeldMrfIdentity>,
+    receipt: Option<HeldMrfIdentity>,
+    bucket_incarnation: u64,
+    delete_recovery_pending: bool,
+}
+
+impl HeldMrfCheckpoint {
+    fn probe(
+        &self,
+        disk_state: &ObjectOnDiskState,
+        expected_drives: usize,
+        fault_slot: usize,
+        probe: HeldMrfProbe,
+    ) -> Option<HeldMrfIdentity> {
+        let entry = self.entry.as_ref()?;
+        if self.delete_recovery_pending
+            || entry.kind != HeldMrfKind::PartialWrite
+            || entry.version_id.is_some()
+            || entry.scope.is_none()
+            || entry.source_bucket_incarnation_id != Some(self.bucket_incarnation)
+        {
+            return None;
+        }
+        let slots = (0..expected_drives)
+            .filter(|slot| probe != HeldMrfProbe::Incomplete || *slot != fault_slot);
+        let mut confirmations = 0;
+        for slot in slots {
+            if *disk_state != ObjectOnDiskState::Absent
+                || (matches!(probe, HeldMrfProbe::Residual | HeldMrfProbe::Unavailable)
+                    && slot == fault_slot)
+            {
+                return None;
+            }
+            confirmations += 1;
+        }
+        (confirmations > 0 && confirmations == expected_drives).then(|| entry.clone())
+    }
+
+    fn deliver(&mut self, receipt: &HeldMrfIdentity) -> bool {
+        if self.entry.as_ref() == Some(receipt) {
+            self.entry = None;
+            return true;
+        }
+        false
+    }
+
+    fn reject_mismatched_receipts(&mut self) -> bool {
+        let Some(receipt) = self.receipt.clone() else {
+            return false;
+        };
+        let mut wrong_kind = receipt.clone();
+        wrong_kind.kind = HeldMrfKind::MetadataCorruption;
+        let mut wrong_bucket = receipt.clone();
+        wrong_bucket.bucket.push_str("-other");
+        let mut wrong_object = receipt.clone();
+        wrong_object.object.push_str("-other");
+        let mut wrong_version = receipt.clone();
+        wrong_version.version_id = Some(1);
+        let mut wrong_scope = receipt.clone();
+        wrong_scope.scope = Some((1, 0));
+        let mut wrong_set = receipt.clone();
+        wrong_set.scope = Some((0, 1));
+        let mut wrong_source = receipt.clone();
+        wrong_source.source_bucket_incarnation_id = Some(self.bucket_incarnation + 1);
+        [
+            wrong_kind,
+            wrong_bucket,
+            wrong_object,
+            wrong_version,
+            wrong_scope,
+            wrong_set,
+            wrong_source,
+        ]
+        .iter()
+        .all(|candidate| !self.deliver(candidate))
+            && self.entry.as_ref() == Some(&receipt)
+    }
+
+    fn step(
+        &mut self,
+        step: HeldMrfStep,
+        disk_state: &mut ObjectOnDiskState,
+        expected_drives: usize,
+        fault_slot: usize,
+    ) -> bool {
+        match step {
+            HeldMrfStep::BeginDelete => {
+                *disk_state = ObjectOnDiskState::Absent;
+                self.delete_recovery_pending = true;
+                self.entry.is_some()
+            }
+            HeldMrfStep::FinishDelete => {
+                self.delete_recovery_pending = false;
+                self.entry.is_some()
+            }
+            HeldMrfStep::Probe(probe, should_prove) => {
+                self.receipt = self.probe(disk_state, expected_drives, fault_slot, probe);
+                self.receipt.is_some() == should_prove && self.entry.is_some()
+            }
+            HeldMrfStep::RejectMismatchedReceipts => self.reject_mismatched_receipts(),
+            HeldMrfStep::Replay | HeldMrfStep::RecreateBucket | HeldMrfStep::Write => {
+                let Some(entry) = self.entry.as_mut() else {
+                    return false;
+                };
+                if matches!(step, HeldMrfStep::RecreateBucket) {
+                    self.bucket_incarnation += 1;
+                }
+                if !matches!(step, HeldMrfStep::Replay) {
+                    *disk_state = ObjectOnDiskState::HealthyMinioLegacy;
+                    entry.source_bucket_incarnation_id = Some(self.bucket_incarnation);
+                }
+                entry.lease += 1;
+                true
+            }
+            HeldMrfStep::RestoreWithoutSource => {
+                let Some(entry) = self.entry.as_mut() else {
+                    return false;
+                };
+                entry.source_bucket_incarnation_id = None;
+                entry.lease += 1;
+                true
+            }
+            HeldMrfStep::Deliver(should_retire) => {
+                let Some(receipt) = self.receipt.take() else {
+                    return false;
+                };
+                self.deliver(&receipt) == should_retire && self.entry.is_none() == should_retire
+            }
+        }
+    }
 }
 
 pub async fn run_scanner_mrf_heal_starvation_scenario(
@@ -928,15 +1100,22 @@ pub async fn run_scanner_mrf_heal_starvation_scenario(
     let rng = SimRng::from_seed(seed).fork("scanner-mrf");
     let mut ops = 0u64;
 
+    if topology.total_drives == 0 {
+        oracle.record_violation(
+            "scanner_mrf_heal_starvation",
+            "topology",
+            "MRF absence requires an erasure set with at least one drive",
+        );
+        return ops;
+    }
+
+    let held_key = ("bkt".to_string(), "minio-adopted-legacy".to_string());
     let mut disk_state: BTreeMap<(String, String), ObjectOnDiskState> = BTreeMap::new();
     disk_state.insert(
         ("bkt".into(), "already-healthy".into()),
         ObjectOnDiskState::HealthyCurrent,
     );
-    disk_state.insert(
-        ("bkt".into(), "minio-adopted-legacy".into()),
-        ObjectOnDiskState::HealthyMinioLegacy,
-    );
+    disk_state.insert(held_key.clone(), ObjectOnDiskState::HealthyMinioLegacy);
     disk_state.insert(
         ("bkt".into(), "deleted-before-heal".into()),
         ObjectOnDiskState::Absent,
@@ -1037,17 +1216,64 @@ pub async fn run_scanner_mrf_heal_starvation_scenario(
     let mut scanner_heal_last_tick = 0usize;
     let mut mrf_last_tick = 0usize;
     let mut discharged_healthy = 0usize;
-    let mut discharged_legacy = 0usize;
+    let mut held_legacy = 0usize;
     let mut discharged_absent = 0usize;
     let mut stranded_backup_converged = false;
     let mut max_attempts_seen = 0u32;
 
+    use HeldMrfProbe::{Complete, Incomplete, Residual, Unavailable};
+    use HeldMrfStep::*;
+    let mut held_steps = VecDeque::from([
+        Probe(Complete, false),
+        BeginDelete,
+        Probe(Complete, false),
+        FinishDelete,
+        Probe(Residual, false),
+        Probe(Unavailable, false),
+        Probe(Incomplete, false),
+        Probe(Complete, true),
+        RejectMismatchedReceipts,
+        Replay,
+        Deliver(false),
+        Probe(Complete, true),
+        RecreateBucket,
+        Deliver(false),
+        RestoreWithoutSource,
+        BeginDelete,
+        FinishDelete,
+        Probe(Complete, false),
+        Write,
+        BeginDelete,
+        FinishDelete,
+        Probe(Complete, true),
+        Deliver(true),
+    ]);
+    let fault_slot = rng.gen_range_usize(topology.total_drives);
+    let mut checkpoint = None::<HeldMrfCheckpoint>;
+    let mut held_absence_safe = true;
+    let mut next_held_tick = 0;
+
     let mut tick = 0usize;
     let max_ticks = burst_size * 3 + 64;
-    while (!mrf_queue.is_empty() || !scanner_queue.is_empty() || !read_repair_queue.is_empty())
+    while (!mrf_queue.is_empty()
+        || !scanner_queue.is_empty()
+        || !read_repair_queue.is_empty()
+        || (checkpoint.is_some() && !held_steps.is_empty()))
         && tick < max_ticks
     {
         tick += 1;
+        if tick >= next_held_tick
+            && let Some(hold) = checkpoint.as_mut()
+            && let Some(step) = held_steps.pop_front()
+        {
+            let passed = disk_state
+                .get_mut(&held_key)
+                .is_some_and(|state| hold.step(step, state, topology.total_drives, fault_slot));
+            held_absence_safe &= passed;
+            trace.push(format!("mrf_held:{tick}:{step:?}:passed={passed}"));
+            ops += 1;
+            next_held_tick = tick + 1 + rng.gen_range_usize(3);
+        }
         // Reserved slots: every 3rd tick serves ReadRepair, every 3rd+1 serves ScannerHeal,
         // fallback serves MRF Normal.
         let item = match tick % 3 {
@@ -1066,7 +1292,7 @@ pub async fn run_scanner_mrf_heal_starvation_scenario(
         };
 
         let Some(mut resp) = item else {
-            break;
+            continue;
         };
         resp.attempts += 1;
         max_attempts_seen = max_attempts_seen.max(resp.attempts);
@@ -1083,10 +1309,24 @@ pub async fn run_scanner_mrf_heal_starvation_scenario(
                 discharged_healthy += 1;
                 MrfOutcome::DischargedHealthy
             }
-            // #9370, #8192: MinIO-adopted legacy healthy -> MUST discharge!
+            // A healthy legacy shard set lacks independent content identity.
             Some(ObjectOnDiskState::HealthyMinioLegacy) => {
-                discharged_legacy += 1;
-                MrfOutcome::DischargedHealthy
+                held_legacy += 1;
+                checkpoint = Some(HeldMrfCheckpoint {
+                    entry: Some(HeldMrfIdentity {
+                        kind: HeldMrfKind::PartialWrite,
+                        bucket: resp.bucket.clone(),
+                        object: resp.key.clone(),
+                        version_id: None,
+                        scope: Some((0, 0)),
+                        source_bucket_incarnation_id: Some(1),
+                        lease: resp.id,
+                    }),
+                    receipt: None,
+                    bucket_incarnation: 1,
+                    delete_recovery_pending: false,
+                });
+                MrfOutcome::HeldUnverified
             }
             // #7997, #8590, #8132, #8235: FileNotFound / deleted bucket -> classify `absent`
             // and discharge (NEVER `recreate_failed` infinite retry!).
@@ -1143,8 +1383,16 @@ pub async fn run_scanner_mrf_heal_starvation_scenario(
     let anti_starvation_verified =
         scanner_heal_last_tick < mrf_last_tick && read_repair_last_tick < mrf_last_tick;
 
+    let held_retired = checkpoint.is_some_and(|hold| hold.entry.is_none());
+    held_absence_safe &= held_steps.is_empty() && held_retired;
+    probes.always(
+        "invariant.mrf_held_absence_requires_complete_evidence_and_original_responsibility",
+        held_absence_safe,
+        json!({"fault_slot": fault_slot, "pending_steps": held_steps.len(), "retired": held_retired}),
+    );
+
     trace.push(format!(
-        "mrf_done:healthy={discharged_healthy}:legacy={discharged_legacy}:absent={discharged_absent}:scanner={scanner_heal_executed}:rr={read_repair_executed}"
+        "mrf_done:healthy={discharged_healthy}:held_legacy={held_legacy}:absent={discharged_absent}:scanner={scanner_heal_executed}:rr={read_repair_executed}"
     ));
 
     probes.always(
@@ -1153,9 +1401,9 @@ pub async fn run_scanner_mrf_heal_starvation_scenario(
         json!({"discharged_healthy": discharged_healthy, "max_attempts": max_attempts_seen}),
     );
     probes.always(
-        "invariant.mrf_discharges_legacy_minio_adopted_objects",
-        discharged_legacy == 1 && no_endless_loop,
-        json!({"discharged_legacy": discharged_legacy}),
+        "invariant.mrf_parks_healthy_legacy_without_content_proof",
+        held_legacy == 1 && no_endless_loop,
+        json!({"held_legacy": held_legacy}),
     );
     probes.always(
         "invariant.mrf_discharges_absent_and_deleted_bucket_intents",
@@ -1186,7 +1434,56 @@ pub async fn run_scanner_mrf_heal_starvation_scenario(
             "MRF queue failed to discharge or starved scanner/read-repair heals",
         );
     }
+    if !held_absence_safe {
+        oracle.record_violation(
+            "scanner_mrf_heal_starvation",
+            "held-responsibility",
+            "Held MRF lifecycle violated the probe or exact retirement invariant",
+        );
+    }
     ops
+}
+
+#[cfg(test)]
+mod held_mrf_tests {
+    use super::*;
+    use crate::topology::TopologyKind;
+
+    #[tokio::test]
+    async fn held_absence_with_one_drive_runs_the_full_scheduler_lifecycle() {
+        let topology = TopologyKind::OneByOne.spec();
+        let probes = ProbeRegistry::new();
+        let mut oracle = ConsistencyOracle::new(probes.clone());
+        let mut trace = Vec::new();
+        run_scanner_mrf_heal_starvation_scenario(
+            topology,
+            42,
+            probes.clone(),
+            &mut oracle,
+            &mut trace,
+        )
+        .await;
+        assert!(oracle.violations().is_empty());
+        assert!(probes.violations().is_empty());
+        assert!(
+            trace
+                .iter()
+                .any(|row| row.ends_with(":Deliver(true):passed=true"))
+        );
+    }
+
+    #[tokio::test]
+    async fn held_absence_with_zero_drives_reports_an_invalid_topology() {
+        let topology = TopologySpec::new("empty", 0, 0);
+        let probes = ProbeRegistry::new();
+        let mut oracle = ConsistencyOracle::new(probes.clone());
+        let mut trace = Vec::new();
+        let ops =
+            run_scanner_mrf_heal_starvation_scenario(topology, 42, probes, &mut oracle, &mut trace)
+                .await;
+        assert_eq!(ops, 0);
+        assert_eq!(oracle.violations().len(), 1);
+    }
 }
 
 // ---------------------------------------------------------------------------
