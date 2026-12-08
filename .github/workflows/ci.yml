@@ -33,6 +33,11 @@ jobs:
       - name: Run workspace test suite
         run: cargo test --workspace
 
+      - name: Replay permanent bug-to-seed regression ledger (Gate 1)
+        run: |
+          mkdir -p dst-artifacts
+          cargo run --release -p rustfs-dst-cli -- regress --corpus corpus/regressions.json --cert-report dst-artifacts/dst-cert-verdict.json
+
       - name: Run fixed-seed hot and cold expansion model gates
         run: |
           mkdir -p dst-artifacts

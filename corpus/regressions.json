@@ -1,0 +1,231 @@
+{
+  "schema_version": 1,
+  "description": "Permanent bug-to-seed deterministic regression ledger for RustFS DST (Gate 1)",
+  "entries": [
+    {
+      "id": "core-erasure-quorum-if-match-4x4",
+      "backlog_issue": "rustfs/dst#nightly-3584",
+      "scenario": "erasure-quorum",
+      "topology": "4x4",
+      "seed": 3584,
+      "description": "Concurrent If-Match contention single-retry recovery and quorum linearizability on 4x4",
+      "required": true
+    },
+    {
+      "id": "core-erasure-quorum-if-none-match-3x2",
+      "backlog_issue": "rustfs/dst#nightly-3141",
+      "scenario": "erasure-quorum",
+      "topology": "3x2",
+      "seed": 3141,
+      "description": "Concurrent If-None-Match contention recovery and strict single winner on 3x2",
+      "required": true
+    },
+    {
+      "id": "core-crash-consistency-4x4",
+      "backlog_issue": "rustfs/backlog#3491",
+      "scenario": "crash-consistency",
+      "topology": "4x4",
+      "seed": 2026,
+      "description": "Exhaustive xl.meta commit CrashPoint and un-fsynced power-loss matrix (old-or-new-never-mixed)",
+      "required": true
+    },
+    {
+      "id": "core-bitrot-heal-4x4",
+      "backlog_issue": "rustfs/backlog#3491",
+      "scenario": "bitrot-heal",
+      "topology": "4x4",
+      "seed": 2026,
+      "description": "Silent bitrot up to parity limit with SHA-256 detection, RS reconstruction, and online heal",
+      "required": true
+    },
+    {
+      "id": "core-multipart-commit-3x2",
+      "backlog_issue": "rustfs/backlog#3491",
+      "scenario": "multipart-commit",
+      "topology": "3x2",
+      "seed": 2026,
+      "description": "Multipart staging, pre/post-commit crash windows, retry atomicity, and abort cleanup",
+      "required": true
+    },
+    {
+      "id": "core-distributed-lock-skew-3x2",
+      "backlog_issue": "rustfs/backlog#3491",
+      "scenario": "distributed-lock-skew",
+      "topology": "3x2",
+      "seed": 2026,
+      "description": "Quorum lock mutual exclusion and monotonic fencing under partitions and +60s wall-clock jumps",
+      "required": true
+    },
+    {
+      "id": "core-swizzle-clog-chaos-4x4",
+      "backlog_issue": "rustfs/backlog#3491",
+      "scenario": "swizzle-clog-chaos",
+      "topology": "4x4",
+      "seed": 2026,
+      "description": "Combined partitions, asymmetric cuts, clog, reply loss, crashes, bitrot, and convergence",
+      "required": true
+    },
+    {
+      "id": "core-cancel-safety-4x4",
+      "backlog_issue": "rustfs/backlog#3491",
+      "scenario": "cancel-safety",
+      "topology": "4x4",
+      "seed": 2026,
+      "description": "Exhaustive yield-boundary cancellation safety across quorum PUT, lock acquire/renew, MPU commit, and online heal on 4x4",
+      "required": true
+    },
+    {
+      "id": "core-cancel-safety-3x2",
+      "backlog_issue": "rustfs/backlog#3491",
+      "scenario": "cancel-safety",
+      "topology": "3x2",
+      "seed": 3491,
+      "description": "Exhaustive yield-boundary cancellation safety across quorum PUT, lock acquire/renew, MPU commit, and online heal on 3x2",
+      "required": true
+    },
+    {
+      "id": "core-refinement-oracle-4x4",
+      "backlog_issue": "rustfs/backlog#3491",
+      "scenario": "refinement-oracle",
+      "topology": "4x4",
+      "seed": 2026,
+      "description": "Executable S3 reference model refinement (versions, DeleteMarkers, conditional PUT, MPU, WORM, crash-refinement) and shrinker self-check on 4x4",
+      "required": true
+    },
+    {
+      "id": "core-refinement-oracle-3x2",
+      "backlog_issue": "rustfs/backlog#3491",
+      "scenario": "refinement-oracle",
+      "topology": "3x2",
+      "seed": 3491,
+      "description": "Executable S3 reference model refinement and delta-debugging shrinker self-check on 3x2",
+      "required": true
+    },
+    {
+      "id": "reg-overwrite-recovery-fencing-9892",
+      "backlog_issue": "rustfs/rustfs#9892",
+      "scenario": "overwrite-recovery-fencing",
+      "topology": "4x4",
+      "seed": 2026,
+      "description": "Overwrite abort-receipt recovery, incarnation fencing, EC:2 2+2 slowtail, and versioned tags across restart",
+      "required": true
+    },
+    {
+      "id": "reg-bulk-delete-windowed-io-9707",
+      "backlog_issue": "rustfs/rustfs#9707",
+      "scenario": "bulk-delete-windowed-io",
+      "topology": "4x4",
+      "seed": 2026,
+      "description": "Windowed bulk-delete early lock release, hot-key coalescing, degraded WORM AccessDenied, and I/O budget",
+      "required": true
+    },
+    {
+      "id": "reg-bucket-replication-cancelled-delete-9892",
+      "backlog_issue": "rustfs/rustfs#9892",
+      "scenario": "bucket-replication",
+      "topology": "4x4",
+      "seed": 2026,
+      "description": "Bucket replication cancelled delete admission remains retryable without leaking in_flight slots",
+      "required": true
+    },
+    {
+      "id": "reg-pool-expansion-gates-3412",
+      "backlog_issue": "rustfs/backlog#3412",
+      "scenario": "pool-expansion-gates",
+      "topology": "4x4",
+      "seed": 3412,
+      "description": "Hot/cold pool expansion uniform stripe width and parity gates plus RSI bugs #15-#22",
+      "required": true
+    },
+    {
+      "id": "reg-scanner-mrf-heal-starvation-9810",
+      "backlog_issue": "rustfs/rustfs#9810",
+      "scenario": "scanner-mrf-heal-starvation",
+      "topology": "4x4",
+      "seed": 2026,
+      "description": "Held MRF delete absence proofs, weighted heal lanes, and stranded xl.meta.bkp convergence",
+      "required": true
+    },
+    {
+      "id": "reg-sse-key-routing-3465",
+      "backlog_issue": "rustfs/backlog#3465",
+      "scenario": "sse-key-routing",
+      "topology": "3x2",
+      "seed": 2026,
+      "description": "SSE-S3 wrapping-key selection and recovery across missing KMS default and restarts",
+      "required": true
+    },
+    {
+      "id": "reg-upgrade-scanner-usage-deadlock-3489-4x2",
+      "backlog_issue": "rustfs/backlog#3489",
+      "scenario": "upgrade-scanner-usage-deadlock",
+      "topology": "4x2",
+      "seed": 3489,
+      "description": "Direct beta.11 upgrade and full-rebuild clearing stale per-bucket .usage-cache.bin on 4x2 without usage-state deadlock",
+      "required": true
+    },
+    {
+      "id": "reg-upgrade-scanner-usage-deadlock-3489-4x4",
+      "backlog_issue": "rustfs/backlog#3489",
+      "scenario": "upgrade-scanner-usage-deadlock",
+      "topology": "4x4",
+      "seed": 2026,
+      "description": "Direct beta.11 upgrade and full-rebuild clearing stale per-bucket .usage-cache.bin on 4x4 without usage-state deadlock",
+      "required": true
+    },
+    {
+      "id": "reg-multipool-repl-lock-reentry-3485-4x4",
+      "backlog_issue": "rustfs/backlog#3485",
+      "scenario": "multipool-repl-lock-reentry",
+      "topology": "4x4",
+      "seed": 3485,
+      "description": "Multi-pool replication status write-back reuses held outer write lock without wedging concurrent GETs into 503 on 4x4",
+      "required": true
+    },
+    {
+      "id": "reg-multipool-repl-lock-reentry-3485-3x2",
+      "backlog_issue": "rustfs/backlog#3485",
+      "scenario": "multipool-repl-lock-reentry",
+      "topology": "3x2",
+      "seed": 2026,
+      "description": "Multi-pool replication status write-back capability reuse and stale-fence rejection on 3x2",
+      "required": true
+    },
+    {
+      "id": "reg-repl-read-proxy-delete-marker-3478-4x4",
+      "backlog_issue": "rustfs/backlog#3478",
+      "scenario": "repl-read-proxy-delete-marker",
+      "topology": "4x4",
+      "seed": 3478,
+      "description": "Replication read-proxy honors local latest DeleteMarker (404/405) across restart instead of returning stale target version on 4x4",
+      "required": true
+    },
+    {
+      "id": "reg-repl-read-proxy-delete-marker-3478-3x2",
+      "backlog_issue": "rustfs/backlog#3478",
+      "scenario": "repl-read-proxy-delete-marker",
+      "topology": "3x2",
+      "seed": 2026,
+      "description": "Replication read-proxy DeleteMarker precedence with legitimate missing-key and historical version proxy on 3x2",
+      "required": true
+    },
+    {
+      "id": "reg-rebalance-mpu-incarnation-3475-4x4",
+      "backlog_issue": "rustfs/backlog#3475",
+      "scenario": "rebalance-mpu-incarnation",
+      "topology": "4x4",
+      "seed": 3475,
+      "description": "Active rebalance keeps in-flight Multipart ListParts visible across pools and owner restart on 4x4",
+      "required": true
+    },
+    {
+      "id": "reg-rebalance-mpu-incarnation-3476-3x2",
+      "backlog_issue": "rustfs/backlog#3476",
+      "scenario": "rebalance-mpu-incarnation",
+      "topology": "3x2",
+      "seed": 3476,
+      "description": "Active rebalance admits legacy beta.11 bucket lacking incarnation sidecar without prior config mutation on 3x2",
+      "required": true
+    }
+  ]
+}

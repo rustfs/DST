@@ -294,6 +294,25 @@ impl NodeLockService {
         }
     }
 
+    /// Inspect whether `resource` currently has a non-expired lease on this peer,
+    /// returning `(owner, fence_token)` without mutating state or RNG.
+    pub fn active_lease_owner(&self, resource: &str) -> Option<(String, u64)> {
+        let now_mono = self.clock.now_instant();
+        let now_wall = self.clock.now_unix_ms();
+        let table = self.leases.lock().expect("NodeLockService lock poisoned");
+        let existing = table.get(resource)?;
+        let expired = if existing.use_wall_clock {
+            now_wall >= existing.expires_wall_ms
+        } else {
+            now_mono >= existing.expires_monotonic
+        };
+        if expired {
+            None
+        } else {
+            Some((existing.owner.clone(), existing.fence_token))
+        }
+    }
+
     /// Simulate hard power loss on this lock peer: discard ALL volatile leases
     /// without inspecting RAM, arm the conservative Gray & Cheriton grace window
     /// `now + max_configured_lease_ttl`, reboot the epoch disk, and advance the
@@ -456,7 +475,72 @@ impl QuorumLockClient {
         lease_ms: u64,
         use_wall_clock: bool,
     ) -> Result<DistributedLease, LockError> {
+        self.acquire_once_tracked(resource, owner, lease_ms, use_wall_clock, None)
+            .await
+    }
+
+    /// Acquire a distributed quorum lease while recording every reserved `attempt_id`
+    /// into `tracked_attempts` before RPC dispatch so a cancellation drop guard can
+    /// deterministically release any partial or confirmed grants without leaking locks.
+    pub async fn acquire_tracked(
+        &self,
+        resource: &str,
+        owner: &str,
+        lease_ms: u64,
+        use_wall_clock: bool,
+        tracked_attempts: &Arc<Mutex<Vec<u64>>>,
+    ) -> Result<DistributedLease, LockError> {
+        self.acquire_once_tracked(
+            resource,
+            owner,
+            lease_ms,
+            use_wall_clock,
+            Some(tracked_attempts),
+        )
+        .await
+    }
+
+    /// Renew an active quorum lease for the same owner with a strictly monotonic
+    /// fencing epoch, recording the attempt ID for cancel-safe rollback on drop.
+    pub async fn renew_tracked(
+        &self,
+        lease: &DistributedLease,
+        lease_ms: u64,
+        use_wall_clock: bool,
+        tracked_attempts: &Arc<Mutex<Vec<u64>>>,
+    ) -> Result<DistributedLease, LockError> {
+        let renewed = self
+            .acquire_once_tracked(
+                &lease.resource,
+                &lease.owner,
+                lease_ms,
+                use_wall_clock,
+                Some(tracked_attempts),
+            )
+            .await?;
+        if renewed.fence_token <= lease.fence_token {
+            self.release(&renewed).await;
+            return Err(LockError::LeaseExpired {
+                resource: lease.resource.clone(),
+            });
+        }
+        Ok(renewed)
+    }
+
+    async fn acquire_once_tracked(
+        &self,
+        resource: &str,
+        owner: &str,
+        lease_ms: u64,
+        use_wall_clock: bool,
+        tracked_attempts: Option<&Arc<Mutex<Vec<u64>>>>,
+    ) -> Result<DistributedLease, LockError> {
         let attempt_id = self.network.reserve_request_id();
+        if let Some(slot) = tracked_attempts {
+            slot.lock()
+                .expect("tracked_attempts poisoned")
+                .push(attempt_id);
+        }
         let start = self.network.clock().global_instant();
         let mut min_ttl_ms = lease_ms;
         let req = LockAcquireReq {
@@ -600,6 +684,28 @@ impl QuorumLockClient {
         };
         let rel_payload = serde_json::to_vec(&rel).expect("serialize LockReleaseReq");
         for peer in &lease.granted_on {
+            let _ = self
+                .network
+                .call(
+                    &self.caller_node,
+                    peer,
+                    RpcFrame::new(METHOD_LOCK_RELEASE, rel_payload.clone()),
+                )
+                .await;
+        }
+    }
+
+    /// Release a specific `(resource, owner, attempt_id)` across every lock peer.
+    /// Scoped strictly to `attempt_id` so cancelling one attempt can never disturb
+    /// a newer or contending owner's lease.
+    pub async fn release_attempt_on_all_peers(&self, resource: &str, owner: &str, attempt_id: u64) {
+        let rel = LockReleaseReq {
+            resource: resource.to_string(),
+            owner: owner.to_string(),
+            attempt_id,
+        };
+        let rel_payload = serde_json::to_vec(&rel).expect("serialize LockReleaseReq");
+        for peer in &self.lock_peers {
             let _ = self
                 .network
                 .call(

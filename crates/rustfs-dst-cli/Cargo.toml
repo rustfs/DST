@@ -19,4 +19,5 @@ clap.workspace = true
 rayon.workspace = true
 rustfs-dst-faults.workspace = true
 rustfs-dst-sim.workspace = true
+serde.workspace = true
 serde_json.workspace = true

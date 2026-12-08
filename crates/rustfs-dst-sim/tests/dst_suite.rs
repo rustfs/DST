@@ -23,9 +23,9 @@ use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 53);
-    assert_eq!(ScenarioKind::GAPS.len(), 11);
-    assert_eq!(ScenarioKind::CORE.len(), 7);
+    assert_eq!(ScenarioKind::ALL.len(), 59);
+    assert_eq!(ScenarioKind::GAPS.len(), 15);
+    assert_eq!(ScenarioKind::CORE.len(), 9);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
     assert_eq!(ScenarioKind::SCANNER.len(), 11);
     assert_eq!(ScenarioKind::COMPOSITE.len(), 4);
@@ -617,5 +617,93 @@ fn bucket_replication_cancelled_delete_admission_probe_passes() {
             .expect("missing cancelled delete admission probe");
         assert_eq!(probe.pass_count, 1);
         assert_eq!(probe.fail_count, 0);
+    }
+}
+
+#[test]
+fn reliability_gate_scenarios_pass_deterministically_with_required_probes() {
+    let cases: &[(ScenarioKind, &[&str])] = &[
+        (
+            ScenarioKind::CancelSafety,
+            &[
+                "cancel_safety.put.zero_orphaned_locks",
+                "cancel_safety.put.zero_torn_meta_or_data",
+                "cancel_safety.put.old_or_new_exact",
+                "cancel_safety.lock_acquire.zero_orphaned_locks",
+                "cancel_safety.lock_renew.zero_orphaned_locks",
+                "cancel_safety.mpu.zero_orphaned_locks",
+                "cancel_safety.mpu.zero_leaked_parts",
+                "cancel_safety.heal.zero_orphaned_locks",
+                "cancel_safety.heal.object_intact_after_cancel",
+            ],
+        ),
+        (
+            ScenarioKind::RefinementOracle,
+            &[
+                "refinement_oracle.all_commands_refined",
+                "refinement_oracle.shrinker_minimizes_synthetic_bug",
+            ],
+        ),
+        (
+            ScenarioKind::UpgradeScannerUsageDeadlock,
+            &[
+                "backlog3489.negative_control_reproduces_deadlock",
+                "backlog3489.full_rebuild_clears_per_bucket_cache_and_converges",
+                "backlog3489.direct_upgrade_auto_migrates_without_deadlock",
+                "backlog3489.object_manifests_byte_identical_after_recovery",
+            ],
+        ),
+        (
+            ScenarioKind::MultipoolReplLockReentry,
+            &[
+                "backlog3485.negative_control_reproduces_503_deadlock",
+                "backlog3485.same_domain_reuses_held_write_lock_no_503",
+                "backlog3485.cross_domain_and_direct_acquire_cleanly",
+                "backlog3485.stale_fence_writeback_cannot_clobber_newer_version",
+                "backlog3485.end_to_end_target_recovery_and_reads_pass",
+            ],
+        ),
+        (
+            ScenarioKind::ReplReadProxyDeleteMarker,
+            &[
+                "backlog3478.negative_control_reproduces_stale_proxy_200",
+                "backlog3478.proxy_respects_local_delete_marker_404_before_and_after_restart",
+                "backlog3478.versioned_delete_marker_returns_405",
+                "backlog3478.historical_versions_and_truly_missing_proxy_still_work",
+                "backlog3478.post_replication_convergence_404",
+            ],
+        ),
+        (
+            ScenarioKind::RebalanceMpuIncarnation,
+            &[
+                "backlog3476.negative_control_reproduces_missing_sidecar_failure",
+                "backlog3476.legacy_bucket_rebalances_without_prior_tag_write",
+                "backlog3476.bucket_recreate_gets_distinct_incarnation",
+                "backlog3475.negative_control_reproduces_false_nosuchupload",
+                "backlog3475.list_parts_visible_across_both_pools_during_active_rebalance",
+                "backlog3475.list_parts_and_complete_survive_owner_restart",
+            ],
+        ),
+    ];
+
+    for topo in [TopologyKind::FourByFour, TopologyKind::ThreeByTwo] {
+        for &(scenario, probes) in cases {
+            let first = run_scenario(scenario, topo, 2026);
+            let second = run_scenario(scenario, topo, 2026);
+            assert!(
+                first.passed,
+                "{scenario} failed on {topo}: {:?}",
+                first.violations
+            );
+            assert_eq!(first, second, "non-determinism in {scenario} ({topo})");
+            for &probe_id in probes {
+                let st = first
+                    .probes
+                    .get(probe_id)
+                    .unwrap_or_else(|| panic!("missing probe {probe_id} in {scenario}"));
+                assert!(st.pass_count > 0, "{probe_id} was not hit in {scenario}");
+                assert_eq!(st.fail_count, 0, "{probe_id} had failures in {scenario}");
+            }
+        }
     }
 }
