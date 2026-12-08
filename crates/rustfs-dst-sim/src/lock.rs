@@ -718,6 +718,387 @@ impl QuorumLockClient {
     }
 }
 
+/// Lock mode for batch object locking (`BUG-NEW-1` behavioral model).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum BatchLockMode {
+    Shared,
+    Exclusive,
+}
+
+impl BatchLockMode {
+    /// Merge two lock modes for the same `(key, owner)` (`Shared + Exclusive -> Exclusive`).
+    pub fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Exclusive, _) | (_, Self::Exclusive) => Self::Exclusive,
+            (Self::Shared, Self::Shared) => Self::Shared,
+        }
+    }
+}
+
+/// Single key lock item inside a [`BatchLockRequest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchLockItem {
+    pub key: String,
+    pub owner: String,
+    pub mode: BatchLockMode,
+    pub priority: u32,
+    pub acquire_timeout_ms: u64,
+    pub lock_timeout_ms: u64,
+}
+
+impl BatchLockItem {
+    pub fn shared(key: impl Into<String>, owner: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            owner: owner.into(),
+            mode: BatchLockMode::Shared,
+            priority: 0,
+            acquire_timeout_ms: 50,
+            lock_timeout_ms: DEFAULT_MAX_LEASE_TTL_MS,
+        }
+    }
+
+    pub fn exclusive(key: impl Into<String>, owner: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            owner: owner.into(),
+            mode: BatchLockMode::Exclusive,
+            priority: 0,
+            acquire_timeout_ms: 50,
+            lock_timeout_ms: DEFAULT_MAX_LEASE_TTL_MS,
+        }
+    }
+}
+
+/// Batch lock acquisition request modeling `FastObjectLockManager::acquire_locks_batch`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchLockRequest {
+    pub owner: String,
+    pub requests: Vec<BatchLockItem>,
+    pub all_or_nothing: bool,
+    /// When `true` (post-`BUG-NEW-1` fix), duplicate `(key, owner)` entries in the same batch
+    /// are coalesced (`Shared + Exclusive -> Exclusive`). When `false` (pre-fix control),
+    /// duplicates are acquired sequentially and self-deadlock on same-owner conflicts.
+    pub coalesce_duplicates: bool,
+}
+
+impl BatchLockRequest {
+    pub fn new(owner: impl Into<String>) -> Self {
+        Self {
+            owner: owner.into(),
+            requests: Vec::new(),
+            all_or_nothing: true,
+            coalesce_duplicates: true,
+        }
+    }
+
+    pub fn with_all_or_nothing(mut self, all_or_nothing: bool) -> Self {
+        self.all_or_nothing = all_or_nothing;
+        self
+    }
+
+    pub fn with_coalesce_duplicates(mut self, coalesce_duplicates: bool) -> Self {
+        self.coalesce_duplicates = coalesce_duplicates;
+        self
+    }
+
+    pub fn add_shared(&mut self, key: impl Into<String>) {
+        self.requests
+            .push(BatchLockItem::shared(key, self.owner.clone()));
+    }
+
+    pub fn add_exclusive(&mut self, key: impl Into<String>) {
+        self.requests
+            .push(BatchLockItem::exclusive(key, self.owner.clone()));
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveBatchHolder {
+    guard_id: u64,
+    owner: String,
+    mode: BatchLockMode,
+}
+
+#[derive(Debug, Default)]
+struct SimBatchLockTable {
+    next_guard_id: u64,
+    shards: Vec<BTreeMap<String, Vec<ActiveBatchHolder>>>,
+    waiter_count: usize,
+}
+
+impl SimBatchLockTable {
+    fn new(num_shards: usize) -> Self {
+        Self {
+            next_guard_id: 1,
+            shards: vec![BTreeMap::new(); num_shards.max(1)],
+            waiter_count: 0,
+        }
+    }
+
+    fn shard_index(&self, key: &str) -> usize {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in key.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        (h as usize) % self.shards.len()
+    }
+}
+
+/// RAII guard for locks acquired via [`SimBatchLockManager`].
+#[derive(Debug)]
+pub struct BatchLockGuard {
+    key: String,
+    guard_id: u64,
+    shard_idx: usize,
+    mode: BatchLockMode,
+    owner: String,
+    table: Arc<Mutex<SimBatchLockTable>>,
+}
+
+impl BatchLockGuard {
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub fn mode(&self) -> BatchLockMode {
+        self.mode
+    }
+
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+}
+
+impl Drop for BatchLockGuard {
+    fn drop(&mut self) {
+        if let Ok(mut tbl) = self.table.lock()
+            && let Some(holders) = tbl.shards[self.shard_idx].get_mut(&self.key)
+        {
+            holders.retain(|h| h.guard_id != self.guard_id);
+            if holders.is_empty() {
+                tbl.shards[self.shard_idx].remove(&self.key);
+            }
+        }
+    }
+}
+
+/// Result of [`SimBatchLockManager::acquire_locks_batch`].
+#[derive(Debug)]
+pub struct BatchLockResult {
+    pub all_acquired: bool,
+    pub successful_locks: Vec<String>,
+    pub failed_locks: Vec<(String, String)>,
+    pub self_deadlocked: bool,
+    pub coalesced_count: usize,
+    pub guards: Vec<BatchLockGuard>,
+}
+
+/// Deterministic behavioral model of `FastObjectLockManager::acquire_locks_batch`
+/// capturing `BUG-NEW-1` same-owner duplicate-key coalescing vs cross-owner contention.
+#[derive(Clone, Debug)]
+pub struct SimBatchLockManager {
+    table: Arc<Mutex<SimBatchLockTable>>,
+    clock: Option<SimClock>,
+}
+
+impl SimBatchLockManager {
+    pub fn new(num_shards: usize) -> Self {
+        Self {
+            table: Arc::new(Mutex::new(SimBatchLockTable::new(num_shards))),
+            clock: None,
+        }
+    }
+
+    pub fn with_clock(num_shards: usize, clock: SimClock) -> Self {
+        Self {
+            table: Arc::new(Mutex::new(SimBatchLockTable::new(num_shards))),
+            clock: Some(clock),
+        }
+    }
+
+    /// Return `(active_holder_count, active_waiter_count)` across all shards.
+    pub fn current_lock_counts(&self) -> (usize, usize) {
+        let tbl = self.table.lock().expect("SimBatchLockTable poisoned");
+        let holders: usize = tbl
+            .shards
+            .iter()
+            .flat_map(|s| s.values())
+            .map(Vec::len)
+            .sum();
+        (holders, tbl.waiter_count)
+    }
+
+    fn shard_index(&self, key: &str) -> usize {
+        self.table
+            .lock()
+            .expect("SimBatchLockTable poisoned")
+            .shard_index(key)
+    }
+
+    /// Sort by `(shard_id, key)` and optionally coalesce duplicate `(key, owner)` requests.
+    pub fn prepare_requests(&self, request: &BatchLockRequest) -> Vec<BatchLockItem> {
+        let mut items = request.requests.clone();
+        items.sort_unstable_by(|a, b| {
+            self.shard_index(&a.key)
+                .cmp(&self.shard_index(&b.key))
+                .then_with(|| a.key.cmp(&b.key))
+                .then_with(|| a.owner.cmp(&b.owner))
+        });
+
+        if !request.coalesce_duplicates {
+            return items;
+        }
+
+        let mut coalesced: Vec<BatchLockItem> = Vec::with_capacity(items.len());
+        for item in items {
+            if let Some(prev) = coalesced.last_mut()
+                && prev.key == item.key
+                && prev.owner == item.owner
+            {
+                prev.mode = prev.mode.merge(item.mode);
+                prev.priority = prev.priority.max(item.priority);
+                prev.acquire_timeout_ms = prev.acquire_timeout_ms.max(item.acquire_timeout_ms);
+                prev.lock_timeout_ms = prev.lock_timeout_ms.max(item.lock_timeout_ms);
+            } else {
+                coalesced.push(item);
+            }
+        }
+        coalesced
+    }
+
+    /// Acquire all locks in the batch, modeling both non-reentrant same-owner
+    /// self-deadlock (`coalesce_duplicates = false`) and cross-owner conflicts.
+    pub async fn acquire_locks_batch(&self, request: BatchLockRequest) -> BatchLockResult {
+        let prepared = self.prepare_requests(&request);
+        let coalesced_count = prepared.len();
+        let mut guards: Vec<BatchLockGuard> = Vec::with_capacity(prepared.len());
+        let mut failed_locks: Vec<(String, String)> = Vec::new();
+        let mut self_deadlocked = false;
+
+        for item in prepared {
+            let shard_idx = self.shard_index(&item.key);
+            let mut acquired_guard: Option<BatchLockGuard> = None;
+            let mut failure_reason: Option<String> = None;
+
+            for attempt in 0..8usize {
+                let step = {
+                    let mut tbl = self.table.lock().expect("SimBatchLockTable poisoned");
+                    let holders = tbl.shards[shard_idx]
+                        .get(&item.key)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+
+                    let same_owner_conflict = holders.iter().any(|h| {
+                        h.owner == item.owner
+                            && (item.mode == BatchLockMode::Exclusive
+                                || h.mode == BatchLockMode::Exclusive)
+                    });
+                    if same_owner_conflict {
+                        Err((
+                            true,
+                            format!("self-deadlock on duplicate key '{}'", item.key),
+                        ))
+                    } else {
+                        let cross_owner_conflict = holders.iter().any(|h| {
+                            h.owner != item.owner
+                                && (item.mode == BatchLockMode::Exclusive
+                                    || h.mode == BatchLockMode::Exclusive)
+                        });
+                        if cross_owner_conflict {
+                            Err((
+                                false,
+                                format!("contended by another owner on '{}'", item.key),
+                            ))
+                        } else {
+                            let guard_id = tbl.next_guard_id;
+                            tbl.next_guard_id += 1;
+                            tbl.shards[shard_idx]
+                                .entry(item.key.clone())
+                                .or_default()
+                                .push(ActiveBatchHolder {
+                                    guard_id,
+                                    owner: item.owner.clone(),
+                                    mode: item.mode,
+                                });
+                            Ok(BatchLockGuard {
+                                key: item.key.clone(),
+                                guard_id,
+                                shard_idx,
+                                mode: item.mode,
+                                owner: item.owner.clone(),
+                                table: Arc::clone(&self.table),
+                            })
+                        }
+                    }
+                };
+
+                match step {
+                    Ok(g) => {
+                        acquired_guard = Some(g);
+                        break;
+                    }
+                    Err((true, reason)) => {
+                        // Same-owner self-deadlock can never resolve by yielding; fail after timeout.
+                        self_deadlocked = true;
+                        if let Some(clock) = &self.clock {
+                            clock.advance(Duration::from_millis(item.acquire_timeout_ms));
+                        }
+                        failure_reason = Some(reason);
+                        break;
+                    }
+                    Err((false, reason)) => {
+                        if attempt < 7 {
+                            {
+                                let mut tbl =
+                                    self.table.lock().expect("SimBatchLockTable poisoned");
+                                tbl.waiter_count += 1;
+                            }
+                            tokio::task::yield_now().await;
+                            {
+                                let mut tbl =
+                                    self.table.lock().expect("SimBatchLockTable poisoned");
+                                tbl.waiter_count = tbl.waiter_count.saturating_sub(1);
+                            }
+                        } else {
+                            failure_reason = Some(reason);
+                        }
+                    }
+                }
+            }
+
+            if let Some(g) = acquired_guard {
+                guards.push(g);
+            } else {
+                let reason = failure_reason.unwrap_or_else(|| "lock timeout".to_string());
+                failed_locks.push((item.key, reason));
+                if request.all_or_nothing {
+                    guards.clear();
+                    return BatchLockResult {
+                        all_acquired: false,
+                        successful_locks: Vec::new(),
+                        failed_locks,
+                        self_deadlocked,
+                        coalesced_count,
+                        guards: Vec::new(),
+                    };
+                }
+            }
+        }
+
+        let successful_locks = guards.iter().map(|g| g.key().to_string()).collect();
+        BatchLockResult {
+            all_acquired: failed_locks.is_empty(),
+            successful_locks,
+            failed_locks,
+            self_deadlocked,
+            coalesced_count,
+            guards,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

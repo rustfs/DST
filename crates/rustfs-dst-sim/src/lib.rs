@@ -19,6 +19,7 @@ pub mod bulk_delete;
 pub mod cancel_safety;
 pub mod ecstore;
 pub mod enterprise_data;
+pub mod ephyra_harness;
 pub mod erasure;
 mod expansion;
 pub mod gaps;
