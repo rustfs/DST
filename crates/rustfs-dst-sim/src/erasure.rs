@@ -330,7 +330,7 @@ pub enum RangeError {
 }
 
 /// HTTP `Range` byte specification (`bytes=start-end`, `bytes=start-`, or `bytes=-suffix`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum RangeSpec {
     ByteRange { start: u64, end: Option<u64> },
     Suffix { length: u64 },

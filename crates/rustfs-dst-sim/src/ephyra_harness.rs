@@ -18,8 +18,8 @@
 
 use crate::ecstore::{
     ChecksumAlgorithm, ClusterSimConfig, CompressionPersistMode, ListObjectsV2Req,
-    ListObjectsV2Resp, ObjectVersionRecord, PutConditions, PutResult, SimCluster,
-    SimCompressionCluster, SsecCustomerKey, StoreError, fold_and_paginate_entries,
+    ListObjectsV2Resp, ListedObject, ObjectVersionRecord, PutConditions, PutResult, SimCluster,
+    SimCompressionCluster, SsecCustomerKey, StoreError,
 };
 use crate::erasure::{RangeSpec, sha256_hex};
 use crate::lock::{BatchLockRequest, SimBatchLockManager};
@@ -27,9 +27,13 @@ use crate::topology::TopologySpec;
 use rustfs_dst_runtime::disk::DiskPerfConfig;
 use rustfs_dst_runtime::rng::{RngSource, SimRng};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::future::Future;
+use std::hash::Hash;
 use std::path::Path;
+use std::pin::pin;
 use std::str::FromStr;
+use std::task::{Context, Poll, Waker};
 
 /// Selector parsed from `EPHYRA_REPLAY=<seed>[:<iteration>]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,7 +167,11 @@ pub fn filter_replay_cases<'a>(
         .collect()
 }
 
-/// Report emitted by [`Shrinker::shrink_with_params`].
+/// Default bounded step budget applied by [`Shrinker::shrink_with_params`] and
+/// [`Shrinker::shrink_async_with_params`].
+pub const DEFAULT_MAX_SHRINK_STEPS: usize = 4_096;
+
+/// Report emitted by [`Shrinker::shrink_with_params`] and [`Shrinker::shrink_async_with_params`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShrinkReport<T> {
     pub original_len: usize,
@@ -171,30 +179,45 @@ pub struct ShrinkReport<T> {
     pub minimized: Vec<T>,
     pub ddmin_steps: usize,
     pub param_bisection_steps: usize,
+    pub budget_exhausted: bool,
 }
 
 /// Hierarchical `ddmin` + parameter-bisection shrinker preserving sequence validity.
 pub struct Shrinker;
 
 impl Shrinker {
-    /// Minimize `items` via Zeller & Hildebrandt delta-debugging (`ddmin`), preserving `is_valid`.
-    ///
-    /// Guarantees that the returned sequence satisfies `is_valid(&res) && fails(&res)` and is
-    /// 1-minimal (removing any single element either violates validity or stops failing).
-    pub fn ddmin<T, V, F>(items: &[T], is_valid: V, mut fails: F) -> (Vec<T>, usize)
+    fn poll_ready_sync<F: Future>(fut: F) -> F::Output {
+        let mut pinned = pin!(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("synchronous shrink predicate unexpectedly returned Pending"),
+        }
+    }
+
+    async fn ddmin_async_bounded<T, V, F, Fut>(
+        items: &[T],
+        is_valid: &V,
+        fails: &mut F,
+        budget_left: &mut usize,
+        visited: &mut HashSet<Vec<T>>,
+    ) -> (Vec<T>, usize, bool)
     where
-        T: Clone,
+        T: Clone + Eq + Hash,
         V: Fn(&[T]) -> bool,
-        F: FnMut(&[T]) -> bool,
+        F: FnMut(&[T]) -> Fut,
+        Fut: Future<Output = bool>,
     {
         let mut current = items.to_vec();
         let mut steps = 0usize;
-        if current.is_empty() || !is_valid(&current) || !fails(&current) {
-            return (current, steps);
+        let mut budget_exhausted = false;
+        visited.insert(current.clone());
+        if current.is_empty() || !is_valid(&current) || !fails(&current).await {
+            return (current, steps, budget_exhausted);
         }
 
         let mut n = 2usize;
-        while current.len() >= 2 {
+        'ddmin_outer: while current.len() >= 2 {
             let len = current.len();
             let chunk_size = len.div_ceil(n);
             let mut reduced = false;
@@ -206,12 +229,20 @@ impl Shrinker {
                 let mut candidate = Vec::with_capacity(len - (end - start));
                 candidate.extend_from_slice(&current[..start]);
                 candidate.extend_from_slice(&current[end..]);
-                steps += 1;
-                if !candidate.is_empty() && is_valid(&candidate) && fails(&candidate) {
-                    current = candidate;
-                    n = (n - 1).max(2);
-                    reduced = true;
-                    break;
+                if !candidate.is_empty() && !visited.contains(&candidate) {
+                    if *budget_left == 0 {
+                        budget_exhausted = true;
+                        break 'ddmin_outer;
+                    }
+                    visited.insert(candidate.clone());
+                    *budget_left -= 1;
+                    steps += 1;
+                    if is_valid(&candidate) && fails(&candidate).await {
+                        current = candidate;
+                        n = (n - 1).max(2);
+                        reduced = true;
+                        break;
+                    }
                 }
                 start = end;
             }
@@ -225,12 +256,20 @@ impl Shrinker {
                 while start < len {
                     let end = (start + chunk_size).min(len);
                     let candidate = current[start..end].to_vec();
-                    steps += 1;
-                    if candidate.len() < len && is_valid(&candidate) && fails(&candidate) {
-                        current = candidate;
-                        n = 2;
-                        reduced = true;
-                        break;
+                    if candidate.len() < len && !visited.contains(&candidate) {
+                        if *budget_left == 0 {
+                            budget_exhausted = true;
+                            break 'ddmin_outer;
+                        }
+                        visited.insert(candidate.clone());
+                        *budget_left -= 1;
+                        steps += 1;
+                        if is_valid(&candidate) && fails(&candidate).await {
+                            current = candidate;
+                            n = 2;
+                            reduced = true;
+                            break;
+                        }
                     }
                     start = end;
                 }
@@ -246,68 +285,142 @@ impl Shrinker {
         }
 
         // Final 1-minimality sweep when length > 1.
-        loop {
-            let mut removed_one = false;
-            for i in 0..current.len() {
-                if current.len() <= 1 {
+        if !budget_exhausted {
+            'sweep: loop {
+                let mut removed_one = false;
+                for i in 0..current.len() {
+                    if current.len() <= 1 {
+                        break 'sweep;
+                    }
+                    let mut candidate = Vec::with_capacity(current.len() - 1);
+                    candidate.extend_from_slice(&current[..i]);
+                    candidate.extend_from_slice(&current[i + 1..]);
+                    if visited.contains(&candidate) {
+                        continue;
+                    }
+                    if *budget_left == 0 {
+                        budget_exhausted = true;
+                        break 'sweep;
+                    }
+                    visited.insert(candidate.clone());
+                    *budget_left -= 1;
+                    steps += 1;
+                    if is_valid(&candidate) && fails(&candidate).await {
+                        current = candidate;
+                        removed_one = true;
+                        break;
+                    }
+                }
+                if !removed_one {
                     break;
                 }
-                let mut candidate = Vec::with_capacity(current.len() - 1);
-                candidate.extend_from_slice(&current[..i]);
-                candidate.extend_from_slice(&current[i + 1..]);
-                steps += 1;
-                if is_valid(&candidate) && fails(&candidate) {
-                    current = candidate;
-                    removed_one = true;
-                    break;
-                }
-            }
-            if !removed_one {
-                break;
             }
         }
 
-        (current, steps)
+        (current, steps, budget_exhausted)
     }
 
-    /// Run `ddmin` sequence minimization followed by hierarchical parameter bisection on each
-    /// surviving element while maintaining `is_valid` and `fails`.
-    pub fn shrink_with_params<T, V, F, P>(
+    /// Minimize `items` via bounded Zeller & Hildebrandt delta-debugging (`ddmin`),
+    /// preserving `is_valid` and guarding against duplicate/cyclic states.
+    pub fn ddmin<T, V, F>(items: &[T], is_valid: V, mut fails: F) -> (Vec<T>, usize)
+    where
+        T: Clone + Eq + Hash,
+        V: Fn(&[T]) -> bool,
+        F: FnMut(&[T]) -> bool,
+    {
+        let mut budget_left = DEFAULT_MAX_SHRINK_STEPS;
+        let mut visited = HashSet::new();
+        let (minimized, steps, _) = Self::poll_ready_sync(Self::ddmin_async_bounded(
+            items,
+            &is_valid,
+            &mut |seq: &[T]| std::future::ready(fails(seq)),
+            &mut budget_left,
+            &mut visited,
+        ));
+        (minimized, steps)
+    }
+
+    /// Run bounded `ddmin` sequence minimization followed by cycle-guarded hierarchical
+    /// parameter bisection using an async failure predicate (e.g., [`StatefulS3ExplorerOracle`]).
+    pub async fn shrink_async_with_params<T, V, F, Fut, P>(
         items: &[T],
+        is_valid: V,
+        fails: F,
+        param_candidates: P,
+    ) -> ShrinkReport<T>
+    where
+        T: Clone + Eq + Hash,
+        V: Fn(&[T]) -> bool,
+        F: FnMut(&[T]) -> Fut,
+        Fut: Future<Output = bool>,
+        P: Fn(&T) -> Vec<T>,
+    {
+        Self::shrink_async_with_budget(
+            items,
+            DEFAULT_MAX_SHRINK_STEPS,
+            is_valid,
+            fails,
+            param_candidates,
+        )
+        .await
+    }
+
+    /// Run `ddmin` + parameter bisection asynchronously with an explicit `max_steps` budget
+    /// and a `visited` set cycle guard.
+    pub async fn shrink_async_with_budget<T, V, F, Fut, P>(
+        items: &[T],
+        max_steps: usize,
         is_valid: V,
         mut fails: F,
         param_candidates: P,
     ) -> ShrinkReport<T>
     where
-        T: Clone,
+        T: Clone + Eq + Hash,
         V: Fn(&[T]) -> bool,
-        F: FnMut(&[T]) -> bool,
+        F: FnMut(&[T]) -> Fut,
+        Fut: Future<Output = bool>,
         P: Fn(&T) -> Vec<T>,
     {
         let original_len = items.len();
-        let (mut current, ddmin_steps) = Self::ddmin(items, &is_valid, &mut fails);
-        let mut param_bisection_steps = 0usize;
+        let mut budget_left = max_steps;
+        let mut visited: HashSet<Vec<T>> = HashSet::new();
 
-        loop {
-            let mut improved = false;
-            for idx in 0..current.len() {
-                let candidates = param_candidates(&current[idx]);
-                for replacement in candidates {
-                    param_bisection_steps += 1;
-                    let mut trial = current.clone();
-                    trial[idx] = replacement;
-                    if is_valid(&trial) && fails(&trial) {
-                        current = trial;
-                        improved = true;
+        let (mut current, ddmin_steps, mut budget_exhausted) =
+            Self::ddmin_async_bounded(items, &is_valid, &mut fails, &mut budget_left, &mut visited)
+                .await;
+
+        let mut param_bisection_steps = 0usize;
+        if !budget_exhausted && !current.is_empty() && is_valid(&current) && fails(&current).await {
+            'bisect: loop {
+                let mut improved = false;
+                for idx in 0..current.len() {
+                    let candidates = param_candidates(&current[idx]);
+                    for replacement in candidates {
+                        let mut trial = current.clone();
+                        trial[idx] = replacement;
+                        if visited.contains(&trial) {
+                            continue;
+                        }
+                        if budget_left == 0 {
+                            budget_exhausted = true;
+                            break 'bisect;
+                        }
+                        visited.insert(trial.clone());
+                        budget_left -= 1;
+                        param_bisection_steps += 1;
+                        if is_valid(&trial) && fails(&trial).await {
+                            current = trial;
+                            improved = true;
+                            break;
+                        }
+                    }
+                    if improved {
                         break;
                     }
                 }
-                if improved {
+                if !improved {
                     break;
                 }
-            }
-            if !improved {
-                break;
             }
         }
 
@@ -317,12 +430,60 @@ impl Shrinker {
             minimized: current,
             ddmin_steps,
             param_bisection_steps,
+            budget_exhausted,
         }
+    }
+
+    /// Run bounded `ddmin` sequence minimization followed by cycle-guarded hierarchical
+    /// parameter bisection on each surviving element while maintaining `is_valid` and `fails`.
+    pub fn shrink_with_params<T, V, F, P>(
+        items: &[T],
+        is_valid: V,
+        fails: F,
+        param_candidates: P,
+    ) -> ShrinkReport<T>
+    where
+        T: Clone + Eq + Hash,
+        V: Fn(&[T]) -> bool,
+        F: FnMut(&[T]) -> bool,
+        P: Fn(&T) -> Vec<T>,
+    {
+        Self::shrink_with_budget(
+            items,
+            DEFAULT_MAX_SHRINK_STEPS,
+            is_valid,
+            fails,
+            param_candidates,
+        )
+    }
+
+    /// Run `ddmin` + parameter bisection synchronously with an explicit `max_steps` budget
+    /// and a `visited` set cycle guard.
+    pub fn shrink_with_budget<T, V, F, P>(
+        items: &[T],
+        max_steps: usize,
+        is_valid: V,
+        mut fails: F,
+        param_candidates: P,
+    ) -> ShrinkReport<T>
+    where
+        T: Clone + Eq + Hash,
+        V: Fn(&[T]) -> bool,
+        F: FnMut(&[T]) -> bool,
+        P: Fn(&T) -> Vec<T>,
+    {
+        Self::poll_ready_sync(Self::shrink_async_with_budget(
+            items,
+            max_steps,
+            is_valid,
+            |seq: &[T]| std::future::ready(fails(seq)),
+            param_candidates,
+        ))
     }
 }
 
 /// Deterministic stateful S3 + distributed storage operation used by Ephyra exploration.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum S3SimOp {
     PutObject {
         key: String,
@@ -362,6 +523,13 @@ pub enum S3SimOp {
         delimiter: String,
         start_after: Option<String>,
         max_keys: usize,
+    },
+    ListObjectVersions {
+        key: String,
+    },
+    GetObjectVersion {
+        key: String,
+        version_idx: usize,
     },
     BatchLock {
         owner: String,
@@ -416,11 +584,21 @@ impl S3SimOp {
                     out.push(Self::UploadPart {
                         upload_ref: *upload_ref,
                         part_number: *part_number,
-                        payload_len: (payload_len / 2).max(1),
+                        payload_len: 1,
                         payload_seed: *payload_seed,
                         provide_ssec_key: *provide_ssec_key,
                         provide_checksum: *provide_checksum,
                     });
+                    if *payload_len > 2 {
+                        out.push(Self::UploadPart {
+                            upload_ref: *upload_ref,
+                            part_number: *part_number,
+                            payload_len: payload_len / 2,
+                            payload_seed: *payload_seed,
+                            provide_ssec_key: *provide_ssec_key,
+                            provide_checksum: *provide_checksum,
+                        });
+                    }
                 }
             }
             Self::ListObjectsV2 {
@@ -488,22 +666,30 @@ impl StatefulOpGenerator {
             BTreeMap::new();
         let mut next_upload_ref: u32 = 1;
         let mut crashed_nodes: BTreeSet<usize> = BTreeSet::new();
+        let mut dirty_while_crashed: BTreeSet<String> = BTreeSet::new();
 
         for _ in 0..len {
             let choice = self.rng.gen_range_usize(100);
             let key = self.keys[self.rng.gen_range_usize(self.keys.len())].clone();
+            let mut post_heal_keys: Vec<String> = Vec::new();
             let op = if choice < 24 {
                 let payload_len = if self.rng.gen_bool(0.25) {
                     0
                 } else {
                     16 + self.rng.gen_range_usize(512)
                 };
+                if !crashed_nodes.is_empty() {
+                    dirty_while_crashed.insert(key.clone());
+                }
                 S3SimOp::PutObject {
                     key,
                     payload_len,
                     payload_seed: self.rng.next_u64(),
                 }
             } else if choice < 36 {
+                if !crashed_nodes.is_empty() {
+                    dirty_while_crashed.insert(key.clone());
+                }
                 S3SimOp::DeleteObject { key }
             } else if choice < 48 {
                 S3SimOp::GetObject { key }
@@ -555,7 +741,7 @@ impl StatefulOpGenerator {
                     .find(|(_, (_, parts, _, _))| *parts > 0)
                     .map(|(r, _)| *r)
             {
-                let (_, _, use_ssec, checksum) = active_uploads[&uref];
+                let (mkey, _, use_ssec, checksum) = active_uploads[&uref].clone();
                 let provide_ssec_key = if use_ssec && checksum != ChecksumAlgorithm::None {
                     // Only complete cleanly when testing valid flow; or occasionally omit to test 400 gate.
                     self.rng.gen_bool(0.7)
@@ -564,12 +750,15 @@ impl StatefulOpGenerator {
                 };
                 if provide_ssec_key {
                     active_uploads.remove(&uref);
+                    if !crashed_nodes.is_empty() {
+                        dirty_while_crashed.insert(mkey);
+                    }
                 }
                 S3SimOp::CompleteMultipart {
                     upload_ref: uref,
                     provide_ssec_key,
                 }
-            } else if choice < 92 {
+            } else if choice < 88 {
                 let prefix = self.prefixes[self.rng.gen_range_usize(self.prefixes.len())].clone();
                 let delimiter = if self.rng.gen_bool(0.75) {
                     "/".to_string()
@@ -587,6 +776,13 @@ impl StatefulOpGenerator {
                     start_after,
                     max_keys: 1 + self.rng.gen_range_usize(4),
                 }
+            } else if choice < 90 {
+                S3SimOp::ListObjectVersions { key }
+            } else if choice < 92 {
+                S3SimOp::GetObjectVersion {
+                    key,
+                    version_idx: self.rng.gen_range_usize(4),
+                }
             } else if choice < 96 {
                 let item_count = 2 + self.rng.gen_range_usize(4);
                 let items = (0..item_count)
@@ -600,6 +796,10 @@ impl StatefulOpGenerator {
             } else if !crashed_nodes.is_empty() && self.rng.gen_bool(0.6) {
                 let node_idx = *crashed_nodes.iter().next().unwrap();
                 crashed_nodes.remove(&node_idx);
+                if crashed_nodes.is_empty() {
+                    post_heal_keys = dirty_while_crashed.iter().cloned().collect();
+                    dirty_while_crashed.clear();
+                }
                 S3SimOp::RestartNode { node_idx }
             } else if self.node_count >= 4 && crashed_nodes.is_empty() && self.rng.gen_bool(0.4) {
                 let node_idx = 1 + self.rng.gen_range_usize(self.node_count - 1);
@@ -609,11 +809,17 @@ impl StatefulOpGenerator {
                 S3SimOp::HealObject { key }
             };
             ops.push(op);
+            for hkey in post_heal_keys {
+                ops.push(S3SimOp::HealObject { key: hkey });
+            }
         }
 
-        // Bring any crashed node back up and heal at tail if needed for clean state.
+        // Bring any crashed node back up and heal mutated keys at tail for convergence.
         for node_idx in crashed_nodes {
             ops.push(S3SimOp::RestartNode { node_idx });
+        }
+        for hkey in dirty_while_crashed {
+            ops.push(S3SimOp::HealObject { key: hkey });
         }
         ops
     }
@@ -681,10 +887,156 @@ struct RefMultipart {
     parts: BTreeMap<u32, Vec<u8>>,
 }
 
+#[derive(Clone, Debug)]
+struct RefVersion {
+    generation: u64,
+    version_id: String,
+    is_delete_marker: bool,
+    payload: Vec<u8>,
+    is_ssec: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct OracleListPage {
+    contents: Vec<String>,
+    common_prefixes: Vec<String>,
+    is_truncated: bool,
+    next_continuation_token: Option<String>,
+    key_count: usize,
+}
+
+/// Independent reference implementation of AWS S3 `ListObjectsV2` prefix folding,
+/// `StartAfter`/`ContinuationToken` cursor filtering, and `MaxKeys` pagination.
+fn oracle_list_objects_v2(
+    live: &BTreeMap<String, Vec<u8>>,
+    prefix: &str,
+    delimiter: &str,
+    start_after: Option<&str>,
+    continuation_token: Option<&str>,
+    max_keys: usize,
+) -> OracleListPage {
+    if max_keys == 0 {
+        return OracleListPage {
+            contents: Vec::new(),
+            common_prefixes: Vec::new(),
+            is_truncated: false,
+            next_continuation_token: None,
+            key_count: 0,
+        };
+    }
+    let marker = continuation_token.or(start_after);
+    let mut ordered_entries: BTreeMap<String, bool> = BTreeMap::new();
+    for key in live.keys() {
+        let Some(suffix) = key.strip_prefix(prefix) else {
+            continue;
+        };
+        if !delimiter.is_empty()
+            && let Some(pos) = suffix.find(delimiter)
+        {
+            let folded = &key[..prefix.len() + pos + delimiter.len()];
+            if marker.is_none_or(|m| folded > m) {
+                ordered_entries.entry(folded.to_string()).or_insert(true);
+            }
+        } else if marker.is_none_or(|m| key.as_str() > m) {
+            ordered_entries.entry(key.clone()).or_insert(false);
+        }
+    }
+    let total = ordered_entries.len();
+    let is_truncated = total > max_keys;
+    let mut contents = Vec::new();
+    let mut common_prefixes = Vec::new();
+    let mut last_key = None;
+    for (entry_key, is_prefix) in ordered_entries.into_iter().take(max_keys) {
+        last_key = Some(entry_key.clone());
+        if is_prefix {
+            common_prefixes.push(entry_key);
+        } else {
+            contents.push(entry_key);
+        }
+    }
+    let key_count = contents.len() + common_prefixes.len();
+    OracleListPage {
+        contents,
+        common_prefixes,
+        is_truncated,
+        next_continuation_token: if is_truncated { last_key } else { None },
+        key_count,
+    }
+}
+
 /// Stateful S3 reference model Oracle verifying [`SimCluster`] + [`SimBatchLockManager`].
 pub struct StatefulS3ExplorerOracle;
 
 impl StatefulS3ExplorerOracle {
+    async fn verify_key_versions(
+        cluster: &SimCluster,
+        via: &str,
+        bucket: &str,
+        key: &str,
+        expected_versions: &[RefVersion],
+        context: &str,
+    ) -> Result<(), String> {
+        let actual_versions = cluster
+            .list_object_versions(via, bucket, key)
+            .await
+            .map_err(|e| format!("{context} list_object_versions('{key}') failed: {e}"))?;
+        let actual_summary: Vec<(u64, &str, bool)> = actual_versions
+            .iter()
+            .map(|v| (v.generation, v.version_id.as_str(), v.is_delete_marker))
+            .collect();
+        let expected_summary: Vec<(u64, &str, bool)> = expected_versions
+            .iter()
+            .map(|v| (v.generation, v.version_id.as_str(), v.is_delete_marker))
+            .collect();
+        if actual_summary != expected_summary {
+            return Err(format!(
+                "{context} version history mismatch on '{key}': actual={actual_summary:?} expected={expected_summary:?}"
+            ));
+        }
+
+        for ver in expected_versions {
+            let res = cluster
+                .get_object_version(via, bucket, key, &ver.version_id)
+                .await;
+            if ver.is_delete_marker {
+                if !matches!(res, Err(StoreError::InvalidRequest(_))) {
+                    return Err(format!(
+                        "{context} get_object_version on DeleteMarker '{}' returned {res:?}",
+                        ver.version_id
+                    ));
+                }
+            } else {
+                let got = res.map_err(|e| {
+                    format!(
+                        "{context} get_object_version('{key}', '{}') failed: {e}",
+                        ver.version_id
+                    )
+                })?;
+                if got.generation != ver.generation || got.version_id != ver.version_id {
+                    return Err(format!(
+                        "{context} get_object_version metadata mismatch on '{key}': got=({}, {}) expected=({}, {})",
+                        got.generation, got.version_id, ver.generation, ver.version_id
+                    ));
+                }
+                if ver.is_ssec {
+                    if got.payload.len() != ver.payload.len() {
+                        return Err(format!(
+                            "{context} SSE-C historical version len mismatch on '{key}': {} vs {}",
+                            got.payload.len(),
+                            ver.payload.len()
+                        ));
+                    }
+                } else if got.payload != ver.payload {
+                    return Err(format!(
+                        "{context} historical version payload mismatch on '{key}' version '{}'",
+                        ver.version_id
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Execute `ops` against a fresh `SimCluster` + `SimBatchLockManager` and assert
     /// bit-exact equivalence with the in-memory S3 reference model.
     pub async fn run_and_verify(
@@ -702,6 +1054,7 @@ impl StatefulS3ExplorerOracle {
 
         let mut ref_live: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         let mut ref_ssec: BTreeSet<String> = BTreeSet::new();
+        let mut ref_versions: BTreeMap<String, Vec<RefVersion>> = BTreeMap::new();
         let mut ref_mpus: BTreeMap<u32, RefMultipart> = BTreeMap::new();
         let mut ref_upload_ids: BTreeMap<u32, String> = BTreeMap::new();
 
@@ -713,18 +1066,38 @@ impl StatefulS3ExplorerOracle {
                     payload_seed,
                 } => {
                     let payload = deterministic_payload(*payload_len, *payload_seed);
-                    cluster
+                    let put = cluster
                         .put_object(&via, bucket, key, &payload, PutConditions::default())
                         .await
                         .map_err(|e| format!("step {step} put failed: {e}"))?;
+                    ref_versions
+                        .entry(key.clone())
+                        .or_default()
+                        .push(RefVersion {
+                            generation: put.generation,
+                            version_id: put.version_id,
+                            is_delete_marker: false,
+                            payload: payload.clone(),
+                            is_ssec: false,
+                        });
                     ref_live.insert(key.clone(), payload);
                     ref_ssec.remove(key);
                 }
                 S3SimOp::DeleteObject { key } => {
-                    cluster
+                    let del = cluster
                         .delete_object(&via, bucket, key)
                         .await
                         .map_err(|e| format!("step {step} delete failed: {e}"))?;
+                    ref_versions
+                        .entry(key.clone())
+                        .or_default()
+                        .push(RefVersion {
+                            generation: del.generation,
+                            version_id: del.version_id,
+                            is_delete_marker: true,
+                            payload: Vec::new(),
+                            is_ssec: false,
+                        });
                     ref_live.remove(key);
                     ref_ssec.remove(key);
                 }
@@ -896,11 +1269,22 @@ impl StatefulS3ExplorerOracle {
                             }
                         }
                     } else {
-                        res.map_err(|e| format!("step {step} complete_multipart failed: {e}"))?;
+                        let put =
+                            res.map_err(|e| format!("step {step} complete_multipart failed: {e}"))?;
                         let mut full = Vec::new();
                         for part_bytes in mpu.parts.values() {
                             full.extend_from_slice(part_bytes);
                         }
+                        ref_versions
+                            .entry(mpu.key.clone())
+                            .or_default()
+                            .push(RefVersion {
+                                generation: put.generation,
+                                version_id: put.version_id,
+                                is_delete_marker: false,
+                                payload: full.clone(),
+                                is_ssec: mpu.use_ssec,
+                            });
                         ref_live.insert(mpu.key.clone(), full);
                         if mpu.use_ssec {
                             ref_ssec.insert(mpu.key.clone());
@@ -917,40 +1301,96 @@ impl StatefulS3ExplorerOracle {
                     start_after,
                     max_keys,
                 } => {
-                    let req = ListObjectsV2Req {
-                        bucket: bucket.to_string(),
-                        prefix: prefix.clone(),
-                        delimiter: delimiter.clone(),
-                        start_after: start_after.clone(),
-                        continuation_token: None,
-                        max_keys: *max_keys,
-                    };
-                    let actual = cluster
-                        .list_objects_v2(&via, &req)
+                    let mut token = None;
+                    let mut page_num = 0usize;
+                    loop {
+                        page_num += 1;
+                        let req = ListObjectsV2Req {
+                            bucket: bucket.to_string(),
+                            prefix: prefix.clone(),
+                            delimiter: delimiter.clone(),
+                            start_after: start_after.clone(),
+                            continuation_token: token.clone(),
+                            max_keys: *max_keys,
+                        };
+                        let actual = cluster
+                            .list_objects_v2(&via, &req)
+                            .await
+                            .map_err(|e| format!("step {step} list_objects_v2 failed: {e}"))?;
+                        let expected = oracle_list_objects_v2(
+                            &ref_live,
+                            prefix,
+                            delimiter,
+                            start_after.as_deref(),
+                            token.as_deref(),
+                            *max_keys,
+                        );
+                        let actual_page = OracleListPage {
+                            contents: actual.contents.iter().map(|o| o.key.clone()).collect(),
+                            common_prefixes: actual.common_prefixes.clone(),
+                            is_truncated: actual.is_truncated,
+                            next_continuation_token: actual.next_continuation_token.clone(),
+                            key_count: actual.key_count,
+                        };
+                        if actual_page != expected {
+                            return Err(format!(
+                                "step {step} page {page_num} ListObjectsV2 mismatch: actual={actual_page:?} expected={expected:?}"
+                            ));
+                        }
+                        if !actual.is_truncated {
+                            break;
+                        }
+                        token = actual.next_continuation_token;
+                        if page_num > ref_live.len() + 8 {
+                            return Err(format!(
+                                "step {step} ListObjectsV2 pagination exceeded bounds"
+                            ));
+                        }
+                    }
+                }
+                S3SimOp::ListObjectVersions { key } => {
+                    let expected = ref_versions.get(key).map(Vec::as_slice).unwrap_or(&[]);
+                    let actual_versions = cluster
+                        .list_object_versions(&via, bucket, key)
                         .await
-                        .map_err(|e| format!("step {step} list_objects_v2 failed: {e}"))?;
-                    let expected_listed: Vec<crate::ecstore::ListedObject> = ref_live
-                        .keys()
-                        .map(|k| crate::ecstore::ListedObject {
-                            key: k.clone(),
-                            generation: 0,
-                            version_id: String::new(),
-                            payload_sha256: String::new(),
-                        })
+                        .map_err(|e| format!("step {step} list_object_versions failed: {e}"))?;
+                    let actual_summary: Vec<(u64, &str, bool)> = actual_versions
+                        .iter()
+                        .map(|v| (v.generation, v.version_id.as_str(), v.is_delete_marker))
                         .collect();
-                    let expected = fold_and_paginate_entries(&expected_listed, 0, &req);
-                    let actual_keys: Vec<&str> =
-                        actual.contents.iter().map(|o| o.key.as_str()).collect();
-                    let expected_keys: Vec<&str> =
-                        expected.contents.iter().map(|o| o.key.as_str()).collect();
-                    if actual_keys != expected_keys
-                        || actual.common_prefixes != expected.common_prefixes
-                        || actual.is_truncated != expected.is_truncated
-                    {
+                    let expected_summary: Vec<(u64, &str, bool)> = expected
+                        .iter()
+                        .map(|v| (v.generation, v.version_id.as_str(), v.is_delete_marker))
+                        .collect();
+                    if actual_summary != expected_summary {
                         return Err(format!(
-                            "step {step} ListObjectsV2 mismatch: actual=({actual_keys:?}, {:?}) expected=({expected_keys:?}, {:?})",
-                            actual.common_prefixes, expected.common_prefixes
+                            "step {step} ListObjectVersions mismatch on '{key}': actual={actual_summary:?} expected={expected_summary:?}"
                         ));
+                    }
+                }
+                S3SimOp::GetObjectVersion { key, version_idx } => {
+                    let expected = ref_versions.get(key).map(Vec::as_slice).unwrap_or(&[]);
+                    if expected.is_empty() {
+                        let res = cluster
+                            .get_object_version(&via, bucket, key, "missing-version-id")
+                            .await;
+                        if !matches!(res, Err(StoreError::NotFound(_))) {
+                            return Err(format!(
+                                "step {step} GetObjectVersion on missing '{key}' returned {res:?}"
+                            ));
+                        }
+                    } else {
+                        let ver = &expected[*version_idx % expected.len()];
+                        Self::verify_key_versions(
+                            &cluster,
+                            &via,
+                            bucket,
+                            key,
+                            expected,
+                            &format!("step {step}"),
+                        )
+                        .await?;
+                        let _ = ver;
                     }
                 }
                 S3SimOp::BatchLock {
@@ -997,8 +1437,24 @@ impl StatefulS3ExplorerOracle {
                         .heal_object(&via, bucket, key)
                         .await
                         .map_err(|e| format!("step {step} heal_object failed: {e}"))?;
+                    if let Some(expected) = ref_versions.get(key) {
+                        Self::verify_key_versions(
+                            &cluster,
+                            &via,
+                            bucket,
+                            key,
+                            expected,
+                            &format!("step {step} post-heal"),
+                        )
+                        .await?;
+                    }
                 }
             }
+        }
+
+        // End-of-trace versioned oracle check across all mutated keys.
+        for (key, expected) in &ref_versions {
+            Self::verify_key_versions(&cluster, &via, bucket, key, expected, "final").await?;
         }
         Ok(ops.len())
     }
@@ -1027,6 +1483,7 @@ pub struct DeleteChurnParams {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TargetAmplificationReport {
     pub iterations: usize,
+    pub max_objects_tested: usize,
     pub worst_list_amplification: f64,
     pub worst_list_params: ListAmplificationParams,
     pub worst_churn_ops_per_mutation: f64,
@@ -1046,6 +1503,7 @@ impl TargetAmplificationExplorer {
     ) -> Result<TargetAmplificationReport, String> {
         let rng = SimRng::from_seed(seed);
         let mut best_list_amp = 0.0f64;
+        let mut max_objects_tested = 0usize;
         let mut best_list_params = ListAmplificationParams {
             prefix_depth: 3,
             fanout_dirs: 6,
@@ -1060,11 +1518,15 @@ impl TargetAmplificationExplorer {
             let candidate = ListAmplificationParams {
                 prefix_depth: 1 + rng.gen_range_usize(5),
                 fanout_dirs: 2 + rng.gen_range_usize(12),
-                live_keys: 4 + rng.gen_range_usize(10),
-                tombstone_ratio_pct: 20 + rng.gen_range_usize(65),
+                live_keys: 8 + rng.gen_range_usize(18),
+                tombstone_ratio_pct: 20 + rng.gen_range_usize(68),
                 max_keys: 1 + rng.gen_range_usize(2),
                 use_delimiter: rng.gen_bool(0.25),
             };
+            let total_objects = candidate.live_keys
+                + (candidate.live_keys * candidate.tombstone_ratio_pct)
+                    / (100 - candidate.tombstone_ratio_pct).max(1);
+            max_objects_tested = max_objects_tested.max(total_objects);
             let amp = Self::measure_list_amplification(&candidate).await?;
             if amp >= best_list_amp {
                 best_list_amp = amp;
@@ -1108,6 +1570,7 @@ impl TargetAmplificationExplorer {
 
         Ok(TargetAmplificationReport {
             iterations: iterations.max(1),
+            max_objects_tested,
             worst_list_amplification: best_list_amp,
             worst_list_params: best_list_params,
             worst_churn_ops_per_mutation: best_churn_amp,
@@ -1129,10 +1592,9 @@ impl TargetAmplificationExplorer {
         let total_objects = params.live_keys
             + (params.live_keys * params.tombstone_ratio_pct)
                 / (100 - params.tombstone_ratio_pct).max(1);
-        let capped_total = total_objects.min(28);
         let mut live_expected = 0usize;
 
-        for idx in 0..capped_total {
+        for idx in 0..total_objects {
             let dir_idx = idx % params.fanout_dirs.max(1);
             let key = format!("{prefix_stem}/f{dir_idx:02}/obj-{idx:03}");
             cluster
@@ -1153,6 +1615,7 @@ impl TargetAmplificationExplorer {
         let mut returned_total = 0usize;
         let mut total_scanned = 0usize;
         let mut pages = 0usize;
+        let max_pages = total_objects.max(64) + 16;
         loop {
             pages += 1;
             let resp = cluster
@@ -1175,8 +1638,13 @@ impl TargetAmplificationExplorer {
                 .map_err(|e| format!("perf list failed: {e}"))?;
             returned_total += resp.key_count;
             total_scanned += resp.scanned_entries;
-            if !resp.is_truncated || pages > 64 {
+            if !resp.is_truncated {
                 break;
+            }
+            if pages > max_pages {
+                return Err(format!(
+                    "list pagination exceeded {max_pages} pages without terminating"
+                ));
             }
             token = resp.next_continuation_token;
         }
@@ -1272,7 +1740,7 @@ impl MultiSetScaleCluster {
             batch_locks: SimBatchLockManager::new(64),
             versioned_buckets: BTreeSet::new(),
         };
-        cluster.add_pool(32, 2);
+        cluster.add_pool(32, 2).expect("valid 32x2 scale pool");
         cluster
     }
 
@@ -1287,7 +1755,7 @@ impl MultiSetScaleCluster {
             batch_locks: SimBatchLockManager::new(64),
             versioned_buckets: BTreeSet::new(),
         };
-        cluster.add_pool(64, 2);
+        cluster.add_pool(64, 2).expect("valid 64x2 scale pool");
         cluster
     }
 
@@ -1302,7 +1770,7 @@ impl MultiSetScaleCluster {
             batch_locks: SimBatchLockManager::new(128),
             versioned_buckets: BTreeSet::new(),
         };
-        cluster.add_pool(128, 4);
+        cluster.add_pool(128, 4).expect("valid 128x4 scale pool");
         cluster
     }
 
@@ -1317,19 +1785,33 @@ impl MultiSetScaleCluster {
             batch_locks: SimBatchLockManager::new(256),
             versioned_buckets: BTreeSet::new(),
         };
-        cluster.add_pool(256, 4);
+        cluster.add_pool(256, 4).expect("valid 256x4 scale pool");
         cluster
     }
 
     /// Add a new pool (e.g. `+32x2` or `+64x2`) preserving all existing pools and durable states.
-    pub fn add_pool(&mut self, nodes: usize, drives_per_node: usize) -> usize {
+    pub fn add_pool(&mut self, nodes: usize, drives_per_node: usize) -> Result<usize, StoreError> {
+        if nodes == 0 || drives_per_node == 0 {
+            return Err(StoreError::InvalidRequest(format!(
+                "invalid scale pool geometry nodes={nodes} drives_per_node={drives_per_node}: both must be > 0"
+            )));
+        }
+        let total_drives = nodes.checked_mul(drives_per_node).ok_or_else(|| {
+            StoreError::InvalidRequest(format!(
+                "scale pool drive count overflow for nodes={nodes} drives_per_node={drives_per_node}"
+            ))
+        })?;
+        if total_drives % 16 != 0 {
+            return Err(StoreError::InvalidRequest(format!(
+                "scale pool drive count ({total_drives}) must partition evenly into 16-drive erasure sets"
+            )));
+        }
+        if 16 % drives_per_node != 0 {
+            return Err(StoreError::InvalidRequest(format!(
+                "drives_per_node ({drives_per_node}) must divide 16-drive erasure sets evenly"
+            )));
+        }
         let pool_idx = self.pools.len();
-        let total_drives = nodes * drives_per_node;
-        assert_eq!(
-            total_drives % 16,
-            0,
-            "scale pool drive count ({total_drives}) must partition evenly into 16-drive erasure sets"
-        );
         let nodes_per_set = 16 / drives_per_node;
         let set_count = total_drives / 16;
         let set_name = match (nodes_per_set, drives_per_node) {
@@ -1377,13 +1859,16 @@ impl MultiSetScaleCluster {
         self.vnodes.extend(new_vnodes);
         let all_names: Vec<String> = self.vnodes.iter().map(|v| v.vnode_name.clone()).collect();
         // Rebuild compression tracker roster preserving existing node states.
-        let mut next_comp = SimCompressionCluster::new(&all_names, self.compression.mode);
-        for (k, v) in &self.compression.nodes {
-            next_comp.nodes.insert(k.clone(), v.clone());
+        let next_comp = SimCompressionCluster::new(&all_names, self.compression.mode);
+        for (k, cell) in &self.compression.nodes {
+            if let Some(target_cell) = next_comp.nodes.get(k) {
+                *target_cell.lock().expect("compression tracker poisoned") =
+                    cell.lock().expect("compression tracker poisoned").clone();
+            }
         }
         *next_comp.backend_total.lock().unwrap() = self.compression.backend_total();
         self.compression = next_comp;
-        pool_idx
+        Ok(pool_idx)
     }
 
     pub fn total_nodes(&self) -> usize {
@@ -1548,30 +2033,68 @@ impl MultiSetScaleCluster {
         self.pools[vref.pool_idx].sets[vref.set_idx].restart_node(&vref.local_node_id);
     }
 
-    /// Fan out `ListObjectsV2` across ALL pools and ALL erasure sets, merging live keys and
-    /// folded `CommonPrefixes` in AWS S3 lexicographical order with `StartAfter` & `MaxKeys`.
+    /// Fan out `ListObjectsV2` across ALL pools and ALL erasure sets with per-set cursor
+    /// (`start_after` / `continuation_token` / `prefix` / `delimiter` / `max_keys`) pushdown,
+    /// merging live keys and folded `CommonPrefixes` in AWS S3 lexicographical order.
     pub async fn list_objects_v2_fanout(
         &self,
         req: &ListObjectsV2Req,
     ) -> Result<ListObjectsV2Resp, StoreError> {
-        let mut all_live = Vec::new();
+        if req.max_keys == 0 {
+            return Ok(ListObjectsV2Resp {
+                contents: Vec::new(),
+                common_prefixes: Vec::new(),
+                is_truncated: false,
+                next_continuation_token: None,
+                key_count: 0,
+                scanned_entries: 0,
+            });
+        }
+
+        enum MergedFanoutEntry {
+            Object(ListedObject),
+            Prefix(String),
+        }
+
+        let mut merged: BTreeMap<String, MergedFanoutEntry> = BTreeMap::new();
         let mut total_scanned = 0usize;
-        let per_set_req = ListObjectsV2Req {
-            bucket: req.bucket.clone(),
-            prefix: req.prefix.clone(),
-            delimiter: String::new(),
-            start_after: None,
-            continuation_token: None,
-            max_keys: usize::MAX,
-        };
+        let mut any_set_truncated = false;
         for pool in &self.pools {
             for set in &pool.sets {
                 let via = Self::active_via_node(set);
-                let resp = set.list_objects_v2(&via, &per_set_req).await?;
+                let resp = set.list_objects_v2(&via, req).await?;
                 total_scanned = total_scanned.saturating_add(resp.scanned_entries);
-                all_live.extend(resp.contents);
+                any_set_truncated |= resp.is_truncated;
+                for obj in resp.contents {
+                    merged
+                        .entry(obj.key.clone())
+                        .or_insert(MergedFanoutEntry::Object(obj));
+                }
+                for pfx in resp.common_prefixes {
+                    merged.insert(pfx.clone(), MergedFanoutEntry::Prefix(pfx));
+                }
             }
         }
-        Ok(fold_and_paginate_entries(&all_live, total_scanned, req))
+
+        let is_truncated = merged.len() > req.max_keys || any_set_truncated;
+        let mut contents = Vec::new();
+        let mut common_prefixes = Vec::new();
+        let mut last_token = None;
+        for (sort_key, entry) in merged.into_iter().take(req.max_keys) {
+            last_token = Some(sort_key);
+            match entry {
+                MergedFanoutEntry::Object(o) => contents.push(o),
+                MergedFanoutEntry::Prefix(p) => common_prefixes.push(p),
+            }
+        }
+        let key_count = contents.len() + common_prefixes.len();
+        Ok(ListObjectsV2Resp {
+            contents,
+            common_prefixes,
+            is_truncated,
+            next_continuation_token: if is_truncated { last_token } else { None },
+            key_count,
+            scanned_entries: total_scanned,
+        })
     }
 }

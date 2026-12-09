@@ -57,6 +57,7 @@ const METHOD_DISK_ROLLBACK: &str = "rustfs.disk.RollbackMeta";
 const METHOD_DISK_RECLAIM_DELETED: &str = "rustfs.disk.ReclaimDeleted";
 const METHOD_DISK_READ: &str = "rustfs.disk.ReadShard";
 const METHOD_DISK_READ_VERSIONS: &str = "rustfs.disk.ReadVersions";
+const METHOD_DISK_READ_VERSION_SHARD: &str = "rustfs.disk.ReadVersionShard";
 const METHOD_DISK_LIST_BUCKET: &str = "rustfs.disk.ListBucket";
 const METHOD_DISK_HEAL_WRITE: &str = "rustfs.disk.HealWrite";
 const METHOD_DISK_STAGE_PART: &str = "rustfs.disk.StagePart";
@@ -144,6 +145,17 @@ async fn read_file_optional(disk: &SimDiskIo, path: &str) -> Result<Option<Bytes
         Ok(bytes) => Ok(Some(bytes)),
         Err(DiskError::NotFound(_)) => Ok(None),
         Err(e) => Err(NetError::Io(e.to_string())),
+    }
+}
+
+async fn read_versions_file(
+    disk: &SimDiskIo,
+    versions_path: &str,
+) -> Result<Vec<ObjectVersionRecord>, NetError> {
+    match read_file_optional(disk, versions_path).await? {
+        Some(raw) => serde_json::from_slice(&raw)
+            .map_err(|e| NetError::Io(format!("corrupt {versions_path}: {e}"))),
+        None => Ok(Vec::new()),
     }
 }
 
@@ -790,6 +802,8 @@ struct CommitShardReq {
     is_multipart_commit: bool,
     #[serde(default)]
     preserve_versions: bool,
+    #[serde(default)]
+    shard_sha256s: Vec<String>,
 }
 
 /// Version history entry persisted under `<bucket>/<key>/versions.json` for versioned buckets (`#10106`).
@@ -800,6 +814,8 @@ pub struct ObjectVersionRecord {
     pub is_delete_marker: bool,
     pub orig_len: usize,
     pub payload_sha256: String,
+    #[serde(default)]
+    pub shard_sha256s: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -812,6 +828,19 @@ struct ReadVersionsReq {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ReadVersionsResp {
     versions: Vec<ObjectVersionRecord>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ReadVersionShardReq {
+    drive_idx: usize,
+    bucket: String,
+    key: String,
+    version_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ReadVersionShardResp {
+    shard_bytes: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -861,10 +890,20 @@ enum ReadShardResp {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct ListBucketReq {
     drive_idx: usize,
     bucket: String,
+    #[serde(default)]
+    prefix: String,
+    #[serde(default)]
+    delimiter: String,
+    #[serde(default)]
+    marker: Option<String>,
+    #[serde(default)]
+    key_after: Option<String>,
+    #[serde(default)]
+    max_entries: Option<usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -872,6 +911,16 @@ struct ListBucketResp {
     metas: Vec<XlMeta>,
     #[serde(default)]
     delete_watermarks: BTreeMap<String, u64>,
+    #[serde(default)]
+    truncated: bool,
+    #[serde(default)]
+    last_key: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct HistoricalShardWrite {
+    version_id: String,
+    shard_bytes: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -884,6 +933,8 @@ struct HealWriteReq {
     force_overwrite_orphan: bool,
     #[serde(default)]
     version_history: Vec<ObjectVersionRecord>,
+    #[serde(default)]
+    historical_shards: Vec<HistoricalShardWrite>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1376,17 +1427,14 @@ impl NodeRpcServer {
             .map_err(|e| NetError::Io(e.to_string()))?;
         if req.preserve_versions {
             let versions_path = format!("{obj_dir}/versions.json");
-            let mut versions: Vec<ObjectVersionRecord> = match disk.read_file(&versions_path).await
-            {
-                Ok(raw) => serde_json::from_slice(&raw).unwrap_or_default(),
-                Err(_) => Vec::new(),
-            };
+            let mut versions = read_versions_file(disk, &versions_path).await?;
             let rec = ObjectVersionRecord {
                 generation: req.meta.generation,
                 version_id: req.meta.version_id.clone(),
                 is_delete_marker: req.meta.is_delete_marker,
                 orig_len: req.meta.orig_len,
                 payload_sha256: req.meta.payload_sha256.clone(),
+                shard_sha256s: req.shard_sha256s.clone(),
             };
             if !versions
                 .iter()
@@ -1575,28 +1623,79 @@ impl NodeRpcServer {
     async fn handle_read_versions(&self, req: ReadVersionsReq) -> Result<RpcFrame, NetError> {
         let disk = self.disk(req.drive_idx)?;
         let versions_path = format!("{}/{}/versions.json", req.bucket, req.key);
-        let versions: Vec<ObjectVersionRecord> = match disk.read_file(&versions_path).await {
-            Ok(raw) => serde_json::from_slice(&raw).unwrap_or_default(),
-            Err(DiskError::NotFound(_)) => Vec::new(),
-            Err(e) => return Err(NetError::Io(e.to_string())),
-        };
+        let versions = read_versions_file(disk, &versions_path).await?;
         let payload = serde_json::to_vec(&ReadVersionsResp { versions })
             .map_err(|e| NetError::Io(e.to_string()))?;
         Ok(RpcFrame::new(METHOD_DISK_READ_VERSIONS, payload))
     }
 
+    async fn handle_read_version_shard(
+        &self,
+        req: ReadVersionShardReq,
+    ) -> Result<RpcFrame, NetError> {
+        let disk = self.disk(req.drive_idx)?;
+        let part_path = format!("{}/{}/{}/part.1", req.bucket, req.key, req.version_id);
+        let shard_bytes = read_file_optional(disk, &part_path)
+            .await?
+            .map(|b| b.to_vec());
+        let payload = serde_json::to_vec(&ReadVersionShardResp { shard_bytes })
+            .map_err(|e| NetError::Io(e.to_string()))?;
+        Ok(RpcFrame::new(METHOD_DISK_READ_VERSION_SHARD, payload))
+    }
+
     async fn handle_list_bucket(&self, req: ListBucketReq) -> Result<RpcFrame, NetError> {
         let disk = self.disk(req.drive_idx)?;
-        let delete_watermarks = read_bucket_finalized_delete_watermarks(disk, &req.bucket).await?;
-        let mut metas = Vec::new();
-        let mut stack = match disk.list_dir(&req.bucket).await {
-            Ok(entries) => entries
-                .into_iter()
-                .map(|e| format!("{}/{e}", req.bucket))
-                .collect::<Vec<_>>(),
-            Err(DiskError::NotFound(_)) => Vec::new(),
+        if req.max_entries == Some(0) {
+            let payload = serde_json::to_vec(&ListBucketResp {
+                metas: Vec::new(),
+                delete_watermarks: BTreeMap::new(),
+                truncated: false,
+                last_key: None,
+            })
+            .map_err(|e| NetError::Io(e.to_string()))?;
+            return Ok(RpcFrame::new(METHOD_DISK_LIST_BUCKET, payload));
+        }
+
+        let all_watermarks = read_bucket_finalized_delete_watermarks(disk, &req.bucket).await?;
+        let passes_filter = |key: &str| -> bool {
+            if !key.starts_with(&req.prefix) {
+                return false;
+            }
+            if req.key_after.as_deref().is_some_and(|c| key <= c) {
+                return false;
+            }
+            match (
+                req.marker.as_deref(),
+                folded_listing_prefix(key, &req.prefix, &req.delimiter),
+            ) {
+                (Some(m), Some(folded)) => folded > m,
+                (Some(m), None) => key > m,
+                (None, _) => true,
+            }
+        };
+
+        let bucket_prefix = format!("{}/", req.bucket);
+        let start_dir = match req.prefix.rsplit_once('/') {
+            Some((sub, _)) if !sub.is_empty() => format!("{}/{sub}", req.bucket),
+            _ => req.bucket.clone(),
+        };
+        let mut stack = match disk.list_dir(&start_dir).await {
+            Ok(entries) => {
+                if start_dir != req.bucket && entries.iter().any(|e| e == "xl.meta") {
+                    Vec::new()
+                } else {
+                    entries
+                        .into_iter()
+                        .map(|e| format!("{start_dir}/{e}"))
+                        .collect::<Vec<_>>()
+                }
+            }
+            Err(DiskError::NotFound(_) | DiskError::InvalidPath(_)) => Vec::new(),
             Err(e) => return Err(NetError::Io(e.to_string())),
         };
+        // Check if `start_dir` itself is an object dir (has `xl.meta`, e.g., when prefix ends in `/`,
+        // its key won't start with `prefix`, so only subdirs matter; if `start_dir == req.bucket`, it's a bucket dir).
+        let mut candidate_keys: Vec<(String, String)> = Vec::new();
         while let Some(dir) = stack.pop() {
             let entries = match disk.list_dir(&dir).await {
                 Ok(entries) => entries,
@@ -1604,14 +1703,10 @@ impl NodeRpcServer {
                 Err(e) => return Err(NetError::Io(e.to_string())),
             };
             if entries.iter().any(|e| e == "xl.meta") {
-                let meta_path = format!("{dir}/xl.meta");
-                if let Some(bytes) = read_file_optional(disk, &meta_path).await?
-                    && let Ok(meta) = serde_json::from_slice::<XlMeta>(&bytes)
-                    && !delete_watermarks
-                        .get(&meta.key)
-                        .is_some_and(|&wm_gen| wm_gen >= meta.generation)
+                if let Some(key) = dir.strip_prefix(&bucket_prefix)
+                    && passes_filter(key)
                 {
-                    metas.push(meta);
+                    candidate_keys.push((key.to_string(), format!("{dir}/xl.meta")));
                 }
                 continue;
             }
@@ -1624,9 +1719,56 @@ impl NodeRpcServer {
                 stack.push(format!("{dir}/{child}"));
             }
         }
+        candidate_keys.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut metas = Vec::new();
+        let mut seen_live_entries = BTreeSet::new();
+        let mut truncated = false;
+        let mut last_key = None;
+        let total_candidates = candidate_keys.len();
+        for (idx, (_key, meta_path)) in candidate_keys.into_iter().enumerate() {
+            if let Some(bytes) = read_file_optional(disk, &meta_path).await?
+                && let Ok(meta) = serde_json::from_slice::<XlMeta>(&bytes)
+                && !all_watermarks
+                    .get(&meta.key)
+                    .is_some_and(|&wm_gen| wm_gen >= meta.generation)
+            {
+                last_key = Some(meta.key.clone());
+                let counts_as_live = !meta.is_delete_marker;
+                let entry_key = if counts_as_live {
+                    folded_listing_prefix(&meta.key, &req.prefix, &req.delimiter)
+                        .unwrap_or(&meta.key)
+                        .to_string()
+                } else {
+                    String::new()
+                };
+                metas.push(meta);
+                if counts_as_live {
+                    seen_live_entries.insert(entry_key);
+                    if let Some(limit) = req.max_entries
+                        && seen_live_entries.len() >= limit
+                        && idx + 1 < total_candidates
+                    {
+                        truncated = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let delete_watermarks = all_watermarks
+            .into_iter()
+            .filter(|(k, _)| {
+                passes_filter(k)
+                    && (!truncated || last_key.as_deref().is_none_or(|lk| k.as_str() <= lk))
+            })
+            .collect();
+
         let payload = serde_json::to_vec(&ListBucketResp {
             metas,
             delete_watermarks,
+            truncated,
+            last_key,
         })
         .map_err(|e| NetError::Io(e.to_string()))?;
         Ok(RpcFrame::new(METHOD_DISK_LIST_BUCKET, payload))
@@ -1696,12 +1838,25 @@ impl NodeRpcServer {
         disk.fsync_file(&dst_meta)
             .await
             .map_err(|e| NetError::Io(e.to_string()))?;
+        for hs in req.historical_shards {
+            let hs_dir = format!("{obj_dir}/{}", hs.version_id);
+            let hs_part = format!("{hs_dir}/part.1");
+            disk.create_dir_all(&hs_dir)
+                .await
+                .map_err(|e| NetError::Io(e.to_string()))?;
+            disk.write_file(&hs_part, Bytes::from(hs.shard_bytes))
+                .await
+                .map_err(|e| NetError::Io(e.to_string()))?;
+            disk.fsync_file(&hs_part)
+                .await
+                .map_err(|e| NetError::Io(e.to_string()))?;
+            disk.fsync_dir(&hs_dir)
+                .await
+                .map_err(|e| NetError::Io(e.to_string()))?;
+        }
         if !req.version_history.is_empty() {
             let versions_path = format!("{obj_dir}/versions.json");
-            let mut merged: Vec<ObjectVersionRecord> = match disk.read_file(&versions_path).await {
-                Ok(raw) => serde_json::from_slice(&raw).unwrap_or_default(),
-                Err(_) => Vec::new(),
-            };
+            let mut merged = read_versions_file(disk, &versions_path).await?;
             for rec in req.version_history {
                 if !merged
                     .iter()
@@ -2756,6 +2911,11 @@ impl RpcHandler for NodeRpcServer {
                 let req: ReadVersionsReq = serde_json::from_slice(&request.payload)
                     .map_err(|e| NetError::Io(e.to_string()))?;
                 self.handle_read_versions(req).await
+            }
+            METHOD_DISK_READ_VERSION_SHARD => {
+                let req: ReadVersionShardReq = serde_json::from_slice(&request.payload)
+                    .map_err(|e| NetError::Io(e.to_string()))?;
+                self.handle_read_version_shard(req).await
             }
             METHOD_DISK_LIST_BUCKET => {
                 let req: ListBucketReq = serde_json::from_slice(&request.payload)
@@ -3868,6 +4028,7 @@ impl SimCluster {
             )
             .map_err(|e| StoreError::Internal(e.to_string()))?
         };
+        let all_shard_sha256s: Vec<String> = shards.iter().map(|s| s.sha256_hex.clone()).collect();
 
         let preserve_versions = self.is_bucket_versioned(bucket);
         let slots = self.drive_slots();
@@ -3899,6 +4060,7 @@ impl SimCluster {
                 shard_bytes,
                 is_multipart_commit,
                 preserve_versions,
+                shard_sha256s: all_shard_sha256s.clone(),
             };
             req_payloads.push((
                 node_id.clone(),
@@ -4463,6 +4625,7 @@ impl SimCluster {
             let req = ListBucketReq {
                 drive_idx,
                 bucket: bucket.to_string(),
+                ..Default::default()
             };
             let req_bytes = serde_json::to_vec(&req).expect("serialize ListBucketReq");
             if let Ok(frame) = self
@@ -4984,19 +5147,111 @@ impl SimCluster {
             heal_slots.reverse();
         }
 
-        let version_history = if self.is_bucket_versioned(bucket) {
-            self.collect_union_versions_across_drives(via_node, bucket, key)
+        let (version_history, version_votes) = if self.is_bucket_versioned(bucket) {
+            self.collect_union_versions_with_votes_across_drives(via_node, bucket, key)
                 .await
         } else {
-            Vec::new()
+            (Vec::new(), BTreeMap::new())
         };
+
+        let mut historical_repaired: BTreeMap<String, Vec<crate::erasure::EncodedShard>> =
+            BTreeMap::new();
+        for ver in &version_history {
+            if ver.is_delete_marker
+                || (!canonical.is_delete_marker && ver.version_id == canonical.version_id)
+            {
+                continue;
+            }
+            let all_up_to_date = heal_slots.iter().all(|(node_id, drive_idx, global_idx)| {
+                let expected_sha = ver.shard_sha256s.get(*global_idx).map(String::as_str);
+                self.is_version_shard_durably_healthy(
+                    node_id,
+                    *drive_idx,
+                    bucket,
+                    key,
+                    &ver.version_id,
+                    expected_sha,
+                )
+            });
+            if all_up_to_date {
+                continue;
+            }
+            let (ver_responded, ver_shards) = self
+                .read_version_shards_over_network(via_node, bucket, key, &ver.version_id)
+                .await;
+            let mut ver_healthy: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+            let mut ver_corrupt = 0usize;
+            for (global_idx, maybe_bytes) in ver_shards {
+                if let Some(bytes) = maybe_bytes {
+                    let valid = ver
+                        .shard_sha256s
+                        .get(global_idx)
+                        .is_none_or(|expected| sha256_hex(&bytes) == *expected);
+                    if valid {
+                        ver_healthy.insert(global_idx, bytes);
+                    } else {
+                        ver_corrupt += 1;
+                    }
+                }
+            }
+            if ver_healthy.len() >= self.topology.data_shards {
+                let avail: Vec<(usize, Vec<u8>)> = ver_healthy.into_iter().collect();
+                let payload = reconstruct(
+                    &avail,
+                    self.topology.data_shards,
+                    self.topology.parity_shards,
+                    ver.orig_len,
+                )
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+                if sha256_hex(&payload) != ver.payload_sha256 {
+                    return Err(StoreError::Internal(
+                        "reconstructed historical version checksum mismatch during heal"
+                            .to_string(),
+                    ));
+                }
+                let encoded = encode(
+                    &payload,
+                    self.topology.data_shards,
+                    self.topology.parity_shards,
+                )
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+                historical_repaired.insert(ver.version_id.clone(), encoded);
+            } else {
+                let ver_votes = version_votes
+                    .get(&(ver.generation, ver.version_id.clone()))
+                    .copied()
+                    .unwrap_or(0);
+                if ver_votes >= self.topology.write_quorum {
+                    let ver_unreachable = self.topology.total_drives.saturating_sub(ver_responded);
+                    if ver_healthy.len() + ver_unreachable < self.topology.data_shards {
+                        return Err(StoreError::UnrecoverableBitrot {
+                            healthy: ver_healthy.len(),
+                            required: self.topology.data_shards,
+                            corrupted: ver_corrupt
+                                .max(ver_responded.saturating_sub(ver_healthy.len())),
+                        });
+                    }
+                    return Err(StoreError::ReadQuorumNotMet {
+                        healthy: ver_healthy.len(),
+                        required: self.topology.data_shards,
+                    });
+                }
+            }
+        }
 
         let mut healed_count = 0usize;
         for (node_id, drive_idx, global_idx) in heal_slots {
-            if healthy_by_slot.contains_key(&global_idx)
-                && self.is_slot_durably_healthy(&node_id, drive_idx, bucket, key, &canonical)
-                && version_history.is_empty()
-            {
+            let current_durable = healthy_by_slot.contains_key(&global_idx)
+                && self.is_slot_durably_healthy(&node_id, drive_idx, bucket, key, &canonical);
+            let versions_durable = self.is_slot_versions_durably_up_to_date(
+                &node_id,
+                drive_idx,
+                bucket,
+                key,
+                global_idx,
+                &version_history,
+            );
+            if current_durable && versions_durable {
                 continue;
             }
             if let Some((lock_client, lease, lease_ms)) = lease_ctx.as_mut() {
@@ -5012,7 +5267,6 @@ impl SimCluster {
                     last_renewed = self.clock.now_instant();
                 }
             }
-            let already_has_shard = healthy_by_slot.contains_key(&global_idx);
             let (shard_bytes, shard_sha256) = if canonical.is_delete_marker {
                 (Vec::new(), String::new())
             } else {
@@ -5023,12 +5277,31 @@ impl SimCluster {
             repaired_meta.shard_index = global_idx;
             repaired_meta.shard_sha256 = shard_sha256;
 
+            let mut historical_shards = Vec::new();
+            for (ver_id, encoded) in &historical_repaired {
+                let shard = &encoded[global_idx];
+                if !self.is_version_shard_durably_healthy(
+                    &node_id,
+                    drive_idx,
+                    bucket,
+                    key,
+                    ver_id,
+                    Some(&shard.sha256_hex),
+                ) {
+                    historical_shards.push(HistoricalShardWrite {
+                        version_id: ver_id.clone(),
+                        shard_bytes: shard.bytes.clone(),
+                    });
+                }
+            }
+
             let req = HealWriteReq {
                 drive_idx,
                 meta: repaired_meta,
                 shard_bytes,
                 force_overwrite_orphan,
                 version_history: version_history.clone(),
+                historical_shards,
             };
             let req_bytes = serde_json::to_vec(&req).expect("serialize HealWriteReq");
             if self
@@ -5040,7 +5313,6 @@ impl SimCluster {
                 )
                 .await
                 .is_ok()
-                && !already_has_shard
             {
                 healed_count += 1;
             }
@@ -6718,6 +6990,9 @@ impl SimCluster {
         let Some(raw_meta) = disk.read_durable_file_sync(&meta_path) else {
             return false;
         };
+        if disk.read_volatile_file_sync(&meta_path).as_ref() != Some(&raw_meta) {
+            return false;
+        }
         let Ok(durable_meta) = serde_json::from_slice::<XlMeta>(&raw_meta) else {
             return false;
         };
@@ -6731,8 +7006,85 @@ impl SimCluster {
             return true;
         }
         let part_path = format!("{bucket}/{key}/{}/part.1", durable_meta.version_id);
-        disk.read_durable_file_sync(&part_path)
-            .is_some_and(|bytes| sha256_hex(&bytes) == durable_meta.shard_sha256)
+        let durable_ok = disk
+            .read_durable_file_sync(&part_path)
+            .is_some_and(|bytes| sha256_hex(&bytes) == durable_meta.shard_sha256);
+        let volatile_ok = disk
+            .read_volatile_file_sync(&part_path)
+            .is_some_and(|bytes| sha256_hex(&bytes) == durable_meta.shard_sha256);
+        durable_ok && volatile_ok
+    }
+
+    fn is_version_shard_durably_healthy(
+        &self,
+        node_id: &str,
+        drive_idx: usize,
+        bucket: &str,
+        key: &str,
+        version_id: &str,
+        expected_sha: Option<&str>,
+    ) -> bool {
+        let Some(disk) = self.nodes.get(node_id).and_then(|n| n.disks.get(drive_idx)) else {
+            return false;
+        };
+        let part_path = format!("{bucket}/{key}/{version_id}/part.1");
+        let durable_ok = disk
+            .read_durable_file_sync(&part_path)
+            .is_some_and(|bytes| expected_sha.is_none_or(|sha| sha256_hex(&bytes) == sha));
+        let volatile_ok = disk
+            .read_volatile_file_sync(&part_path)
+            .is_some_and(|bytes| expected_sha.is_none_or(|sha| sha256_hex(&bytes) == sha));
+        durable_ok && volatile_ok
+    }
+
+    fn is_slot_versions_durably_up_to_date(
+        &self,
+        node_id: &str,
+        drive_idx: usize,
+        bucket: &str,
+        key: &str,
+        global_idx: usize,
+        version_history: &[ObjectVersionRecord],
+    ) -> bool {
+        if version_history.is_empty() {
+            return true;
+        }
+        let Some(disk) = self.nodes.get(node_id).and_then(|n| n.disks.get(drive_idx)) else {
+            return false;
+        };
+        let versions_path = format!("{bucket}/{key}/versions.json");
+        let Some(raw_versions) = disk.read_durable_file_sync(&versions_path) else {
+            return false;
+        };
+        if disk.read_volatile_file_sync(&versions_path).as_ref() != Some(&raw_versions) {
+            return false;
+        }
+        let Ok(local_versions) = serde_json::from_slice::<Vec<ObjectVersionRecord>>(&raw_versions)
+        else {
+            return false;
+        };
+        for ver in version_history {
+            if !local_versions
+                .iter()
+                .any(|lv| lv.generation == ver.generation && lv.version_id == ver.version_id)
+            {
+                return false;
+            }
+            if !ver.is_delete_marker {
+                let expected_sha = ver.shard_sha256s.get(global_idx).map(String::as_str);
+                if !self.is_version_shard_durably_healthy(
+                    node_id,
+                    drive_idx,
+                    bucket,
+                    key,
+                    &ver.version_id,
+                    expected_sha,
+                ) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Count how many lock peers currently hold a non-expired lease on `resource`.
@@ -7398,7 +7750,7 @@ impl SsecCustomerKey {
 }
 
 /// Additional multipart checksum algorithm.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ChecksumAlgorithm {
     None,
     Crc32,
@@ -7571,36 +7923,96 @@ impl SimCluster {
             .contains(bucket)
     }
 
-    async fn collect_union_versions_across_drives(
+    async fn collect_union_versions_with_votes_across_drives(
         &self,
         via_node: &str,
         bucket: &str,
         key: &str,
-    ) -> Vec<ObjectVersionRecord> {
-        let mut union = BTreeSet::new();
-        for (node_id, drive_idx, _) in self.drive_slots() {
+    ) -> (Vec<ObjectVersionRecord>, BTreeMap<(u64, String), usize>) {
+        let slots = self.drive_slots();
+        let io_class = current_io_class();
+        let mut join_set = tokio::task::JoinSet::new();
+        for (node_id, drive_idx, _) in slots {
+            let net = self.network.clone();
+            let caller = via_node.to_string();
             let req = ReadVersionsReq {
                 drive_idx,
                 bucket: bucket.to_string(),
                 key: key.to_string(),
             };
             let payload = serde_json::to_vec(&req).expect("serialize ReadVersionsReq");
-            if let Ok(frame) = self
-                .network
-                .call(
-                    via_node,
+            join_set.spawn(with_io_class(io_class, async move {
+                net.call(
+                    &caller,
                     &node_id,
                     RpcFrame::new(METHOD_DISK_READ_VERSIONS, payload),
                 )
                 .await
+            }));
+        }
+        let mut union = BTreeSet::new();
+        let mut votes: BTreeMap<(u64, String), usize> = BTreeMap::new();
+        while let Some(Ok(res)) = join_set.join_next().await {
+            if let Ok(frame) = res
                 && let Ok(resp) = serde_json::from_slice::<ReadVersionsResp>(&frame.payload)
             {
                 for v in resp.versions {
+                    *votes
+                        .entry((v.generation, v.version_id.clone()))
+                        .or_insert(0) += 1;
                     union.insert(v);
                 }
             }
         }
-        union.into_iter().collect()
+        (union.into_iter().collect(), votes)
+    }
+
+    async fn read_version_shards_over_network(
+        &self,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+        version_id: &str,
+    ) -> (usize, Vec<(usize, Option<Vec<u8>>)>) {
+        let slots = self.drive_slots();
+        let io_class = current_io_class();
+        let mut join_set = tokio::task::JoinSet::new();
+        for (ord, (node_id, drive_idx, global_idx)) in slots.into_iter().enumerate() {
+            let net = self.network.clone();
+            let caller = via_node.to_string();
+            let req = ReadVersionShardReq {
+                drive_idx,
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                version_id: version_id.to_string(),
+            };
+            let payload = serde_json::to_vec(&req).expect("serialize ReadVersionShardReq");
+            join_set.spawn(with_io_class(io_class, async move {
+                let res = net
+                    .call(
+                        &caller,
+                        &node_id,
+                        RpcFrame::new(METHOD_DISK_READ_VERSION_SHARD, payload),
+                    )
+                    .await;
+                (ord, global_idx, res)
+            }));
+        }
+        let mut ordered = vec![None; self.topology.total_drives];
+        while let Some(Ok((ord, global_idx, res))) = join_set.join_next().await {
+            ordered[ord] = Some((global_idx, res));
+        }
+        let mut responded = 0usize;
+        let mut out = Vec::new();
+        for (global_idx, res) in ordered.into_iter().flatten() {
+            if let Ok(frame) = res
+                && let Ok(resp) = serde_json::from_slice::<ReadVersionShardResp>(&frame.payload)
+            {
+                responded += 1;
+                out.push((global_idx, resp.shard_bytes));
+            }
+        }
+        (responded, out)
     }
 
     /// List all version records (live versions and `DeleteMarker`s) for `(bucket, key)` across quorum.
@@ -7610,23 +8022,31 @@ impl SimCluster {
         bucket: &str,
         key: &str,
     ) -> Result<Vec<ObjectVersionRecord>, StoreError> {
-        let mut responded = 0usize;
-        let mut union = BTreeSet::new();
-        for (node_id, drive_idx, _) in self.drive_slots() {
+        let slots = self.drive_slots();
+        let io_class = current_io_class();
+        let mut join_set = tokio::task::JoinSet::new();
+        for (node_id, drive_idx, _) in slots {
+            let net = self.network.clone();
+            let caller = via_node.to_string();
             let req = ReadVersionsReq {
                 drive_idx,
                 bucket: bucket.to_string(),
                 key: key.to_string(),
             };
             let payload = serde_json::to_vec(&req).expect("serialize ReadVersionsReq");
-            if let Ok(frame) = self
-                .network
-                .call(
-                    via_node,
+            join_set.spawn(with_io_class(io_class, async move {
+                net.call(
+                    &caller,
                     &node_id,
                     RpcFrame::new(METHOD_DISK_READ_VERSIONS, payload),
                 )
                 .await
+            }));
+        }
+        let mut responded = 0usize;
+        let mut union = BTreeSet::new();
+        while let Some(Ok(res)) = join_set.join_next().await {
+            if let Ok(frame) = res
                 && let Ok(resp) = serde_json::from_slice::<ReadVersionsResp>(&frame.payload)
             {
                 responded += 1;
@@ -7665,20 +8085,33 @@ impl SimCluster {
             ));
         }
 
+        let (responded, shard_resps) = self
+            .read_version_shards_over_network(via_node, bucket, key, version_id)
+            .await;
         let mut healthy_shards = Vec::new();
-        let part_path = format!("{bucket}/{key}/{version_id}/part.1");
-        for (node_id, drive_idx, global_idx) in self.drive_slots() {
-            if self.network.is_node_down(&node_id) {
-                continue;
-            }
-            if let Some(env) = self.nodes.get(&node_id)
-                && let Some(disk) = env.disks.get(drive_idx)
-                && let Ok(bytes) = disk.read_file(&part_path).await
-            {
-                healthy_shards.push((global_idx, bytes.to_vec()));
+        let mut corrupt_shards = 0usize;
+        for (global_idx, maybe_bytes) in shard_resps {
+            if let Some(bytes) = maybe_bytes {
+                let valid = rec
+                    .shard_sha256s
+                    .get(global_idx)
+                    .is_none_or(|expected| sha256_hex(&bytes) == *expected);
+                if valid {
+                    healthy_shards.push((global_idx, bytes));
+                } else {
+                    corrupt_shards += 1;
+                }
             }
         }
         if healthy_shards.len() < self.topology.data_shards {
+            let unreachable = self.topology.total_drives.saturating_sub(responded);
+            if unreachable == 0 && corrupt_shards > 0 {
+                return Err(StoreError::UnrecoverableBitrot {
+                    healthy: healthy_shards.len(),
+                    required: self.topology.data_shards,
+                    corrupted: corrupt_shards,
+                });
+            }
             return Err(StoreError::ReadQuorumNotMet {
                 healthy: healthy_shards.len(),
                 required: self.topology.data_shards,
@@ -7732,106 +8165,182 @@ impl SimCluster {
         })
     }
 
-    /// Folded-prefix `ListObjectsV2` with `StartAfter`, `Delimiter`, `MaxKeys`, and tombstone scan accounting.
+    /// Folded-prefix `ListObjectsV2` with `StartAfter`, `Delimiter`, `MaxKeys`, and cursor pushdown.
     pub async fn list_objects_v2(
         &self,
         via_node: &str,
         req: &ListObjectsV2Req,
     ) -> Result<ListObjectsV2Resp, StoreError> {
-        let mut responded = 0usize;
-        let mut by_key: BTreeMap<String, Vec<XlMeta>> = BTreeMap::new();
-        let mut watermarks_by_key: BTreeMap<String, u64> = BTreeMap::new();
-        let mut scanned_entries = 0usize;
-        for (node_id, drive_idx, _) in self.drive_slots() {
-            let disk_req = ListBucketReq {
-                drive_idx,
-                bucket: req.bucket.clone(),
-            };
-            let req_bytes = serde_json::to_vec(&disk_req).expect("serialize ListBucketReq");
-            if let Ok(frame) = self
-                .network
-                .call(
-                    via_node,
-                    &node_id,
-                    RpcFrame::new(METHOD_DISK_LIST_BUCKET, req_bytes),
-                )
-                .await
-                && let Ok(resp) = serde_json::from_slice::<ListBucketResp>(&frame.payload)
-            {
-                responded += 1;
-                scanned_entries = scanned_entries
-                    .saturating_add(resp.metas.len())
-                    .saturating_add(resp.delete_watermarks.len());
-                for meta in resp.metas {
-                    by_key.entry(meta.key.clone()).or_default().push(meta);
-                }
-                for (key, wm_gen) in resp.delete_watermarks {
-                    let slot = watermarks_by_key.entry(key).or_insert(0);
-                    *slot = (*slot).max(wm_gen);
-                }
-            }
-        }
-        if responded < self.topology.read_quorum {
-            return Err(StoreError::ReadQuorumNotMet {
-                healthy: responded,
-                required: self.topology.read_quorum,
+        if req.max_keys == 0 {
+            return Ok(ListObjectsV2Resp {
+                contents: Vec::new(),
+                common_prefixes: Vec::new(),
+                is_truncated: false,
+                next_continuation_token: None,
+                key_count: 0,
+                scanned_entries: 0,
             });
         }
 
-        let unreachable = self.topology.total_drives.saturating_sub(responded);
+        let user_marker = req
+            .continuation_token
+            .as_deref()
+            .or(req.start_after.as_deref())
+            .map(ToOwned::to_owned);
+        let mut key_after: Option<String> = None;
+        let mut scanned_entries = 0usize;
         let mut live = Vec::new();
-        for (key, metas) in by_key {
-            let max_wm = watermarks_by_key.get(&key).copied().unwrap_or(0);
-            let mut gens: Vec<u64> = metas.iter().map(|meta| meta.generation).collect();
-            gens.sort_unstable();
-            gens.dedup();
-            let mut choice: Option<&XlMeta> = None;
-            let mut ambiguous = false;
-            let mut skipped_higher_votes = 0usize;
-            for generation in gens.into_iter().rev() {
-                if max_wm >= generation {
-                    choice = None;
-                    ambiguous = false;
-                    break;
-                }
-                let top: Vec<&XlMeta> = metas
-                    .iter()
-                    .filter(|meta| meta.generation == generation)
-                    .collect();
-                let votes = top.len();
-                let max_possible = votes + skipped_higher_votes + unreachable;
-                if max_possible < self.topology.write_quorum {
-                    skipped_higher_votes += votes;
-                    continue;
-                }
-                if top[0].is_delete_marker {
-                    if votes + skipped_higher_votes >= self.topology.write_quorum {
-                        choice = None;
-                        break;
-                    }
-                    ambiguous = true;
-                    break;
-                }
-                if votes + skipped_higher_votes >= self.topology.write_quorum {
-                    choice = Some(top[0]);
-                    break;
-                }
-                ambiguous = true;
-                break;
+        let mut distinct_items = BTreeSet::new();
+        let target_items = req.max_keys.saturating_add(1);
+
+        loop {
+            let need = target_items.saturating_sub(distinct_items.len()).max(1);
+            let slots = self.drive_slots();
+            let io_class = current_io_class();
+            let mut join_set = tokio::task::JoinSet::new();
+            for (ord, (node_id, drive_idx, _)) in slots.into_iter().enumerate() {
+                let net = self.network.clone();
+                let caller = via_node.to_string();
+                let disk_req = ListBucketReq {
+                    drive_idx,
+                    bucket: req.bucket.clone(),
+                    prefix: req.prefix.clone(),
+                    delimiter: req.delimiter.clone(),
+                    marker: user_marker.clone(),
+                    key_after: key_after.clone(),
+                    max_entries: if req.max_keys == usize::MAX {
+                        None
+                    } else {
+                        Some(need)
+                    },
+                };
+                let req_bytes = serde_json::to_vec(&disk_req).expect("serialize ListBucketReq");
+                join_set.spawn(with_io_class(io_class, async move {
+                    let res = net
+                        .call(
+                            &caller,
+                            &node_id,
+                            RpcFrame::new(METHOD_DISK_LIST_BUCKET, req_bytes),
+                        )
+                        .await;
+                    (ord, res)
+                }));
             }
-            if ambiguous {
+            let mut ordered = vec![None; self.topology.total_drives];
+            while let Some(Ok((ord, res))) = join_set.join_next().await {
+                ordered[ord] = Some(res);
+            }
+
+            let mut responded = 0usize;
+            let mut by_key: BTreeMap<String, Vec<XlMeta>> = BTreeMap::new();
+            let mut watermarks_by_key: BTreeMap<String, u64> = BTreeMap::new();
+            let mut min_truncated_last_key: Option<String> = None;
+            for res in ordered.into_iter().flatten() {
+                if let Ok(frame) = res
+                    && let Ok(resp) = serde_json::from_slice::<ListBucketResp>(&frame.payload)
+                {
+                    responded += 1;
+                    scanned_entries = scanned_entries
+                        .saturating_add(resp.metas.len())
+                        .saturating_add(resp.delete_watermarks.len());
+                    if resp.truncated
+                        && let Some(ref lk) = resp.last_key
+                    {
+                        min_truncated_last_key = Some(match min_truncated_last_key {
+                            Some(cur) => cur.min(lk.clone()),
+                            None => lk.clone(),
+                        });
+                    }
+                    for meta in resp.metas {
+                        by_key.entry(meta.key.clone()).or_default().push(meta);
+                    }
+                    for (key, wm_gen) in resp.delete_watermarks {
+                        let slot = watermarks_by_key.entry(key).or_insert(0);
+                        *slot = (*slot).max(wm_gen);
+                    }
+                }
+            }
+            if responded < self.topology.read_quorum {
                 return Err(StoreError::ReadQuorumNotMet {
                     healthy: responded,
                     required: self.topology.read_quorum,
                 });
             }
-            if let Some(meta) = choice {
-                live.push(ListedObject {
-                    key,
-                    generation: meta.generation,
-                    version_id: meta.version_id.clone(),
-                    payload_sha256: meta.payload_sha256.clone(),
-                });
+
+            let unreachable = self.topology.total_drives.saturating_sub(responded);
+            for (key, metas) in by_key {
+                if min_truncated_last_key
+                    .as_deref()
+                    .is_some_and(|frontier| key.as_str() > frontier)
+                {
+                    continue;
+                }
+                let max_wm = watermarks_by_key.get(&key).copied().unwrap_or(0);
+                let mut gens: Vec<u64> = metas.iter().map(|meta| meta.generation).collect();
+                gens.sort_unstable();
+                gens.dedup();
+                let mut choice: Option<&XlMeta> = None;
+                let mut ambiguous = false;
+                let mut skipped_higher_votes = 0usize;
+                for generation in gens.into_iter().rev() {
+                    if max_wm >= generation {
+                        choice = None;
+                        ambiguous = false;
+                        break;
+                    }
+                    let top: Vec<&XlMeta> = metas
+                        .iter()
+                        .filter(|meta| meta.generation == generation)
+                        .collect();
+                    let votes = top.len();
+                    let max_possible = votes + skipped_higher_votes + unreachable;
+                    if max_possible < self.topology.write_quorum {
+                        skipped_higher_votes += votes;
+                        continue;
+                    }
+                    if top[0].is_delete_marker {
+                        if votes + skipped_higher_votes >= self.topology.write_quorum {
+                            choice = None;
+                            break;
+                        }
+                        ambiguous = true;
+                        break;
+                    }
+                    if votes + skipped_higher_votes >= self.topology.write_quorum {
+                        choice = Some(top[0]);
+                        break;
+                    }
+                    ambiguous = true;
+                    break;
+                }
+                if ambiguous {
+                    return Err(StoreError::ReadQuorumNotMet {
+                        healthy: responded,
+                        required: self.topology.read_quorum,
+                    });
+                }
+                if let Some(meta) = choice {
+                    let item_key = folded_listing_prefix(&key, &req.prefix, &req.delimiter)
+                        .unwrap_or(&key)
+                        .to_string();
+                    distinct_items.insert(item_key);
+                    live.push(ListedObject {
+                        key,
+                        generation: meta.generation,
+                        version_id: meta.version_id.clone(),
+                        payload_sha256: meta.payload_sha256.clone(),
+                    });
+                }
+            }
+
+            if distinct_items.len() >= target_items {
+                break;
+            }
+            match min_truncated_last_key {
+                Some(frontier) => {
+                    key_after = Some(frontier);
+                }
+                None => break,
             }
         }
         Ok(fold_and_paginate_entries(&live, scanned_entries, req))
@@ -8233,6 +8742,36 @@ pub struct CompressionClusterMetrics {
     pub rollbacks_on_io_failure: u64,
 }
 
+/// RAII single-flight guard ensuring [`SimCompressionTracker::in_flight`] is reset
+/// to `false` on completion, error, or cancellation drop.
+#[derive(Debug)]
+pub struct CompressionFlushGuard {
+    in_flight: Arc<AtomicBool>,
+}
+
+impl Drop for CompressionFlushGuard {
+    fn drop(&mut self) {
+        self.in_flight.store(false, Ordering::Release);
+    }
+}
+
+struct DeltaRollbackGuard<'a> {
+    tracker_cell: &'a Arc<Mutex<SimCompressionTracker>>,
+    delta: CompressionTotalInfo,
+    armed: bool,
+}
+
+impl Drop for DeltaRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut tracker) = self.tracker_cell.lock()
+        {
+            tracker.pending_delta.add_assign(&self.delta);
+            tracker.dirty = true;
+        }
+    }
+}
+
 /// Per-node compression telemetry state modeling `CompressionTotalState` (`BUG-NEW-2`).
 #[derive(Clone, Debug)]
 pub struct SimCompressionTracker {
@@ -8264,9 +8803,21 @@ impl SimCompressionTracker {
         }
     }
 
+    /// Acquire an RAII single-flight guard if no flush is currently active on this node.
+    pub fn try_acquire_in_flight(&self) -> Option<CompressionFlushGuard> {
+        self.in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| CompressionFlushGuard {
+                in_flight: Arc::clone(&self.in_flight),
+            })
+    }
+
     /// Record a compression operation in node-local memory.
     ///
     /// Returns `true` if the debounce guard triggers a background persist flush.
+    /// Note: callers dispatching an async flush should acquire [`Self::try_acquire_in_flight`]
+    /// so `in_flight` is always cleared via [`CompressionFlushGuard::drop`].
     pub fn record_compression(
         &mut self,
         original_bytes: u64,
@@ -8308,12 +8859,7 @@ impl SimCompressionTracker {
         if !should_flush {
             return false;
         }
-        if mode == CompressionPersistMode::FixedDeltaCas
-            && self
-                .in_flight
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-        {
+        if mode == CompressionPersistMode::FixedDeltaCas && self.in_flight.load(Ordering::Acquire) {
             return false;
         }
         self.ops_since_persist = 0;
@@ -8329,7 +8875,7 @@ pub struct SimCompressionCluster {
     pub mode: CompressionPersistMode,
     pub batch_size: u64,
     pub min_interval_ms: u64,
-    pub nodes: BTreeMap<String, SimCompressionTracker>,
+    pub nodes: BTreeMap<String, Arc<Mutex<SimCompressionTracker>>>,
     pub backend_total: Arc<Mutex<CompressionTotalInfo>>,
     pub metrics: Arc<Mutex<CompressionClusterMetrics>>,
     backend_lock: Arc<tokio::sync::Mutex<()>>,
@@ -8344,7 +8890,11 @@ impl SimCompressionCluster {
             .map(|id| {
                 (
                     id.clone(),
-                    SimCompressionTracker::new(id.clone(), initial, 0),
+                    Arc::new(Mutex::new(SimCompressionTracker::new(
+                        id.clone(),
+                        initial,
+                        0,
+                    ))),
                 )
             })
             .collect();
@@ -8364,150 +8914,269 @@ impl SimCompressionCluster {
         self.inject_io_failure.store(fail, Ordering::Release);
     }
 
+    pub fn node_snapshot(&self, node_id: &str) -> SimCompressionTracker {
+        self.nodes
+            .get(node_id)
+            .expect("unknown compression node")
+            .lock()
+            .expect("compression tracker poisoned")
+            .clone()
+    }
+
+    pub fn is_node_dirty(&self, node_id: &str) -> bool {
+        self.node_snapshot(node_id).dirty
+    }
+
+    pub fn is_node_in_flight(&self, node_id: &str) -> bool {
+        self.nodes
+            .get(node_id)
+            .expect("unknown compression node")
+            .lock()
+            .expect("compression tracker poisoned")
+            .in_flight
+            .load(Ordering::Acquire)
+    }
+
     pub fn record_on_node(
-        &mut self,
+        &self,
         node_id: &str,
         original_bytes: u64,
         compressed_bytes: u64,
         now_ms: u64,
     ) -> bool {
-        let batch_size = self.batch_size;
-        let min_interval_ms = self.min_interval_ms;
-        let mode = self.mode;
-        let tracker = self
-            .nodes
-            .get_mut(node_id)
-            .expect("unknown compression node");
-        tracker.record_compression(
+        let tracker_cell = self.nodes.get(node_id).expect("unknown compression node");
+        let mut tracker = tracker_cell.lock().expect("compression tracker poisoned");
+        let was_in_flight = self.mode == CompressionPersistMode::FixedDeltaCas
+            && tracker.in_flight.load(Ordering::Acquire);
+        let elapsed = now_ms.saturating_sub(tracker.last_persist_ms);
+        let would_debounce_fire = self.mode == CompressionPersistMode::FixedDeltaCas
+            && tracker.inited
+            && tracker.ops_since_persist.saturating_add(1) >= self.batch_size
+            && elapsed >= self.min_interval_ms;
+        let should_flush = tracker.record_compression(
             original_bytes,
             compressed_bytes,
             now_ms,
-            batch_size,
-            min_interval_ms,
-            mode,
-        )
-    }
-
-    /// Execute `store_compression_total_in_backend` for a single node during shutdown.
-    pub async fn shutdown_flush_node(
-        &mut self,
-        node_id: &str,
-        concurrent_shutdown_peers: usize,
-    ) -> Result<(), StoreError> {
-        let tracker = self
-            .nodes
-            .get_mut(node_id)
-            .expect("unknown compression node");
-        if !tracker.inited {
-            return Ok(());
-        }
-
-        if self.mode == CompressionPersistMode::FixedDeltaCas
-            && (!tracker.dirty || tracker.pending_delta.is_zero())
-        {
+            self.batch_size,
+            self.min_interval_ms,
+            self.mode,
+        );
+        if !should_flush && was_in_flight && would_debounce_fire {
             self.metrics
                 .lock()
                 .expect("metrics poisoned")
-                .skipped_clean_shutdowns += 1;
-            return Ok(());
+                .skipped_single_flight += 1;
         }
+        should_flush
+    }
 
-        // Extract delta atomically before awaiting backend lock / I/O.
-        let delta = tracker.pending_delta;
-        let legacy_snapshot = {
+    /// Execute a background single-flight flush for `node_id` (`FixedDeltaCas` / `LegacyBuggyOverwrite`).
+    ///
+    /// In `FixedDeltaCas`, acquires [`CompressionFlushGuard`] so `in_flight` resets to `false` on
+    /// completion, error, or cancellation drop, and rolls back `pending_delta` if I/O fails or cancels.
+    pub async fn flush_node_background(&self, node_id: &str) -> Result<(), StoreError> {
+        let tracker_cell = self.nodes.get(node_id).expect("unknown compression node");
+        let in_flight_guard = {
+            let tracker = tracker_cell.lock().expect("compression tracker poisoned");
+            if !tracker.inited {
+                return Ok(());
+            }
+            if self.mode == CompressionPersistMode::FixedDeltaCas {
+                match tracker.try_acquire_in_flight() {
+                    Some(g) => Some(g),
+                    None => {
+                        self.metrics
+                            .lock()
+                            .expect("metrics poisoned")
+                            .skipped_single_flight += 1;
+                        return Ok(());
+                    }
+                }
+            } else {
+                None
+            }
+        };
+        let res = self.persist_node_inner(tracker_cell, false).await;
+        drop(in_flight_guard);
+        res
+    }
+
+    /// Execute `store_compression_total_in_backend` for a single node during shutdown.
+    pub async fn shutdown_flush_node(&self, node_id: &str) -> Result<(), StoreError> {
+        let tracker_cell = self.nodes.get(node_id).expect("unknown compression node");
+        if self.mode == CompressionPersistMode::FixedDeltaCas {
+            loop {
+                let (inited, is_clean, guard_opt) = {
+                    let tracker = tracker_cell.lock().expect("compression tracker poisoned");
+                    if !tracker.inited {
+                        return Ok(());
+                    }
+                    let is_clean = !tracker.dirty || tracker.pending_delta.is_zero();
+                    let guard_opt = if is_clean {
+                        None
+                    } else {
+                        tracker.try_acquire_in_flight()
+                    };
+                    (tracker.inited, is_clean, guard_opt)
+                };
+                if !inited {
+                    return Ok(());
+                }
+                if is_clean {
+                    self.metrics
+                        .lock()
+                        .expect("metrics poisoned")
+                        .skipped_clean_shutdowns += 1;
+                    return Ok(());
+                }
+                if let Some(in_flight_guard) = guard_opt {
+                    let res = self.persist_node_inner(tracker_cell, true).await;
+                    drop(in_flight_guard);
+                    return res;
+                }
+                tokio::task::yield_now().await;
+            }
+        } else {
+            self.persist_node_inner(tracker_cell, true).await
+        }
+    }
+
+    async fn persist_node_inner(
+        &self,
+        tracker_cell: &Arc<Mutex<SimCompressionTracker>>,
+        is_shutdown: bool,
+    ) -> Result<(), StoreError> {
+        const LEGACY_LOCK_WAIT_YIELDS: usize = 5;
+        const LEGACY_LOCK_HOLD_YIELDS: usize = 3;
+
+        let (delta, legacy_snapshot) = {
+            let mut tracker = tracker_cell.lock().expect("compression tracker poisoned");
+            if !tracker.inited {
+                return Ok(());
+            }
+            let delta = tracker.pending_delta;
             let mut snap = tracker.persisted_view;
             snap.add_assign(&delta);
-            snap
+            if self.mode == CompressionPersistMode::FixedDeltaCas {
+                if !tracker.dirty || delta.is_zero() {
+                    if is_shutdown {
+                        self.metrics
+                            .lock()
+                            .expect("metrics poisoned")
+                            .skipped_clean_shutdowns += 1;
+                    }
+                    return Ok(());
+                }
+                tracker.pending_delta = CompressionTotalInfo::default();
+                tracker.dirty = false;
+                tracker.ops_since_persist = 0;
+            }
+            (delta, snap)
         };
-        if self.mode == CompressionPersistMode::FixedDeltaCas {
-            tracker.pending_delta = CompressionTotalInfo::default();
-            tracker.dirty = false;
-            tracker.ops_since_persist = 0;
-        }
+
+        let mut rollback_guard = if self.mode == CompressionPersistMode::FixedDeltaCas {
+            Some(DeltaRollbackGuard {
+                tracker_cell,
+                delta,
+                armed: true,
+            })
+        } else {
+            None
+        };
 
         self.metrics
             .lock()
             .expect("metrics poisoned")
             .lock_acquire_attempts += 1;
 
-        // In LegacyBuggyOverwrite, simultaneous cluster shutdown causes lock quorum loss / 8s timeouts.
-        if self.mode == CompressionPersistMode::LegacyBuggyOverwrite
-            && concurrent_shutdown_peers > 1
-        {
-            self.metrics
-                .lock()
-                .expect("metrics poisoned")
-                .lock_timeouts_or_quorum_errors += 1;
-            return Err(StoreError::LockUnavailable(
-                "Namespace lock quorum unavailable for .rustfs.sys/buckets/.compression.json@latest"
-                    .to_string(),
-            ));
-        }
-
-        if self.inject_io_failure.load(Ordering::Acquire) {
-            if self.mode == CompressionPersistMode::FixedDeltaCas {
-                let tracker = self
-                    .nodes
-                    .get_mut(node_id)
-                    .expect("unknown compression node");
-                tracker.pending_delta.add_assign(&delta);
-                tracker.dirty = true;
-                self.metrics
-                    .lock()
-                    .expect("metrics poisoned")
-                    .rollbacks_on_io_failure += 1;
-            }
-            return Err(StoreError::Internal(
-                "injected backend write failure on .compression.json".to_string(),
-            ));
-        }
-
-        let _guard = self.backend_lock.lock().await;
-        let mut backend = self.backend_total.lock().expect("backend_total poisoned");
-        let mut m = self.metrics.lock().expect("metrics poisoned");
         match self.mode {
             CompressionPersistMode::LegacyBuggyOverwrite => {
+                // Model real distributed lock contention across concurrent shutdown peers:
+                // contenders spin/yield up to `LEGACY_LOCK_WAIT_YIELDS` while an active holder
+                // performs slow RMW I/O (`LEGACY_LOCK_HOLD_YIELDS`).
+                let mut acquired = None;
+                for attempt in 0..=LEGACY_LOCK_WAIT_YIELDS {
+                    if let Ok(guard) = self.backend_lock.try_lock() {
+                        acquired = Some(guard);
+                        break;
+                    }
+                    if attempt < LEGACY_LOCK_WAIT_YIELDS {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                let Some(_guard) = acquired else {
+                    self.metrics
+                        .lock()
+                        .expect("metrics poisoned")
+                        .lock_timeouts_or_quorum_errors += 1;
+                    return Err(StoreError::LockUnavailable(
+                        "Namespace lock timeout acquiring .rustfs.sys/buckets/.compression.json@latest"
+                            .to_string(),
+                    ));
+                };
+                for _ in 0..LEGACY_LOCK_HOLD_YIELDS {
+                    tokio::task::yield_now().await;
+                }
+                if self.inject_io_failure.load(Ordering::Acquire) {
+                    return Err(StoreError::Internal(
+                        "injected backend write failure on .compression.json".to_string(),
+                    ));
+                }
+                let mut backend = self.backend_total.lock().expect("backend_total poisoned");
+                let mut m = self.metrics.lock().expect("metrics poisoned");
+                m.backend_reads += 1;
                 m.backend_writes += 1;
                 *backend = legacy_snapshot;
-                let tracker = self
-                    .nodes
-                    .get_mut(node_id)
-                    .expect("unknown compression node");
+                let mut tracker = tracker_cell.lock().expect("compression tracker poisoned");
                 tracker.persisted_view = legacy_snapshot;
                 tracker.pending_delta = CompressionTotalInfo::default();
                 tracker.dirty = false;
+                Ok(())
             }
             CompressionPersistMode::FixedDeltaCas => {
+                let _guard = self.backend_lock.lock().await;
+                tokio::task::yield_now().await;
+                if self.inject_io_failure.load(Ordering::Acquire) {
+                    self.metrics
+                        .lock()
+                        .expect("metrics poisoned")
+                        .rollbacks_on_io_failure += 1;
+                    return Err(StoreError::Internal(
+                        "injected backend write failure on .compression.json".to_string(),
+                    ));
+                }
+                let mut backend = self.backend_total.lock().expect("backend_total poisoned");
+                let mut m = self.metrics.lock().expect("metrics poisoned");
                 m.backend_reads += 1;
                 m.backend_writes += 1;
                 backend.add_assign(&delta);
                 let new_total = *backend;
-                let tracker = self
-                    .nodes
-                    .get_mut(node_id)
-                    .expect("unknown compression node");
+                let mut tracker = tracker_cell.lock().expect("compression tracker poisoned");
                 tracker.persisted_view = new_total;
+                if let Some(ref mut g) = rollback_guard {
+                    g.armed = false;
+                }
+                Ok(())
             }
         }
-        Ok(())
     }
 
-    /// Simultaneously flush all nodes in the cluster during graceful shutdown.
-    pub async fn shutdown_all_simultaneous(&mut self) -> Vec<(String, Result<(), StoreError>)> {
+    /// Simultaneously flush all nodes in the cluster during graceful shutdown via concurrent tasks.
+    pub async fn shutdown_all_simultaneous(&self) -> Vec<(String, Result<(), StoreError>)> {
         let node_ids: Vec<String> = self.nodes.keys().cloned().collect();
-        let active_contenders = if self.mode == CompressionPersistMode::LegacyBuggyOverwrite {
-            node_ids.len()
-        } else {
-            self.nodes
-                .values()
-                .filter(|t| t.inited && t.dirty && !t.pending_delta.is_zero())
-                .count()
-        };
-        let mut results = Vec::with_capacity(node_ids.len());
+        let mut join_set = tokio::task::JoinSet::new();
         for id in node_ids {
-            let res = self.shutdown_flush_node(&id, active_contenders).await;
-            results.push((id, res));
+            let cluster = self.clone();
+            join_set.spawn(async move {
+                let res = cluster.shutdown_flush_node(&id).await;
+                (id, res)
+            });
         }
+        let mut results = Vec::with_capacity(self.nodes.len());
+        while let Some(Ok(item)) = join_set.join_next().await {
+            results.push(item);
+        }
+        results.sort_by(|a, b| a.0.cmp(&b.0));
         results
     }
 
@@ -12121,6 +12790,7 @@ mod tests {
                 shard_bytes: b"stale-shard".to_vec(),
                 force_overwrite_orphan: force,
                 version_history: Vec::new(),
+                historical_shards: Vec::new(),
             };
             let hw_err = cluster
                 .network

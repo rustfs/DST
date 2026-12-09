@@ -158,7 +158,7 @@ async fn ephyra_jsonl_corpus_replay() {
             "compression_shutdown_cas" => {
                 let n = case.shrunk["nodes"].as_u64().unwrap() as usize;
                 let node_ids: Vec<String> = (1..=n).map(|i| format!("n{i:03}")).collect();
-                let mut fixed =
+                let fixed =
                     SimCompressionCluster::new(&node_ids, CompressionPersistMode::FixedDeltaCas);
                 let dirty_nodes: Vec<usize> = case.shrunk["dirty_nodes"]
                     .as_array()
@@ -295,20 +295,30 @@ fn shrinker_ddmin_and_param_bisection_minimality_self_test() {
 async fn ephyra_stateful_s3_model_exploration_multi_seed() {
     let cfg = EphyraConfig::from_env();
     let seeds = [cfg.seed, cfg.seed ^ 0x9e37_79b9_7f4a_7c15, 2026_0042];
-    let topo = TopologyKind::ThreeByTwo.spec();
 
-    for seed in seeds {
-        let generator = StatefulOpGenerator::new(seed, topo.nodes);
-        let ops = generator.generate_sequence(22);
-        assert!(StatefulOpGenerator::is_valid_sequence(&ops));
-        let executed = StatefulS3ExplorerOracle::run_and_verify(topo, seed, &ops)
-            .await
-            .unwrap_or_else(|e| panic!("stateful S3 exploration failed for seed {seed}: {e}"));
-        assert_eq!(executed, ops.len());
+    // Also verify FourByFour (exercises CrashNode/RestartNode/HealObject + versioned oracle).
+    for topo in [
+        TopologyKind::ThreeByTwo.spec(),
+        TopologyKind::FourByFour.spec(),
+    ] {
+        for seed in seeds {
+            let generator = StatefulOpGenerator::new(seed, topo.nodes);
+            let ops = generator.generate_sequence(22);
+            assert!(StatefulOpGenerator::is_valid_sequence(&ops));
+            let executed = StatefulS3ExplorerOracle::run_and_verify(topo, seed, &ops)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "stateful S3 exploration failed on {} for seed {seed}: {e}",
+                        topo.name
+                    )
+                });
+            assert_eq!(executed, ops.len());
 
-        // Determinism check: identical seed produces bit-identical op sequence.
-        let ops2 = StatefulOpGenerator::new(seed, topo.nodes).generate_sequence(22);
-        assert_eq!(ops, ops2);
+            // Determinism check: identical seed produces bit-identical op sequence.
+            let ops2 = StatefulOpGenerator::new(seed, topo.nodes).generate_sequence(22);
+            assert_eq!(ops, ops2);
+        }
     }
 }
 
@@ -320,6 +330,11 @@ async fn ephyra_target_amplification_explorer_bounded() {
     assert!(
         report.bounded_invariant_ok,
         "unbounded amplification detected: {report:?}"
+    );
+    assert!(
+        report.max_objects_tested > 28,
+        "expected uncapped object count > 28 in amplification exploration, got {}",
+        report.max_objects_tested
     );
     assert!(report.worst_list_amplification > 0.0);
     assert!(report.worst_churn_ops_per_mutation > 0.0);
@@ -390,33 +405,97 @@ async fn batch_lock_coalescing_fixes_self_deadlock_and_preserves_cross_owner_con
 async fn compression_tracker_eliminates_shutdown_lock_storm_and_lost_updates() {
     let nodes: Vec<String> = (1..=16).map(|i| format!("n{i:02}")).collect();
 
-    // 1. Legacy mode: 16 clean nodes trigger 16 lock attempts and 16 lock quorum errors.
-    let mut legacy =
-        SimCompressionCluster::new(&nodes, CompressionPersistMode::LegacyBuggyOverwrite);
+    // 1. Legacy mode:
+    //    - Single-node shutdown succeeds without artificial LockUnavailable.
+    let single_legacy = SimCompressionCluster::new(
+        &["n01".to_string()],
+        CompressionPersistMode::LegacyBuggyOverwrite,
+    );
+    let single_res = single_legacy.shutdown_all_simultaneous().await;
+    assert_eq!(single_res.len(), 1);
+    assert!(single_res[0].1.is_ok());
+
+    //    - 16-node concurrent shutdown triggers real lock contention timeouts.
+    let legacy = SimCompressionCluster::new(&nodes, CompressionPersistMode::LegacyBuggyOverwrite);
     let legacy_res = legacy.shutdown_all_simultaneous().await;
-    assert_eq!(legacy_res.iter().filter(|(_, r)| r.is_err()).count(), 16);
-    assert_eq!(legacy.metrics().lock_timeouts_or_quorum_errors, 16);
+    assert_eq!(legacy.metrics().lock_acquire_attempts, 16);
+    let legacy_timeouts = legacy_res
+        .iter()
+        .filter(|(_, r)| matches!(r, Err(StoreError::LockUnavailable(_))))
+        .count();
+    assert!(
+        legacy_timeouts >= 10 && legacy.metrics().backend_writes >= 1,
+        "expected genuine concurrent contention (both winners and LockUnavailable timeouts), got timeouts={legacy_timeouts}, metrics={:?}",
+        legacy.metrics()
+    );
+    assert_eq!(
+        legacy.metrics().lock_timeouts_or_quorum_errors,
+        legacy_timeouts as u64
+    );
+
+    //    - Multi-node dirty LegacyBuggyOverwrite causes genuine RMW lost updates.
+    let two_nodes = vec!["n01".to_string(), "n02".to_string()];
+    let legacy_rmw =
+        SimCompressionCluster::new(&two_nodes, CompressionPersistMode::LegacyBuggyOverwrite);
+    legacy_rmw.record_on_node("n01", 1000, 400, 1_000);
+    legacy_rmw.record_on_node("n02", 2000, 800, 1_000);
+    let rmw_res = legacy_rmw.shutdown_all_simultaneous().await;
+    assert!(rmw_res.iter().all(|(_, r)| r.is_ok()));
+    assert_eq!(
+        legacy_rmw.backend_total().compression_operations_total,
+        1,
+        "legacy snapshot overwrite should lose one concurrent node's update"
+    );
 
     // 2. Fixed mode: 16 clean nodes perform ZERO lock acquisitions and ZERO I/O.
-    let mut fixed = SimCompressionCluster::new(&nodes, CompressionPersistMode::FixedDeltaCas);
+    let fixed = SimCompressionCluster::new(&nodes, CompressionPersistMode::FixedDeltaCas);
     let clean_res = fixed.shutdown_all_simultaneous().await;
     assert!(clean_res.iter().all(|(_, r)| r.is_ok()));
     assert_eq!(fixed.metrics().lock_acquire_attempts, 0);
     assert_eq!(fixed.metrics().backend_writes, 0);
     assert_eq!(fixed.metrics().skipped_clean_shutdowns, 16);
 
-    // 3. Fixed debounce (`&&` + single-flight) under burst traffic < 30s interval.
+    // 3. Fixed debounce (`&&` + RAII single-flight `in_flight` guard) under burst & concurrent flush.
     for i in 0..250 {
         let flushed = fixed.record_on_node("n01", 100, 40, i * 10);
         assert!(!flushed, "must not flush before 30_000ms min_interval");
     }
-    // After min_interval elapses, only ONE in-flight flush fires while `in_flight` is held.
     assert!(fixed.record_on_node("n01", 100, 40, 35_000));
     assert!(!fixed.record_on_node("n01", 100, 40, 35_001));
 
-    // 4. Multi-node dirty shutdown CAS merges exact totals and rolls back on I/O error.
-    let mut dirty_cluster =
-        SimCompressionCluster::new(&nodes, CompressionPersistMode::FixedDeltaCas);
+    // Poll `flush_node_background` into Pending so `in_flight` is actively held,
+    // verify duplicate flush is suppressed AND dropping/cancelling resets `in_flight` to `false`.
+    {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
+        let mut bg_fut = pin!(fixed.flush_node_background("n01"));
+        let mut cx = Context::from_waker(Waker::noop());
+        let p = bg_fut.as_mut().poll(&mut cx);
+        assert!(matches!(p, Poll::Pending));
+        assert!(
+            fixed.is_node_in_flight("n01"),
+            "in_flight must be true while background flush is suspended"
+        );
+        // Second concurrent flush while in_flight is held must skip via single-flight.
+        fixed.flush_node_background("n01").await.unwrap();
+        assert_eq!(fixed.metrics().skipped_single_flight, 1);
+    }
+    assert!(
+        !fixed.is_node_in_flight("n01"),
+        "dropping flush future must reset in_flight to false via RAII Drop guard"
+    );
+    assert!(
+        fixed.is_node_dirty("n01"),
+        "cancelling flush future must roll back pending delta"
+    );
+    fixed.flush_node_background("n01").await.unwrap();
+    assert!(!fixed.is_node_in_flight("n01"));
+    assert!(!fixed.is_node_dirty("n01"));
+
+    // 4. Multi-node dirty shutdown CAS merges exact totals, rolls back & resets `in_flight` on I/O error.
+    let dirty_cluster = SimCompressionCluster::new(&nodes, CompressionPersistMode::FixedDeltaCas);
     for (idx, nid) in nodes.iter().enumerate() {
         dirty_cluster.record_on_node(nid, (idx as u64 + 1) * 1000, (idx as u64 + 1) * 400, 5_000);
     }
@@ -424,11 +503,22 @@ async fn compression_tracker_eliminates_shutdown_lock_storm_and_lost_updates() {
     let fail_res = dirty_cluster.shutdown_all_simultaneous().await;
     assert!(fail_res.iter().all(|(_, r)| r.is_err()));
     assert_eq!(dirty_cluster.metrics().rollbacks_on_io_failure, 16);
-    assert!(dirty_cluster.nodes["n01"].dirty);
+    assert!(dirty_cluster.is_node_dirty("n01"));
+    assert!(
+        nodes
+            .iter()
+            .all(|nid| !dirty_cluster.is_node_in_flight(nid)),
+        "in_flight must reset to false even after I/O failure"
+    );
 
     dirty_cluster.set_inject_io_failure(false);
     let ok_res = dirty_cluster.shutdown_all_simultaneous().await;
     assert!(ok_res.iter().all(|(_, r)| r.is_ok()));
+    assert!(
+        nodes
+            .iter()
+            .all(|nid| !dirty_cluster.is_node_in_flight(nid))
+    );
     let expected_orig: u64 = (1..=16).map(|i| i * 1000).sum();
     let expected_comp: u64 = (1..=16).map(|i| i * 400).sum();
     assert_eq!(
@@ -708,7 +798,7 @@ async fn sim_128node_multipool_32x2_32x2_64x2_expand_and_shutdown() {
     let pool0_hashes_before = scale.pool_durable_hashes(0);
 
     // Stage 2: Hot-expand +32x2 -> 64 nodes / 128 drives / 8 erasure sets.
-    let p1 = scale.add_pool(32, 2);
+    let p1 = scale.add_pool(32, 2).unwrap();
     assert_eq!(p1, 1);
     assert_eq!(scale.total_nodes(), 64);
     assert_eq!(scale.total_drives(), 128);
@@ -716,7 +806,7 @@ async fn sim_128node_multipool_32x2_32x2_64x2_expand_and_shutdown() {
     assert_eq!(scale.pool_durable_hashes(0), pool0_hashes_before);
 
     // Stage 3: Hot-expand +64x2 -> 128 nodes / 256 drives / 16 erasure sets.
-    let p2 = scale.add_pool(64, 2);
+    let p2 = scale.add_pool(64, 2).unwrap();
     assert_eq!(p2, 2);
     assert_eq!(scale.total_nodes(), 128);
     assert_eq!(scale.total_drives(), 256);
@@ -949,7 +1039,7 @@ async fn sim_256node_multipool_64x2_64x2_128x2_expand_and_shutdown() {
     let pool0_hashes_before = scale.pool_durable_hashes(0);
 
     // Stage 2: Hot-expand +64x2 -> 128 nodes / 256 drives / 16 erasure sets.
-    let p1 = scale.add_pool(64, 2);
+    let p1 = scale.add_pool(64, 2).unwrap();
     assert_eq!(p1, 1);
     assert_eq!(scale.total_nodes(), 128);
     assert_eq!(scale.total_drives(), 256);
@@ -957,7 +1047,7 @@ async fn sim_256node_multipool_64x2_64x2_128x2_expand_and_shutdown() {
     assert_eq!(scale.pool_durable_hashes(0), pool0_hashes_before);
 
     // Stage 3: Hot-expand +128x2 -> 256 nodes / 512 drives / 32 erasure sets ([8, 8, 16]).
-    let p2 = scale.add_pool(128, 2);
+    let p2 = scale.add_pool(128, 2).unwrap();
     assert_eq!(p2, 2);
     assert_eq!(scale.total_nodes(), 256);
     assert_eq!(scale.total_drives(), 512);
@@ -1214,4 +1304,349 @@ async fn sim_256node_1024drive_256x4_list_fanout_and_batch_lock() {
         h.await.expect("256-way batch lock task");
     }
     assert_eq!(mgr.current_lock_counts(), (0, 0));
+}
+
+#[test]
+fn shrinker_enforces_step_budget_and_cycle_guard() {
+    // 1. Cycle guard: cyclic candidate generator (0 <-> 1) must terminate without hanging.
+    let cyclic_candidates = |op: &S3SimOp| -> Vec<S3SimOp> {
+        match op {
+            S3SimOp::PutObject {
+                key,
+                payload_len,
+                payload_seed,
+            } => vec![S3SimOp::PutObject {
+                key: key.clone(),
+                payload_len: if *payload_len == 0 { 1 } else { 0 },
+                payload_seed: *payload_seed,
+            }],
+            _ => Vec::new(),
+        }
+    };
+    let trace = vec![S3SimOp::PutObject {
+        key: "cyclic".into(),
+        payload_len: 1,
+        payload_seed: 7,
+    }];
+    let cycle_report = Shrinker::shrink_with_budget(
+        &trace,
+        64,
+        |_| true,
+        |seq| matches!(seq, [S3SimOp::PutObject { key, .. }] if key == "cyclic"),
+        cyclic_candidates,
+    );
+    assert!(!cycle_report.budget_exhausted);
+    assert_eq!(cycle_report.param_bisection_steps, 1);
+
+    // 2. Step budget exhaustion: small budget halts cleanly and marks `budget_exhausted`.
+    let large_trace: Vec<S3SimOp> = (0..16)
+        .map(|i| S3SimOp::PutObject {
+            key: format!("k-{i}"),
+            payload_len: 64,
+            payload_seed: i as u64,
+        })
+        .collect();
+    let budgeted = Shrinker::shrink_with_budget(
+        &large_trace,
+        3,
+        |_| true,
+        |_| true,
+        S3SimOp::param_shrink_candidates,
+    );
+    assert!(budgeted.budget_exhausted);
+    assert!(budgeted.ddmin_steps + budgeted.param_bisection_steps <= 3);
+}
+
+#[tokio::test]
+async fn shrinker_async_minimizes_stateful_oracle_failure() {
+    let topo = TopologyKind::ThreeByTwo.spec();
+    let trace = vec![
+        S3SimOp::PutObject {
+            key: "noise-1".into(),
+            payload_len: 128,
+            payload_seed: 1,
+        },
+        S3SimOp::ListObjectsV2 {
+            prefix: String::new(),
+            delimiter: "/".into(),
+            start_after: None,
+            max_keys: 4,
+        },
+        S3SimOp::CreateMultipart {
+            upload_ref: 7,
+            key: "mpu-fail".into(),
+            use_ssec: false,
+            checksum: ChecksumAlgorithm::Sha256,
+        },
+        S3SimOp::GetObject {
+            key: "noise-1".into(),
+        },
+        S3SimOp::UploadPart {
+            upload_ref: 7,
+            part_number: 1,
+            payload_len: 256,
+            payload_seed: 9,
+            provide_ssec_key: false,
+            provide_checksum: false,
+        },
+        S3SimOp::PutObject {
+            key: "noise-2".into(),
+            payload_len: 64,
+            payload_seed: 2,
+        },
+        S3SimOp::HealObject {
+            key: "noise-1".into(),
+        },
+    ];
+    let report = Shrinker::shrink_async_with_params(
+        &trace,
+        StatefulOpGenerator::is_valid_sequence,
+        |seq| {
+            let owned = seq.to_vec();
+            async move {
+                StatefulS3ExplorerOracle::run_and_verify(topo, 991, &owned)
+                    .await
+                    .is_err()
+            }
+        },
+        S3SimOp::param_shrink_candidates,
+    )
+    .await;
+
+    assert_eq!(report.original_len, 7);
+    assert_eq!(report.shrunk_len, 2);
+    assert!(!report.budget_exhausted);
+    assert_eq!(
+        report.minimized,
+        vec![
+            S3SimOp::CreateMultipart {
+                upload_ref: 7,
+                key: "mpu-fail".into(),
+                use_ssec: false,
+                checksum: ChecksumAlgorithm::Sha256,
+            },
+            S3SimOp::UploadPart {
+                upload_ref: 7,
+                part_number: 1,
+                payload_len: 1,
+                payload_seed: 9,
+                provide_ssec_key: false,
+                provide_checksum: false,
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn scale_cluster_add_pool_rejects_zero_drives_and_fanout_pushes_cursors() {
+    let mut scale = MultiSetScaleCluster::new_32x2(777);
+    assert!(matches!(
+        scale.add_pool(32, 0),
+        Err(StoreError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        scale.add_pool(0, 2),
+        Err(StoreError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        scale.add_pool(16, 3),
+        Err(StoreError::InvalidRequest(_))
+    ));
+
+    // Populate 60 keys and paginate with max_keys=5, verifying cursor pushdown keeps
+    // scanned entries per page bounded rather than O(N^2) scanning all 60 keys every page.
+    let bucket = "cursor-pushdown";
+    for i in 0..60usize {
+        scale
+            .put_object(bucket, &format!("k/{i:03}"), b"v", Some(0))
+            .await
+            .unwrap();
+    }
+    let mut cursor = None;
+    let mut collected = Vec::new();
+    let mut total_scanned = 0usize;
+    loop {
+        let page = scale
+            .list_objects_v2_fanout(&ListObjectsV2Req {
+                bucket: bucket.to_string(),
+                prefix: "k/".to_string(),
+                delimiter: String::new(),
+                start_after: None,
+                continuation_token: cursor.clone(),
+                max_keys: 5,
+            })
+            .await
+            .unwrap();
+        total_scanned += page.scanned_entries;
+        for obj in page.contents {
+            collected.push(obj.key);
+        }
+        if !page.is_truncated {
+            break;
+        }
+        cursor = page.next_continuation_token;
+    }
+    assert_eq!(collected.len(), 60);
+    // Without cursor pushdown: 12 pages * 60 keys * 16 drives = 11,520 scans.
+    // With per-set cursor + max_keys pushdown: each of 4 sets scans <= 6 items per page.
+    assert!(
+        total_scanned < 5_000,
+        "expected per-set cursor pushdown to avoid O(N^2) full-bucket scans, got {total_scanned}"
+    );
+}
+
+#[tokio::test]
+async fn ecstore_versioned_heal_network_routing_and_versions_json_error_propagation() {
+    use rustfs_dst_runtime::disk::DiskIo;
+
+    let cluster = SimCluster::new(TopologyKind::FourByFour.spec(), 202_648);
+    cluster.enable_bucket_versioning("vbkt");
+    let v1 = cluster
+        .put_object(
+            "n1",
+            "vbkt",
+            "obj",
+            b"hist-v1-payload",
+            PutConditions::default(),
+        )
+        .await
+        .unwrap();
+    let v2 = cluster
+        .put_object(
+            "n1",
+            "vbkt",
+            "obj",
+            b"curr-v2-payload",
+            PutConditions::default(),
+        )
+        .await
+        .unwrap();
+
+    // 1. Corrupt `versions.json` on n4:0 -> handle_heal_write & handle_commit must propagate
+    //    parse error instead of silently overwriting prior version history!
+    let corrupt_bytes = bytes::Bytes::from_static(b"{not-valid-json");
+    cluster.nodes["n4"].disks[0]
+        .write_file("vbkt/obj/versions.json", corrupt_bytes.clone())
+        .await
+        .unwrap();
+    cluster.nodes["n4"].disks[0]
+        .fsync_file("vbkt/obj/versions.json")
+        .await
+        .unwrap();
+    // Wipe n4:0 current xl.meta so heal_object attempts handle_heal_write on n4:0;
+    // handle_heal_write must error rather than clobbering the corrupt versions.json!
+    cluster.nodes["n4"].disks[0]
+        .remove_file("vbkt/obj/xl.meta")
+        .await
+        .unwrap();
+    let _ = cluster.heal_object("n1", "vbkt", "obj").await.unwrap();
+    assert_eq!(
+        cluster.nodes["n4"].disks[0]
+            .read_file("vbkt/obj/versions.json")
+            .await
+            .unwrap(),
+        corrupt_bytes,
+        "handle_heal_write must not swallow parse errors and overwrite versions.json"
+    );
+
+    // Similarly, commit on a quorum with corrupt versions.json must fail rather than overwrite!
+    let cluster_corrupt = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 202_649);
+    cluster_corrupt.enable_bucket_versioning("cbkt");
+    cluster_corrupt
+        .put_object("n1", "cbkt", "k", b"v1", PutConditions::default())
+        .await
+        .unwrap();
+    for (nid, disk_idx, _) in cluster_corrupt.drive_slots() {
+        cluster_corrupt.nodes[&nid].disks[disk_idx]
+            .write_file(
+                "cbkt/k/versions.json",
+                bytes::Bytes::from_static(b"{corrupt"),
+            )
+            .await
+            .unwrap();
+    }
+    let put_err = cluster_corrupt
+        .put_object("n1", "cbkt", "k", b"v2", PutConditions::default())
+        .await;
+    assert!(
+        put_err.is_err(),
+        "handle_commit must propagate corrupt versions.json error instead of overwriting: {put_err:?}"
+    );
+    for (nid, disk_idx, _) in cluster_corrupt.drive_slots() {
+        assert_eq!(
+            cluster_corrupt.nodes[&nid].disks[disk_idx]
+                .read_file("cbkt/k/versions.json")
+                .await
+                .unwrap(),
+            bytes::Bytes::from_static(b"{corrupt")
+        );
+    }
+
+    // 2. Repair n4:0 cleanly, then test `heal_object` skipping healthy drives AND healing
+    //    missing historical `{v1}/part.1` shards!
+    cluster.wipe_drive("n4", 0);
+    let healed = cluster.heal_object("n1", "vbkt", "obj").await.unwrap();
+    assert_eq!(healed, 1);
+
+    // Now delete ONLY historical `{v1}/part.1` on n4:0 (while current v2 xl.meta/part.1 and
+    // versions.json remain intact!), snapshot network trace, and call `heal_object`:
+    // - n1, n2, n3 and n4:1..3 MUST be skipped (0 HealWrite RPCs!)
+    // - ONLY n4:0 receives historical shard repair!
+    cluster.nodes["n4"].disks[0]
+        .remove_file(&format!("vbkt/obj/{}/part.1", v1.version_id))
+        .await
+        .unwrap();
+    let trace_before = cluster.network.trace_snapshot().len();
+    let hist_healed = cluster.heal_object("n1", "vbkt", "obj").await.unwrap();
+    assert_eq!(
+        hist_healed, 1,
+        "only the drive missing historical v1/part.1 should be healed; healthy up-to-date drives skipped"
+    );
+    let trace = cluster.network.trace_snapshot();
+    let heal_writes: Vec<&str> = trace[trace_before..]
+        .iter()
+        .filter(|ev| ev.method == "rustfs.disk.HealWrite")
+        .map(|ev| ev.to.as_str())
+        .collect();
+    assert_eq!(
+        heal_writes,
+        vec!["n4"],
+        "healthy up-to-date drives must be skipped on versioned heal, got HealWrites to {heal_writes:?}"
+    );
+    assert!(
+        cluster.nodes["n4"].disks[0]
+            .read_file(&format!("vbkt/obj/{}/part.1", v1.version_id))
+            .await
+            .is_ok(),
+        "historical v1/part.1 shard must be healed onto n4:0"
+    );
+    // Calling heal_object again skips ALL 16 drives and sends zero HealWrite RPCs.
+    let trace_before_noop = cluster.network.trace_snapshot().len();
+    assert_eq!(cluster.heal_object("n1", "vbkt", "obj").await.unwrap(), 0);
+    let noop_heal_writes = cluster.network.trace_snapshot()[trace_before_noop..]
+        .iter()
+        .filter(|ev| ev.method == "rustfs.disk.HealWrite")
+        .count();
+    assert_eq!(noop_heal_writes, 0);
+    let got_v2 = cluster
+        .get_object_version("n1", "vbkt", "obj", &v2.version_id)
+        .await
+        .unwrap();
+    assert_eq!(got_v2.payload, b"curr-v2-payload");
+
+    // 3. `get_object_version` MUST route through `self.network` so isolating n1 fails quorum!
+    cluster.network.isolate_node("n1");
+    let part_err = cluster
+        .get_object_version("n1", "vbkt", "obj", &v1.version_id)
+        .await;
+    assert!(
+        matches!(part_err, Err(StoreError::ReadQuorumNotMet { .. })),
+        "isolated n1 must fail get_object_version via network quorum, got {part_err:?}"
+    );
+    cluster.network.heal_all();
+    let got_v1 = cluster
+        .get_object_version("n1", "vbkt", "obj", &v1.version_id)
+        .await
+        .unwrap();
+    assert_eq!(got_v1.payload, b"hist-v1-payload");
 }

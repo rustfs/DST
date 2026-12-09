@@ -884,6 +884,30 @@ impl Drop for BatchLockGuard {
     }
 }
 
+struct BatchWaiterGuard {
+    table: Arc<Mutex<SimBatchLockTable>>,
+}
+
+impl BatchWaiterGuard {
+    fn enter(table: &Arc<Mutex<SimBatchLockTable>>) -> Self {
+        {
+            let mut tbl = table.lock().expect("SimBatchLockTable poisoned");
+            tbl.waiter_count += 1;
+        }
+        Self {
+            table: Arc::clone(table),
+        }
+    }
+}
+
+impl Drop for BatchWaiterGuard {
+    fn drop(&mut self) {
+        if let Ok(mut tbl) = self.table.lock() {
+            tbl.waiter_count = tbl.waiter_count.saturating_sub(1);
+        }
+    }
+}
+
 /// Result of [`SimBatchLockManager::acquire_locks_batch`].
 #[derive(Debug)]
 pub struct BatchLockResult {
@@ -981,8 +1005,12 @@ impl SimBatchLockManager {
             let shard_idx = self.shard_index(&item.key);
             let mut acquired_guard: Option<BatchLockGuard> = None;
             let mut failure_reason: Option<String> = None;
+            let timeout_dur = Duration::from_millis(item.acquire_timeout_ms);
+            let start_instant = self.clock.as_ref().map(|c| c.now_instant());
+            let mut virtual_elapsed_ms: u64 = 0;
+            let step_ms = (item.acquire_timeout_ms / 10).clamp(5, 100);
 
-            for attempt in 0..8usize {
+            loop {
                 let step = {
                     let mut tbl = self.table.lock().expect("SimBatchLockTable poisoned");
                     let holders = tbl.shards[shard_idx]
@@ -1042,27 +1070,46 @@ impl SimBatchLockManager {
                     Err((true, reason)) => {
                         // Same-owner self-deadlock can never resolve by yielding; fail after timeout.
                         self_deadlocked = true;
-                        if let Some(clock) = &self.clock {
-                            clock.advance(Duration::from_millis(item.acquire_timeout_ms));
+                        if let (Some(clock), Some(start)) = (&self.clock, start_instant) {
+                            let elapsed = clock.now_instant().saturating_duration_since(start);
+                            if elapsed < timeout_dur {
+                                clock.advance(timeout_dur.saturating_sub(elapsed));
+                            }
                         }
                         failure_reason = Some(reason);
                         break;
                     }
                     Err((false, reason)) => {
-                        if attempt < 7 {
-                            {
-                                let mut tbl =
-                                    self.table.lock().expect("SimBatchLockTable poisoned");
-                                tbl.waiter_count += 1;
+                        let elapsed = match (&self.clock, start_instant) {
+                            (Some(clock), Some(start)) => {
+                                clock.now_instant().saturating_duration_since(start)
                             }
-                            tokio::task::yield_now().await;
-                            {
-                                let mut tbl =
-                                    self.table.lock().expect("SimBatchLockTable poisoned");
-                                tbl.waiter_count = tbl.waiter_count.saturating_sub(1);
+                            _ => Duration::from_millis(virtual_elapsed_ms),
+                        };
+                        if elapsed >= timeout_dur {
+                            failure_reason = Some(format!(
+                                "{reason} (acquire_timeout_ms={})",
+                                item.acquire_timeout_ms
+                            ));
+                            break;
+                        }
+                        let remaining_ms =
+                            u64::try_from(timeout_dur.saturating_sub(elapsed).as_millis())
+                                .unwrap_or(u64::MAX)
+                                .max(1);
+                        let advance_ms = step_ms.min(remaining_ms);
+                        let waiter_guard = BatchWaiterGuard::enter(&self.table);
+                        tokio::task::yield_now().await;
+                        drop(waiter_guard);
+                        if let (Some(clock), Some(start)) = (&self.clock, start_instant) {
+                            let post_elapsed = clock.now_instant().saturating_duration_since(start);
+                            let target_elapsed =
+                                elapsed.saturating_add(Duration::from_millis(advance_ms));
+                            if post_elapsed < target_elapsed {
+                                clock.advance(target_elapsed.saturating_sub(post_elapsed));
                             }
                         } else {
-                            failure_reason = Some(reason);
+                            virtual_elapsed_ms = virtual_elapsed_ms.saturating_add(advance_ms);
                         }
                     }
                 }
@@ -1222,5 +1269,166 @@ mod tests {
             lease2.fence_token,
             lease3.fence_token
         );
+    }
+
+    #[tokio::test]
+    async fn batch_lock_cancelling_across_yield_does_not_leak_waiter_count_or_guards() {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
+        let mgr = SimBatchLockManager::new(16);
+        let mut req1 = BatchLockRequest::new("holder");
+        req1.add_exclusive("k-busy");
+        let held = mgr.acquire_locks_batch(req1).await;
+        assert!(held.all_acquired);
+        assert_eq!(mgr.current_lock_counts(), (1, 0));
+
+        // Put `k-free` on an earlier shard or lexicographically before `k-busy` if same shard,
+        // or test both single-key waiter and multi-key partial-acquisition rollback on drop.
+        let mut req2 = BatchLockRequest::new("waiter");
+        req2.add_exclusive("k-busy");
+        {
+            let mut fut = pin!(mgr.acquire_locks_batch(req2));
+            let mut cx = Context::from_waker(Waker::noop());
+            let poll = fut.as_mut().poll(&mut cx);
+            assert!(
+                matches!(poll, Poll::Pending),
+                "expected waiter to suspend on yield_now().await"
+            );
+            assert_eq!(
+                mgr.current_lock_counts(),
+                (1, 1),
+                "waiter_count must reflect active suspended waiter"
+            );
+            // Dropping `fut` here simulates task cancellation / tokio::select! drop.
+        }
+        assert_eq!(
+            mgr.current_lock_counts(),
+            (1, 0),
+            "dropping suspended acquire_locks_batch must decrement waiter_count via RAII guard"
+        );
+
+        // Also verify multi-key partial acquisition + wait cancellation rolls back both guard and waiter.
+        let mut req3 = BatchLockRequest::new("waiter-multi");
+        req3.add_exclusive("k-free-1");
+        req3.add_exclusive("k-free-2");
+        req3.add_exclusive("k-busy");
+        {
+            let mut fut = pin!(mgr.acquire_locks_batch(req3));
+            let mut cx = Context::from_waker(Waker::noop());
+            let poll = fut.as_mut().poll(&mut cx);
+            assert!(matches!(poll, Poll::Pending));
+            assert_eq!(mgr.current_lock_counts().1, 1);
+        }
+        assert_eq!(
+            mgr.current_lock_counts(),
+            (1, 0),
+            "cancelling mid-batch must release earlier acquired guards AND decrement waiter_count"
+        );
+        drop(held);
+        assert_eq!(mgr.current_lock_counts(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn batch_lock_enforces_acquire_timeout_ms() {
+        // 1. `acquire_timeout_ms = 0` fails immediately without waiting.
+        let mgr_no_clock = SimBatchLockManager::new(16);
+        let mut holder_req = BatchLockRequest::new("holder");
+        holder_req.add_exclusive("k-tmo");
+        let held = mgr_no_clock.acquire_locks_batch(holder_req).await;
+        assert!(held.all_acquired);
+
+        let mut zero_tmo = BatchLockRequest::new("fast-fail");
+        zero_tmo.requests.push(BatchLockItem {
+            key: "k-tmo".into(),
+            owner: "fast-fail".into(),
+            mode: BatchLockMode::Exclusive,
+            priority: 0,
+            acquire_timeout_ms: 0,
+            lock_timeout_ms: DEFAULT_MAX_LEASE_TTL_MS,
+        });
+        let res_zero = mgr_no_clock.acquire_locks_batch(zero_tmo).await;
+        assert!(!res_zero.all_acquired);
+        assert!(!res_zero.self_deadlocked);
+        assert_eq!(mgr_no_clock.current_lock_counts(), (1, 0));
+
+        // 2. Contention resolves after 4 yields: short timeout (10ms) fails, longer timeout (100ms) succeeds!
+        let mgr_race = Arc::new(SimBatchLockManager::new(16));
+        let mut r_hold = BatchLockRequest::new("holder");
+        r_hold.add_exclusive("k-race");
+        let held_race = mgr_race.acquire_locks_batch(r_hold).await;
+        assert!(held_race.all_acquired);
+
+        let mgr_releaser = Arc::clone(&mgr_race);
+        let releaser = tokio::spawn(async move {
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            drop(held_race);
+            let _ = mgr_releaser;
+        });
+
+        let mut short_req = BatchLockRequest::new("short");
+        short_req.requests.push(BatchLockItem {
+            key: "k-race".into(),
+            owner: "short".into(),
+            mode: BatchLockMode::Exclusive,
+            priority: 0,
+            acquire_timeout_ms: 10,
+            lock_timeout_ms: DEFAULT_MAX_LEASE_TTL_MS,
+        });
+        let mut long_req = BatchLockRequest::new("long");
+        long_req.requests.push(BatchLockItem {
+            key: "k-race".into(),
+            owner: "long".into(),
+            mode: BatchLockMode::Exclusive,
+            priority: 0,
+            acquire_timeout_ms: 100,
+            lock_timeout_ms: DEFAULT_MAX_LEASE_TTL_MS,
+        });
+
+        let (short_res, long_res, _) = tokio::join!(
+            mgr_race.acquire_locks_batch(short_req),
+            mgr_race.acquire_locks_batch(long_req),
+            releaser
+        );
+        assert!(
+            !short_res.all_acquired,
+            "10ms timeout should expire before holder releases after 4 yields"
+        );
+        assert!(
+            long_res.all_acquired,
+            "100ms timeout should outlast 4 yields and acquire once holder releases"
+        );
+        drop(long_res);
+        assert_eq!(mgr_race.current_lock_counts(), (0, 0));
+
+        // 3. With SimClock: clock advances by exact `acquire_timeout_ms` on contention timeout.
+        let clock = SimClock::new();
+        let mgr_clock = SimBatchLockManager::with_clock(16, clock.clone());
+        let mut clk_hold = BatchLockRequest::new("holder");
+        clk_hold.add_exclusive("k-clk");
+        let held_clk = mgr_clock.acquire_locks_batch(clk_hold).await;
+        assert!(held_clk.all_acquired);
+
+        let t0 = clock.now_instant();
+        let mut clk_wait = BatchLockRequest::new("waiter");
+        clk_wait.requests.push(BatchLockItem {
+            key: "k-clk".into(),
+            owner: "waiter".into(),
+            mode: BatchLockMode::Exclusive,
+            priority: 0,
+            acquire_timeout_ms: 35,
+            lock_timeout_ms: DEFAULT_MAX_LEASE_TTL_MS,
+        });
+        let clk_res = mgr_clock.acquire_locks_batch(clk_wait).await;
+        assert!(!clk_res.all_acquired);
+        assert_eq!(
+            clock.now_instant().saturating_duration_since(t0),
+            Duration::from_millis(35)
+        );
+        assert_eq!(mgr_clock.current_lock_counts(), (1, 0));
+        drop(held_clk);
     }
 }
