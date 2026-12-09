@@ -129,3 +129,7 @@ Run `cargo test -p rustfs-dst-sim --test heal_quorum`. The deterministic 4×4 mo
 ### HTTP/1 ETag spelling against a RustFS checkout
 
 Run `scripts/check-http1-etag.sh /path/to/rustfs` against a RustFS checkout containing `rustfs/tests/http1_etag.rs`. The native test checks the exact `ETag` response header spelling and value on the HTTP/1.0 and HTTP/1.1 wire. The [Production HTTP/1 ETag workflow](.github/workflows/production-http1-etag.yml) supports manual dispatch and reusable calls with a `rustfs_ref` input for the candidate revision. See [rustfs/rustfs#10166](https://github.com/rustfs/rustfs/issues/10166).
+
+### Group-commit delete log crash recovery
+
+Run `cargo test -p rustfs-dst-sim --test delete_log_recovery` for model coverage of [rustfs/rustfs#10197](https://github.com/rustfs/rustfs/issues/10197). The tests use `SimDiskIo` to discard unflushed writes, verify that a failed COMMIT sync leaves only the prepared proof, preserve a replacement after handover across rotation, and verify that a durable DONE still needs a namespace sync before checkpoint reclamation. The model covers one drive with deterministic power cuts. The RustFS `LocalDisk` code, physical filesystem behavior, and erasure quorum settlement need production tests.
