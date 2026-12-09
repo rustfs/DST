@@ -144,6 +144,21 @@ fn deterministic_bytes(rng: &SimRng, len: usize) -> Vec<u8> {
     buf
 }
 
+fn record_always_invariant(
+    probes: &ProbeRegistry,
+    oracle: &mut ConsistencyOracle,
+    probe_id: &str,
+    cond: bool,
+    key: &str,
+    details: serde_json::Value,
+    violation_detail: impl FnOnce() -> String,
+) {
+    probes.always(probe_id, cond, details);
+    if !cond {
+        oracle.record_violation(probe_id, key, violation_detail());
+    }
+}
+
 fn fresh_cluster(topology: TopologySpec, seed: u64, probes: ProbeRegistry) -> SimCluster {
     let mut cluster = SimCluster::new_with_config(
         topology,
@@ -249,10 +264,14 @@ async fn verify_quorum_put_cancel_safety(
                 cancelled_cuts += 1;
                 // On cut == 0 (pre-start cancellation), the future is dropped before
                 // its first poll so the inner guard has not been constructed yet.
-                probes.always(
+                record_always_invariant(
+                    probes,
+                    oracle,
                     "cancel_safety.put.drop_guard_fired",
                     cut == 0 || tracker.was_cancelled(),
+                    &resource,
                     json!({"cut": cut}),
+                    || format!("cut={cut}: PUT drop guard did not fire on mid-flight cancellation"),
                 );
                 // Detect if partial sub-quorum writes existed before recovery.
                 let pre_torn_or_split = cluster.get_object(&via, bucket, key).await.is_err();
@@ -380,10 +399,18 @@ async fn verify_quorum_put_cancel_safety(
         }
     }
 
-    probes.always(
+    record_always_invariant(
+        probes,
+        oracle,
         "cancel_safety.put.swept_to_completion",
         completed && cancelled_cuts >= 2,
+        &resource,
         json!({"cancelled_cuts": cancelled_cuts, "partial_commit_rollback": observed_partial_commit_rollback}),
+        || {
+            format!(
+                "PUT yield sweep did not complete cleanly: completed={completed}, cancelled_cuts={cancelled_cuts}"
+            )
+        },
     );
     probes.reachable(
         "cancel_safety.quorum_put_swept",
@@ -552,10 +579,18 @@ async fn verify_lock_acquire_and_renew_cancel_safety(
                 renew_completed = true;
                 match value {
                     Ok(new_fence) => {
-                        probes.always(
+                        record_always_invariant(
+                            probes,
+                            oracle,
                             "cancel_safety.lock_renew.fence_monotonic",
                             new_fence > initial_fence,
+                            resource,
                             json!({"initial": initial_fence, "renewed": new_fence}),
+                            || {
+                                format!(
+                                    "cut={cut}: renewed fence token {new_fence} did not advance past {initial_fence}"
+                                )
+                            },
                         );
                     }
                     Err(err) => {
@@ -626,10 +661,18 @@ async fn verify_lock_acquire_and_renew_cancel_safety(
         }
     }
 
-    probes.always(
+    record_always_invariant(
+        probes,
+        oracle,
         "cancel_safety.lock.swept_to_completion",
         acq_completed && renew_completed && acq_cancelled >= 1 && renew_cancelled >= 1,
+        resource,
         json!({"acq_cancelled": acq_cancelled, "renew_cancelled": renew_cancelled}),
+        || {
+            format!(
+                "lock acquire/renew yield sweep incomplete: acq_completed={acq_completed} ({acq_cancelled} cuts), renew_completed={renew_completed} ({renew_cancelled} cuts)"
+            )
+        },
     );
     probes.reachable(
         "cancel_safety.lock_acquire_renew_swept",
@@ -854,10 +897,18 @@ async fn verify_multipart_commit_cancel_safety(
         }
     }
 
-    probes.always(
+    record_always_invariant(
+        probes,
+        oracle,
         "cancel_safety.mpu.swept_to_completion",
         completed && cancelled_cuts >= 2,
+        &resource,
         json!({"cancelled_cuts": cancelled_cuts}),
+        || {
+            format!(
+                "multipart commit yield sweep incomplete: completed={completed}, cancelled_cuts={cancelled_cuts}"
+            )
+        },
     );
     probes.reachable(
         "cancel_safety.multipart_commit_swept",
@@ -1044,10 +1095,18 @@ async fn verify_online_heal_cancel_safety(
         }
     }
 
-    probes.always(
+    record_always_invariant(
+        probes,
+        oracle,
         "cancel_safety.heal.swept_to_completion",
         completed && cancelled_cuts >= 2,
+        &resource,
         json!({"cancelled_cuts": cancelled_cuts}),
+        || {
+            format!(
+                "online heal yield sweep incomplete: completed={completed}, cancelled_cuts={cancelled_cuts}"
+            )
+        },
     );
     probes.reachable(
         "cancel_safety.online_heal_swept",
@@ -1153,5 +1212,35 @@ mod tests {
             assert_eq!(trace1, trace2);
             assert_eq!(probes1.snapshot(), probes2.snapshot());
         }
+    }
+
+    #[test]
+    fn violated_cancel_safety_invariant_records_both_probe_and_oracle_violation() {
+        let probes = ProbeRegistry::new();
+        let mut oracle = ConsistencyOracle::new(probes.clone());
+        for probe_id in [
+            "cancel_safety.put.drop_guard_fired",
+            "cancel_safety.put.swept_to_completion",
+            "cancel_safety.lock.swept_to_completion",
+            "cancel_safety.mpu.swept_to_completion",
+            "cancel_safety.heal.swept_to_completion",
+            "cancel_safety.lock_renew.fence_monotonic",
+        ] {
+            record_always_invariant(
+                &probes,
+                &mut oracle,
+                probe_id,
+                false,
+                "test/key",
+                json!({"synthetic": true}),
+                || format!("synthetic failure for {probe_id}"),
+            );
+        }
+        assert!(
+            !oracle.is_valid(),
+            "violated cancel-safety invariant must fail closed"
+        );
+        assert_eq!(oracle.violations().len(), 6);
+        assert!(!probes.violations().is_empty());
     }
 }

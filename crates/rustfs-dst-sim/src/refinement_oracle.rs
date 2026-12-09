@@ -726,6 +726,120 @@ impl SimClusterRefinementSut {
         v.retain_until_ms.is_some_and(|u| self.clock_ms < u)
     }
 
+    /// Inspect durable media across all cluster drives to find the committed head
+    /// `(generation, version_id, is_delete_marker, payload_sha256)` with `>= write_quorum`
+    /// durable votes. Works even when transient RPC reply-loss caused an `Indeterminate`
+    /// error after quorum drives had already committed on disk.
+    fn durable_committed_head(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Option<(u64, String, bool, String)> {
+        let meta_path = format!("{bucket}/{key}/xl.meta");
+        let mut votes: BTreeMap<(u64, String, bool, String), usize> = BTreeMap::new();
+        for env in self.cluster.nodes.values() {
+            for disk in &env.disks {
+                if let Some(raw) = disk.read_durable_file_sync(&meta_path)
+                    && let Ok(meta) = serde_json::from_slice::<crate::ecstore::XlMeta>(&raw)
+                {
+                    *votes
+                        .entry((
+                            meta.generation,
+                            meta.version_id,
+                            meta.is_delete_marker,
+                            meta.payload_sha256,
+                        ))
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+        votes
+            .into_iter()
+            .filter(|(_, count)| *count >= self.cluster.topology.write_quorum)
+            .max_by_key(|((generation, _, _, _), count)| (*generation, *count))
+            .map(|(entry, _)| entry)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record_committed_put_version(
+        &mut self,
+        bucket: &str,
+        key: &str,
+        versioning: VersioningMode,
+        worm_enabled: bool,
+        version_id: String,
+        payload: &[u8],
+        payload_sha256: String,
+        worm_retain_delta_ms: Option<u64>,
+    ) {
+        self.next_ver_seq += 1;
+        let ver_storage_key = format!("__ver__/{key}/v{}", self.next_ver_seq);
+        let _ = self
+            .cluster
+            .put_object(
+                &self.via_node,
+                bucket,
+                &ver_storage_key,
+                payload,
+                PutConditions::default(),
+            )
+            .await;
+        let retain_until_ms = if worm_enabled {
+            worm_retain_delta_ms.map(|d| self.clock_ms.saturating_add(d))
+        } else {
+            None
+        };
+        let entry = SutVersionEntry {
+            version_id,
+            storage_key: ver_storage_key,
+            payload_sha256: Some(payload_sha256),
+            is_delete_marker: false,
+            retain_until_ms,
+        };
+        let bkt = self.buckets.get_mut(bucket).expect("checked");
+        let versions = bkt.versions.entry(key.to_string()).or_default();
+        match versioning {
+            VersioningMode::Unversioned => {
+                versions.clear();
+                versions.push(entry);
+            }
+            VersioningMode::Enabled => versions.push(entry),
+            VersioningMode::Suspended => {
+                if versions.last().is_some_and(|v| !v.is_delete_marker) {
+                    versions.pop();
+                }
+                versions.push(entry);
+            }
+        }
+    }
+
+    fn record_committed_delete_marker(
+        &mut self,
+        bucket: &str,
+        key: &str,
+        versioning: VersioningMode,
+        version_id: String,
+    ) {
+        let bkt = self.buckets.get_mut(bucket).expect("checked");
+        match versioning {
+            VersioningMode::Unversioned => {
+                bkt.versions.remove(key);
+            }
+            VersioningMode::Enabled | VersioningMode::Suspended => {
+                bkt.versions
+                    .entry(key.to_string())
+                    .or_default()
+                    .push(SutVersionEntry {
+                        version_id,
+                        storage_key: String::new(),
+                        payload_sha256: None,
+                        is_delete_marker: true,
+                        retain_until_ms: None,
+                    });
+            }
+        }
+    }
+
     pub async fn execute(&mut self, cmd: &S3Command) -> S3Observation {
         match cmd {
             S3Command::CreateBucket {
@@ -803,6 +917,9 @@ impl SimClusterRefinementSut {
 
                 let payload = synth_payload(*payload_seed, *payload_len);
                 let full_key = format!("{bucket}/{key}");
+                let pre_gen = self
+                    .durable_committed_head(bucket, key)
+                    .map_or(0, |(g, _, _, _)| g);
 
                 if *crash == CrashSpec::CrashDuringCommit {
                     // Arm pre-commit crash point on drive 0 and execute write.
@@ -821,46 +938,17 @@ impl SimClusterRefinementSut {
                     .await
                 {
                     Ok(res) => {
-                        // Also store immutable versioned snapshot in SimCluster when versioned.
-                        self.next_ver_seq += 1;
-                        let ver_storage_key = format!("__ver__/{key}/v{}", self.next_ver_seq);
-                        let _ = self
-                            .cluster
-                            .put_object(
-                                &self.via_node,
-                                bucket,
-                                &ver_storage_key,
-                                &payload,
-                                PutConditions::default(),
-                            )
-                            .await;
-                        let retain_until_ms = if worm_enabled {
-                            worm_retain_delta_ms.map(|d| self.clock_ms.saturating_add(d))
-                        } else {
-                            None
-                        };
-                        let entry = SutVersionEntry {
-                            version_id: res.version_id,
-                            storage_key: ver_storage_key,
-                            payload_sha256: Some(res.payload_sha256.clone()),
-                            is_delete_marker: false,
-                            retain_until_ms,
-                        };
-                        let bkt = self.buckets.get_mut(bucket).expect("checked");
-                        let versions = bkt.versions.entry(key.clone()).or_default();
-                        match versioning {
-                            VersioningMode::Unversioned => {
-                                versions.clear();
-                                versions.push(entry);
-                            }
-                            VersioningMode::Enabled => versions.push(entry),
-                            VersioningMode::Suspended => {
-                                if versions.last().is_some_and(|v| !v.is_delete_marker) {
-                                    versions.pop();
-                                }
-                                versions.push(entry);
-                            }
-                        }
+                        self.record_committed_put_version(
+                            bucket,
+                            key,
+                            versioning,
+                            worm_enabled,
+                            res.version_id,
+                            &payload,
+                            res.payload_sha256.clone(),
+                            *worm_retain_delta_ms,
+                        )
+                        .await;
                         if *crash == CrashSpec::CrashDuringCommit {
                             let _ = self.cluster.heal_object(&self.via_node, bucket, key).await;
                             self.cluster.sweep_tmp_orphans(&self.via_node).await;
@@ -878,6 +966,24 @@ impl SimClusterRefinementSut {
                     Err(_) => {
                         let _ = self.cluster.heal_object(&self.via_node, bucket, key).await;
                         self.cluster.sweep_tmp_orphans(&self.via_node).await;
+                        // Reconcile `SutBucket.versions` if quorum drives already committed on disk.
+                        if let Some((post_gen, post_vid, is_dm, post_sha)) =
+                            self.durable_committed_head(bucket, key)
+                            && post_gen > pre_gen
+                            && !is_dm
+                        {
+                            self.record_committed_put_version(
+                                bucket,
+                                key,
+                                versioning,
+                                worm_enabled,
+                                post_vid,
+                                &payload,
+                                post_sha,
+                                *worm_retain_delta_ms,
+                            )
+                            .await;
+                        }
                         S3Observation::CrashedIndeterminate
                     }
                 }
@@ -941,6 +1047,10 @@ impl SimClusterRefinementSut {
                     return S3Observation::AccessDeniedWorm;
                 }
 
+                let pre_gen = self
+                    .durable_committed_head(bucket, key)
+                    .map_or(0, |(g, _, _, _)| g);
+
                 if *crash == CrashSpec::CrashDuringCommit {
                     let full_key = format!("{bucket}/{key}");
                     let (n0, d0, _) = self.cluster.drive_slots()[0].clone();
@@ -958,23 +1068,12 @@ impl SimClusterRefinementSut {
                     .await
                 {
                     Ok(res) => {
-                        let bkt = self.buckets.get_mut(bucket).expect("checked");
-                        match versioning {
-                            VersioningMode::Unversioned => {
-                                bkt.versions.remove(key);
-                            }
-                            VersioningMode::Enabled | VersioningMode::Suspended => {
-                                bkt.versions.entry(key.clone()).or_default().push(
-                                    SutVersionEntry {
-                                        version_id: res.version_id,
-                                        storage_key: String::new(),
-                                        payload_sha256: None,
-                                        is_delete_marker: true,
-                                        retain_until_ms: None,
-                                    },
-                                );
-                            }
-                        }
+                        self.record_committed_delete_marker(
+                            bucket,
+                            key,
+                            versioning,
+                            res.version_id,
+                        );
                         if *crash == CrashSpec::CrashDuringCommit {
                             let _ = self.cluster.heal_object(&self.via_node, bucket, key).await;
                             self.cluster.sweep_tmp_orphans(&self.via_node).await;
@@ -986,6 +1085,15 @@ impl SimClusterRefinementSut {
                     Err(_) => {
                         let _ = self.cluster.heal_object(&self.via_node, bucket, key).await;
                         self.cluster.sweep_tmp_orphans(&self.via_node).await;
+                        // Reconcile `SutBucket.versions` if quorum drives durably committed the
+                        // delete marker despite `Err(_)` (e.g. `RenameAfterMetaCommit` / reply loss).
+                        if let Some((post_gen, post_vid, is_dm, _)) =
+                            self.durable_committed_head(bucket, key)
+                            && post_gen > pre_gen
+                            && is_dm
+                        {
+                            self.record_committed_delete_marker(bucket, key, versioning, post_vid);
+                        }
                         S3Observation::CrashedIndeterminate
                     }
                 }
@@ -1157,6 +1265,14 @@ impl SimClusterRefinementSut {
                     return S3Observation::AccessDeniedWorm;
                 }
 
+                let pre_gen = self
+                    .durable_committed_head(&upload.bucket, &upload.key)
+                    .map_or(0, |(g, _, _, _)| g);
+                let mut assembled = Vec::new();
+                for bytes in upload.parts.values() {
+                    assembled.extend_from_slice(bytes);
+                }
+
                 if *crash == CrashSpec::CrashDuringCommit {
                     let full_key = format!("{}/{}", upload.bucket, upload.key);
                     let (n0, d0, _) = self.cluster.drive_slots()[0].clone();
@@ -1174,45 +1290,17 @@ impl SimClusterRefinementSut {
                     .await
                 {
                     Ok(res) => {
-                        let mut assembled = Vec::new();
-                        for bytes in upload.parts.values() {
-                            assembled.extend_from_slice(bytes);
-                        }
-                        self.next_ver_seq += 1;
-                        let ver_storage_key =
-                            format!("__ver__/{}/v{}", upload.key, self.next_ver_seq);
-                        let _ = self
-                            .cluster
-                            .put_object(
-                                &self.via_node,
-                                &upload.bucket,
-                                &ver_storage_key,
-                                &assembled,
-                                PutConditions::default(),
-                            )
-                            .await;
-                        let entry = SutVersionEntry {
-                            version_id: res.version_id,
-                            storage_key: ver_storage_key,
-                            payload_sha256: Some(res.payload_sha256.clone()),
-                            is_delete_marker: false,
-                            retain_until_ms: None,
-                        };
-                        let bkt = self.buckets.get_mut(&upload.bucket).expect("checked");
-                        let versions = bkt.versions.entry(upload.key.clone()).or_default();
-                        match versioning {
-                            VersioningMode::Unversioned => {
-                                versions.clear();
-                                versions.push(entry);
-                            }
-                            VersioningMode::Enabled => versions.push(entry),
-                            VersioningMode::Suspended => {
-                                if versions.last().is_some_and(|v| !v.is_delete_marker) {
-                                    versions.pop();
-                                }
-                                versions.push(entry);
-                            }
-                        }
+                        self.record_committed_put_version(
+                            &upload.bucket,
+                            &upload.key,
+                            versioning,
+                            false,
+                            res.version_id,
+                            &assembled,
+                            res.payload_sha256.clone(),
+                            None,
+                        )
+                        .await;
                         if let Some(u) = self.uploads.get_mut(slot) {
                             u.active = false;
                         }
@@ -1235,6 +1323,30 @@ impl SimClusterRefinementSut {
                             .heal_object(&self.via_node, &upload.bucket, &upload.key)
                             .await;
                         self.cluster.sweep_tmp_orphans(&self.via_node).await;
+                        // Reconcile `SutBucket.versions` and upload state if quorum committed on disk.
+                        if let Some((post_gen, post_vid, is_dm, post_sha)) =
+                            self.durable_committed_head(&upload.bucket, &upload.key)
+                            && post_gen > pre_gen
+                            && !is_dm
+                        {
+                            self.record_committed_put_version(
+                                &upload.bucket,
+                                &upload.key,
+                                versioning,
+                                false,
+                                post_vid,
+                                &assembled,
+                                post_sha,
+                                None,
+                            )
+                            .await;
+                            if let Some(u) = self.uploads.get_mut(slot) {
+                                u.active = false;
+                            }
+                            self.cluster
+                                .abort_multipart(&self.via_node, &upload.upload_id)
+                                .await;
+                        }
                         S3Observation::CrashedIndeterminate
                     }
                 }
@@ -1952,5 +2064,136 @@ mod tests {
             assert_eq!(t1, t2);
             assert_eq!(p1.snapshot(), p2.snapshot());
         }
+    }
+
+    #[tokio::test]
+    async fn delete_object_crash_after_meta_commit_reconciles_sut_versions_when_disk_committed() {
+        use rustfs_dst_runtime::network::LinkFaultProfile;
+
+        // On 3x2 (W=4, lock_quorum=2):
+        // - n1->n3 drops post-apply replies (2 drives commit durably on disk, returning ReplyLost).
+        // - n1:d0 hits CrashPoint::RenameAfterMetaCommit (1 drive fails commit).
+        // - n1:d1 and n2:d0..d1 ack cleanly (3 acks < W=4, but 3 acks + 2 reply_lost = 5 >= W=4).
+        // Result: `delete_object` returns `Err(StoreError::Indeterminate)` even though 5/6 drives
+        // durably committed the DeleteMarker! `SimClusterRefinementSut` MUST reconcile
+        // `SutBucket.versions` so versioned history and `DeleteObjectVersion` stay in sync.
+        let topo = TopologyKind::ThreeByTwo.spec();
+        let mut sut =
+            SimClusterRefinementSut::new(topo, 3491, ProbeRegistry::new(), SyntheticBugMode::None);
+        let mut oracle = RefS3Oracle::new();
+
+        let create = S3Command::CreateBucket {
+            bucket: "ver-worm".to_string(),
+            versioning: VersioningMode::Enabled,
+            worm_enabled: false,
+        };
+        let obs = sut.execute(&create).await;
+        oracle.observe(0, &create, &obs).expect("create bucket");
+
+        let put = S3Command::PutObject {
+            bucket: "ver-worm".to_string(),
+            key: "k".to_string(),
+            payload_seed: 42,
+            payload_len: 128,
+            condition: WriteConditionSpec::None,
+            worm_retain_delta_ms: None,
+            crash: CrashSpec::Clean,
+        };
+        let put_obs = sut.execute(&put).await;
+        let expected_v1_sha = match &put_obs {
+            S3Observation::PutOk { payload_sha256 } => payload_sha256.clone(),
+            other => panic!("expected PutOk, got {other:?}"),
+        };
+        oracle.observe(1, &put, &put_obs).expect("put v1");
+
+        // Trigger post-apply reply loss on n1->n3 so delete_object returns Err(Indeterminate)
+        // while 5/6 drives (>= W=4) durably commit the DeleteMarker!
+        sut.cluster.network.set_link_profile(
+            "n1",
+            "n3",
+            LinkFaultProfile {
+                post_apply_reply_drop_prob: 1.0,
+                ..Default::default()
+            },
+        );
+        let del = S3Command::DeleteObject {
+            bucket: "ver-worm".to_string(),
+            key: "k".to_string(),
+            crash: CrashSpec::CrashDuringCommit,
+        };
+        let del_obs = sut.execute(&del).await;
+        assert_eq!(del_obs, S3Observation::CrashedIndeterminate);
+        oracle
+            .observe(2, &del, &del_obs)
+            .expect("indeterminate delete");
+
+        // Heal network and assert durable disk committed gen=2 DeleteMarker AND SutBucket.versions reconciled!
+        sut.cluster.network.heal_all();
+        let head = sut
+            .durable_committed_head("ver-worm", "k")
+            .expect("durable head must exist");
+        assert!(
+            head.0 >= 2 && head.2,
+            "durable DeleteMarker must be committed: {head:?}"
+        );
+        let sut_versions = &sut.buckets["ver-worm"].versions["k"];
+        assert_eq!(
+            sut_versions.len(),
+            2,
+            "SutBucket.versions must reconcile committed DeleteMarker after Err(Indeterminate)"
+        );
+        assert!(sut_versions[1].is_delete_marker);
+
+        // Verify subsequent GetObject (NotFound), GetObjectVersion(0) (v1), ListObjects ([]),
+        // and DeleteObjectVersion(1) (removes reconciled DeleteMarker -> restores v1!) ALL refine RefS3Oracle!
+        let get_after_del = S3Command::GetObject {
+            bucket: "ver-worm".to_string(),
+            key: "k".to_string(),
+        };
+        let obs = sut.execute(&get_after_del).await;
+        assert_eq!(obs, S3Observation::NotFound);
+        oracle
+            .observe(3, &get_after_del, &obs)
+            .expect("get after del");
+
+        let get_v0 = S3Command::GetObjectVersion {
+            bucket: "ver-worm".to_string(),
+            key: "k".to_string(),
+            version_idx: 0,
+        };
+        let obs = sut.execute(&get_v0).await;
+        assert_eq!(
+            obs,
+            S3Observation::GetOk {
+                payload_sha256: expected_v1_sha.clone()
+            }
+        );
+        oracle.observe(4, &get_v0, &obs).expect("get v0");
+
+        let del_dm = S3Command::DeleteObjectVersion {
+            bucket: "ver-worm".to_string(),
+            key: "k".to_string(),
+            version_idx: 1,
+        };
+        let obs = sut.execute(&del_dm).await;
+        assert_eq!(obs, S3Observation::Ok);
+        oracle
+            .observe(5, &del_dm, &obs)
+            .expect("delete reconciled dm");
+
+        let get_restored = S3Command::GetObject {
+            bucket: "ver-worm".to_string(),
+            key: "k".to_string(),
+        };
+        let obs = sut.execute(&get_restored).await;
+        assert_eq!(
+            obs,
+            S3Observation::GetOk {
+                payload_sha256: expected_v1_sha
+            }
+        );
+        oracle
+            .observe(6, &get_restored, &obs)
+            .expect("get restored v1");
     }
 }

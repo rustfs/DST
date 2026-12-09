@@ -15,40 +15,51 @@
 //! Deterministic DST regression scenarios for real `rustfs/backlog` production bugs:
 //!
 //! 1. [`run_upgrade_scanner_usage_deadlock_scenario`] (`rustfs/backlog#3489`):
-//!    Direct upgrade from a legacy `1.0.0-beta.11` cluster with `.usage.json` and
-//!    per-bucket `.usage-cache.bin` (+ `.bkp`) must not deadlock scanner usage-state
-//!    recovery; `usage-state/reset full-rebuild` and auto-migration must clear both
-//!    top-level and per-bucket legacy caches while preserving object manifests.
+//!    Drives [`crate::scanner_engine::SimDataScanner`] and [`crate::scanner`]
+//!    usage-state reset/migration directly against durable `beta.11` `.usage.json`
+//!    and per-bucket `.usage-cache.bin` (+ `.bkp`) fixtures on `SimCluster` drives.
 //! 2. [`run_multipool_repl_lock_reentry_scenario`] (`rustfs/backlog#3485`):
-//!    Multi-pool `replication_status_writeback` must reuse a valid outer write lock
-//!    on the same `(object, domain)` instead of re-acquiring it and wedging
-//!    concurrent `HEAD`/`GET` requests into 503, while acquiring locks properly
-//!    across domains and fencing stale write-backs after lease loss or overwrite.
+//!    Uses discrete-event concurrent tasks on [`SimClock::drive_until`] so a
+//!    concurrent `HEAD`/`GET` genuinely parks on the object namespace read lock
+//!    *while* the outer multi-pool write lock is still held during replication
+//!    status write-back (reproducing 503 deadlock under re-entry and 200 OK in
+//!    `< 50ms` under capability reuse).
 //! 3. [`run_repl_read_proxy_delete_marker_scenario`] (`rustfs/backlog#3478`):
-//!    Replication read-proxy must respect a local latest `DeleteMarker` (404 on
-//!    unversioned `HEAD`/`GET`, 405 on versioned marker `GET`) rather than falling
-//!    back to a stale target version, while still proxying genuinely missing keys
-//!    and historical versions across restarts.
+//!    Backs `ReplicatedSite` strictly on durable [`SimCluster`] storage with zero
+//!    volatile version side-maps, proving across a cold [`SimCluster::reopen`]
+//!    that an authoritative local latest `DeleteMarker` returns 404/405 instead
+//!    of proxying a stale target version while still proxying historical versions
+//!    and truly missing keys.
 //! 4. [`run_rebalance_mpu_incarnation_scenario`] (`rustfs/backlog#3475`, `#3476`):
-//!    Active rebalance must keep in-flight Multipart `ListParts` visible on source
-//!    pools across owner restarts (`#3475`) and admit legacy `beta.11` buckets
+//!    Active rebalance keeps in-flight Multipart `ListParts` visible on source
+//!    pools across owner restarts (`#3475`) and admits legacy `beta.11` buckets
 //!    lacking a persisted incarnation sidecar without requiring prior config/tag
 //!    mutations (`#3476`).
 
-use crate::ecstore::{ClusterSimConfig, PutConditions, SimCluster, fsync_dir_chain};
+use crate::ecstore::{ClusterSimConfig, PutConditions, SimCluster, StoreError};
 use crate::erasure::sha256_hex;
 use crate::lock::DEFAULT_MAX_LEASE_TTL_MS;
 use crate::oracle::ConsistencyOracle;
+use crate::scanner::{
+    LEGACY_DATA_USAGE_OBJECT_NAME, SCANNER_LEADER_LOCK_RESOURCE, UsageBootstrapStatus,
+    UsageStateResetMode, V2_DATA_USAGE_OBJECT_NAME, legacy_bucket_usage_cache_bkp_path,
+    legacy_bucket_usage_cache_path, migrate_legacy_beta11_usage_state, reset_cluster_usage_state,
+    write_durable_metadata_all_drives,
+};
+use crate::scanner_engine::{
+    SimDataScanner, SimDiskIoBudget, SimPacingController, SimScannerSpeed, SimWorkloadAdmission,
+};
 use crate::topology::TopologySpec;
-use bytes::Bytes;
 use rustfs_dst_faults::probe::ProbeRegistry;
 use rustfs_dst_runtime::clock::{Clock, SimClock};
-use rustfs_dst_runtime::disk::DiskIo;
+use rustfs_dst_runtime::disk::DiskMediaClass;
 use rustfs_dst_runtime::rng::{RngSource, SimRng};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Notify;
 
 fn deterministic_payload(rng: &SimRng, len: usize) -> Vec<u8> {
     let mut buf = vec![0u8; len];
@@ -72,190 +83,134 @@ fn clean_cluster(topology: TopologySpec, seed: u64, probes: ProbeRegistry) -> Si
 
 // ===========================================================================
 // 1. rustfs/backlog#3489: Upgrade Scanner Usage-State Deadlock
+//    Drives `crate::scanner_engine::SimDataScanner` and `crate::scanner`
 // ===========================================================================
 
-const LEGACY_TOP_USAGE_PATH: &str = ".rustfs.sys/buckets/.usage.json";
-const V2_TOP_USAGE_PATH: &str = ".rustfs.sys/buckets/.usage.v2.json";
-
-fn legacy_bucket_cache_path(bucket: &str) -> String {
-    format!(".rustfs.sys/buckets/{bucket}/.usage-cache.bin")
-}
-
-fn legacy_bucket_cache_bkp_path(bucket: &str) -> String {
-    format!(".rustfs.sys/buckets/{bucket}/.usage-cache.bin.bkp")
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct UsageV2Floor {
-    schema_version: u32,
-    cycle: u64,
-    total_objects: u64,
-    total_bytes: u64,
-    per_bucket_objects: BTreeMap<String, u64>,
-    per_bucket_bytes: BTreeMap<String, u64>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UsageCycleOutcome {
-    Fresh {
-        cycle: u64,
-        total_objects: u64,
-        total_bytes: u64,
-    },
-    UsageFloorLoadFailed,
-    RemoteNamespaceCacheLoadFailed,
-}
-
-async fn write_durable_file_all_drives(cluster: &SimCluster, path: &str, data: &[u8]) {
-    let dir = path.rfind('/').map_or("", |i| &path[..i]);
-    for env in cluster.nodes.values() {
-        for disk in &env.disks {
-            if !dir.is_empty() {
-                disk.create_dir_all(dir).await.expect("create dir");
-            }
-            disk.write_file(path, Bytes::copy_from_slice(data))
-                .await
-                .expect("write file");
-            disk.fsync_file(path).await.expect("fsync file");
-            fsync_dir_chain(disk, dir).await.expect("fsync dir chain");
-        }
-    }
-}
-
-async fn remove_durable_file_all_drives(cluster: &SimCluster, path: &str) {
-    let dir = path.rfind('/').map_or("", |i| &path[..i]);
-    for env in cluster.nodes.values() {
-        for disk in &env.disks {
-            let _ = disk.remove_file(path).await;
-            let _ = fsync_dir_chain(disk, dir).await;
-        }
-    }
-}
-
-fn any_drive_has_durable(cluster: &SimCluster, path: &str) -> bool {
-    cluster.nodes.values().any(|env| {
-        env.disks
-            .iter()
-            .any(|disk| disk.read_durable_file_sync(path).is_some())
-    })
-}
-
-async fn seed_legacy_beta11_cluster(
+async fn build_legacy_beta11_scanner(
     topology: TopologySpec,
     seed: u64,
     probes: ProbeRegistry,
-    buckets: &[&str],
-) -> (SimCluster, BTreeMap<(String, String), (String, usize)>) {
+    buckets: &[String],
+) -> (SimDataScanner, BTreeMap<(String, String), (String, usize)>) {
+    let clock = SimClock::new().with_auto_advance(true);
     let rng = SimRng::from_seed(seed ^ 0x3489_0001);
-    let cluster = clean_cluster(topology, seed, probes);
-    let via = cluster.topology.node_ids()[0].clone();
-    let mut manifest = BTreeMap::new();
+    let mut site_a = SimCluster::new_with_shared_clock(
+        topology,
+        seed,
+        clock.clone(),
+        ClusterSimConfig {
+            auto_advance_clock: true,
+            disk_perf: None,
+            buggify_prob: 0.0,
+        },
+    );
+    site_a.probes = probes.clone();
+    let mut site_b = SimCluster::new_with_shared_clock(
+        topology,
+        seed.wrapping_add(17),
+        clock.clone(),
+        ClusterSimConfig {
+            auto_advance_clock: true,
+            disk_perf: None,
+            buggify_prob: 0.0,
+        },
+    );
+    site_b.probes = probes.clone();
 
-    for (b_idx, &bucket) in buckets.iter().enumerate() {
+    let admission = SimWorkloadAdmission::default();
+    let budget = SimDiskIoBudget::new(clock.clone(), DiskMediaClass::Flash, None, None);
+    let pacing = SimPacingController::new(
+        clock.clone(),
+        SimScannerSpeed::Fastest,
+        false,
+        Some(budget),
+        admission,
+    );
+
+    let mut scanner = SimDataScanner::new(
+        Arc::new(site_a),
+        Arc::new(site_b),
+        BTreeMap::new(),
+        BTreeMap::new(),
+        clock,
+        rng.fork("scanner"),
+        pacing,
+        probes,
+    );
+    scanner.persist_usage_v2_floor = true;
+
+    let mut manifest = BTreeMap::new();
+    for (b_idx, bucket) in buckets.iter().enumerate() {
         for obj_idx in 0..3usize {
             let key = format!("dir-{b_idx}/obj-{obj_idx}");
             let payload = deterministic_payload(&rng, 256 + (b_idx * 100 + obj_idx * 73));
             let sha = sha256_hex(&payload);
-            cluster
-                .put_object(&via, bucket, &key, &payload, PutConditions::default())
+            scanner
+                .fg_put_object(
+                    false,
+                    bucket,
+                    &key,
+                    &payload,
+                    BTreeMap::new(),
+                    None,
+                    0,
+                    false,
+                )
                 .await
-                .expect("seed beta.11 object");
-            manifest.insert((bucket.to_string(), key), (sha, payload.len()));
+                .expect("seed beta.11 object via SimDataScanner");
+            manifest.insert((bucket.clone(), key), (sha, payload.len()));
         }
     }
 
-    // Persist legacy beta.11 top-level `.usage.json` and per-bucket `.usage-cache.bin` (+ `.bkp`).
-    write_durable_file_all_drives(
-        &cluster,
-        LEGACY_TOP_USAGE_PATH,
+    // Plant legacy beta.11 `.usage.json` and per-bucket `.usage-cache.bin` (+ `.bkp`)
+    // durably across every drive of `scanner.site_a`.
+    write_durable_metadata_all_drives(
+        &scanner.site_a,
+        LEGACY_DATA_USAGE_OBJECT_NAME,
         br#"{"format":"beta.11-v1","fenced_floor":false}"#,
     )
     .await;
-    for &bucket in buckets {
-        write_durable_file_all_drives(
-            &cluster,
-            &legacy_bucket_cache_path(bucket),
+    for bucket in buckets {
+        write_durable_metadata_all_drives(
+            &scanner.site_a,
+            &legacy_bucket_usage_cache_path(bucket),
             b"BETA11_LEGACY_CACHE_MAGIC_V1",
         )
         .await;
-        write_durable_file_all_drives(
-            &cluster,
-            &legacy_bucket_cache_bkp_path(bucket),
+        write_durable_metadata_all_drives(
+            &scanner.site_a,
+            &legacy_bucket_usage_cache_bkp_path(bucket),
             b"BETA11_LEGACY_CACHE_BKP_V1",
         )
         .await;
     }
 
-    (cluster, manifest)
+    (scanner, manifest)
 }
 
-/// Evaluate one scanner usage-state cycle on a 1.0.5/nightly cluster.
-/// Fails closed if incompatible beta.11 top-level `.usage.json` or per-bucket
-/// `.usage-cache.bin` remains un-migrated.
-async fn run_scanner_usage_cycle(
-    cluster: &SimCluster,
-    buckets: &[&str],
-    expected_cycle: u64,
-) -> UsageCycleOutcome {
-    let has_v2 = any_drive_has_durable(cluster, V2_TOP_USAGE_PATH);
-    let has_legacy_top = any_drive_has_durable(cluster, LEGACY_TOP_USAGE_PATH);
-
-    if !has_v2 && has_legacy_top {
-        return UsageCycleOutcome::UsageFloorLoadFailed;
+fn published_usage_matches_manifest(
+    scanner: &SimDataScanner,
+    buckets: &[String],
+    manifest: &BTreeMap<(String, String), (String, usize)>,
+) -> bool {
+    if scanner.summary.published_usage.len() != buckets.len() {
+        return false;
     }
-
-    for &bucket in buckets {
-        if any_drive_has_durable(cluster, &legacy_bucket_cache_path(bucket))
-            || any_drive_has_durable(cluster, &legacy_bucket_cache_bkp_path(bucket))
-        {
-            return UsageCycleOutcome::RemoteNamespaceCacheLoadFailed;
+    for bucket in buckets {
+        let Some(snap) = scanner.summary.published_usage.get(bucket) else {
+            return false;
+        };
+        let exp_objs = manifest.keys().filter(|(b, _)| b == bucket).count() as u64;
+        let exp_bytes: u64 = manifest
+            .iter()
+            .filter(|((b, _), _)| b == bucket)
+            .map(|(_, (_, len))| *len as u64)
+            .sum();
+        if snap.live_objects != exp_objs || snap.logical_bytes != exp_bytes {
+            return false;
         }
     }
-
-    // All legacy usage conflicts are cleared -> perform full namespace census from SimCluster.
-    let via = cluster.topology.node_ids()[0].clone();
-    let mut per_bucket_objects = BTreeMap::new();
-    let mut per_bucket_bytes = BTreeMap::new();
-    let mut total_objects = 0u64;
-    let mut total_bytes = 0u64;
-
-    for &bucket in buckets {
-        let listed = cluster
-            .list_objects(&via, bucket)
-            .await
-            .expect("list bucket for usage census");
-        let mut b_objs = 0u64;
-        let mut b_bytes = 0u64;
-        for obj in listed {
-            let got = cluster
-                .get_object(&via, bucket, &obj.key)
-                .await
-                .expect("read object for byte census");
-            b_objs += 1;
-            b_bytes += got.payload.len() as u64;
-        }
-        per_bucket_objects.insert(bucket.to_string(), b_objs);
-        per_bucket_bytes.insert(bucket.to_string(), b_bytes);
-        total_objects += b_objs;
-        total_bytes += b_bytes;
-    }
-
-    let floor = UsageV2Floor {
-        schema_version: 2,
-        cycle: expected_cycle,
-        total_objects,
-        total_bytes,
-        per_bucket_objects,
-        per_bucket_bytes,
-    };
-    let bytes = serde_json::to_vec(&floor).expect("serialize UsageV2Floor");
-    write_durable_file_all_drives(cluster, V2_TOP_USAGE_PATH, &bytes).await;
-
-    UsageCycleOutcome::Fresh {
-        cycle: expected_cycle,
-        total_objects,
-        total_bytes,
-    }
+    true
 }
 
 /// Entrypoint for [`crate::scenarios::ScenarioKind::UpgradeScannerUsageDeadlock`] (`rustfs/backlog#3489`).
@@ -266,92 +221,138 @@ pub async fn run_upgrade_scanner_usage_deadlock_scenario(
     oracle: &mut ConsistencyOracle,
     trace: &mut Vec<String>,
 ) -> u64 {
-    let buckets = ["alpha", "beta"];
+    let buckets = vec!["alpha".to_string(), "beta".to_string()];
     let mut ops = 0u64;
 
-    // 1. Seed legacy beta.11 cluster and reproduce the exact #3489 deadlock negative controls.
-    let (cluster_reset, manifest) =
-        seed_legacy_beta11_cluster(topology, seed, probes.clone(), &buckets).await;
-    let expected_objs = manifest.len() as u64;
-    let expected_bytes: u64 = manifest.values().map(|(_, len)| *len as u64).sum();
-    ops += expected_objs;
+    // 1. Build a real `SimDataScanner` over legacy beta.11 durable media and reproduce
+    //    both deadlock layers through `SimDataScanner::run_cycle`.
+    let (mut scanner, manifest) =
+        build_legacy_beta11_scanner(topology, seed, probes.clone(), &buckets).await;
+    ops += manifest.len() as u64;
 
-    let initial_cycle = run_scanner_usage_cycle(&cluster_reset, &buckets, 1).await;
-    // Simulate legacy buggy reset that only removes top-level `.usage.json`/`.usage.v2.json`.
-    remove_durable_file_all_drives(&cluster_reset, V2_TOP_USAGE_PATH).await;
-    remove_durable_file_all_drives(&cluster_reset, LEGACY_TOP_USAGE_PATH).await;
-    let partial_reset_cycle = run_scanner_usage_cycle(&cluster_reset, &buckets, 1).await;
-    ops += 2;
+    // Cycle 1: un-migrated `.usage.json` blocks `SimDataScanner` with UsageFloorLoadFailed.
+    ops += scanner.run_cycle(trace).await;
+    let initial_blocked = scanner.last_usage_bootstrap_status
+        == UsageBootstrapStatus::UsageFloorLoadFailed
+        && scanner.summary.completed_cycles == 0
+        && scanner.summary.published_usage.is_empty();
 
-    let neg_ok = initial_cycle == UsageCycleOutcome::UsageFloorLoadFailed
-        && partial_reset_cycle == UsageCycleOutcome::RemoteNamespaceCacheLoadFailed;
+    // Buggy pre-fix reset (top-level only) leaves `.usage-cache.bin` behind ->
+    // `SimDataScanner::run_cycle` fails one layer deeper with RemoteNamespaceCacheLoadFailed.
+    reset_cluster_usage_state(
+        &scanner.site_a,
+        &buckets,
+        UsageStateResetMode::TopLevelOnlyLegacyBug,
+    )
+    .await
+    .expect("top-level legacy reset");
+    ops += scanner.run_cycle(trace).await;
+    let partial_blocked = matches!(
+        scanner.last_usage_bootstrap_status,
+        UsageBootstrapStatus::RemoteNamespaceCacheLoadFailed { .. }
+    ) && scanner.summary.completed_cycles == 0
+        && scanner.summary.published_usage.is_empty();
+
+    let neg_ok = initial_blocked && partial_blocked;
     probes.always(
         "backlog3489.negative_control_reproduces_deadlock",
         neg_ok,
-        json!({"initial": format!("{initial_cycle:?}"), "after_top_only_reset": format!("{partial_reset_cycle:?}")}),
+        json!({
+            "initial_blocked": initial_blocked,
+            "partial_blocked": partial_blocked,
+            "last_status": format!("{:?}", scanner.last_usage_bootstrap_status),
+        }),
     );
     if !neg_ok {
         oracle.record_violation(
             "backlog3489_negative_control",
             "scanner_usage",
-            format!("expected deadlock controls, got initial={initial_cycle:?}, partial={partial_reset_cycle:?}"),
+            format!(
+                "SimDataScanner failed to reproduce #3489 deadlock: initial={initial_blocked}, partial={partial_blocked}"
+            ),
         );
     }
 
-    // 2. Fixed Path A: `POST /rustfs/admin/v3/scanner/usage-state/reset` (`mode=full-rebuild`)
-    //    clears BOTH top-level slots AND every per-bucket `.usage-cache.bin` (+ `.bkp`),
-    //    handles a transient leader-lock-busy retry cleanly, survives restart, and converges.
-    let leader_lock_busy_once = true;
-    let mut reset_attempts = 0u32;
-    loop {
-        reset_attempts += 1;
-        if leader_lock_busy_once && reset_attempts == 1 {
-            // Transient 500 `scanner leader lock is busy` -> retry cleanly without wedging.
-            continue;
-        }
-        remove_durable_file_all_drives(&cluster_reset, V2_TOP_USAGE_PATH).await;
-        remove_durable_file_all_drives(&cluster_reset, LEGACY_TOP_USAGE_PATH).await;
-        for &bkt in &buckets {
-            remove_durable_file_all_drives(&cluster_reset, &legacy_bucket_cache_path(bkt)).await;
-            remove_durable_file_all_drives(&cluster_reset, &legacy_bucket_cache_bkp_path(bkt))
-                .await;
-        }
-        break;
+    // 2. Fixed Path A: `reset_cluster_usage_state(..., FullRebuild)` under real
+    //    `.rustfs.sys/scanner-leader` lock contention -> fails closed with LockUnavailable
+    //    when leader holds the lock, then succeeds on retry, clears per-bucket
+    //    `.usage-cache.bin` (+ `.bkp`), survives restart, and converges `SimDataScanner`!
+    let nodes = scanner.site_a.topology.node_ids();
+    let via = nodes[0].clone();
+    let held_leader_lease = scanner
+        .site_a
+        .lock_client(&via)
+        .acquire(
+            SCANNER_LEADER_LOCK_RESOURCE,
+            "busy-supervisor",
+            5_000,
+            false,
+        )
+        .await
+        .expect("acquire leader lock for busy check");
+    let busy_res =
+        reset_cluster_usage_state(&scanner.site_a, &buckets, UsageStateResetMode::FullRebuild)
+            .await;
+    let leader_busy_rejected = matches!(busy_res, Err(StoreError::LockUnavailable(_)));
+    scanner
+        .site_a
+        .lock_client(&via)
+        .release(&held_leader_lease)
+        .await;
+
+    let reset_ok =
+        reset_cluster_usage_state(&scanner.site_a, &buckets, UsageStateResetMode::FullRebuild)
+            .await
+            .is_ok();
+
+    // Crash and restart a node to verify durable removal of legacy per-bucket caches.
+    let victim = nodes[nodes.len() - 1].clone();
+    scanner.site_a.crash_node(&victim);
+    scanner.site_a.restart_node(&victim);
+    if scanner.site_a.topology.nodes == 1 {
+        scanner
+            .clock
+            .advance(Duration::from_millis(DEFAULT_MAX_LEASE_TTL_MS + 1));
     }
 
-    // Reboot a node to verify durable removal of legacy caches across restart.
-    let nodes = cluster_reset.topology.node_ids();
-    let victim = nodes[nodes.len() - 1].clone();
-    cluster_reset.crash_node(&victim);
-    cluster_reset.restart_node(&victim);
+    ops += scanner.run_cycle(trace).await;
+    let v2_floor_persisted = scanner.site_a.nodes.values().all(|env| {
+        env.disks.iter().all(|d| {
+            d.read_durable_file_sync(V2_DATA_USAGE_OBJECT_NAME)
+                .is_some()
+        })
+    });
+    let rebuild_ok = leader_busy_rejected
+        && reset_ok
+        && scanner.last_usage_bootstrap_status == UsageBootstrapStatus::Ready
+        && scanner.summary.completed_cycles == 1
+        && v2_floor_persisted
+        && published_usage_matches_manifest(&scanner, &buckets, &manifest);
 
-    let after_full_rebuild = run_scanner_usage_cycle(&cluster_reset, &buckets, 1).await;
-    ops += 2;
-
-    let rebuild_ok = after_full_rebuild
-        == UsageCycleOutcome::Fresh {
-            cycle: 1,
-            total_objects: expected_objs,
-            total_bytes: expected_bytes,
-        };
     probes.always(
         "backlog3489.full_rebuild_clears_per_bucket_cache_and_converges",
         rebuild_ok,
-        json!({"outcome": format!("{after_full_rebuild:?}"), "attempts": reset_attempts}),
+        json!({
+            "leader_busy_rejected": leader_busy_rejected,
+            "completed_cycles": scanner.summary.completed_cycles,
+            "v2_floor_persisted": v2_floor_persisted,
+        }),
     );
     if !rebuild_ok {
         oracle.record_violation(
             "backlog3489_full_rebuild",
             "scanner_usage",
-            format!("full-rebuild failed to converge: {after_full_rebuild:?}"),
+            format!(
+                "SimDataScanner failed to converge after full-rebuild: status={:?}, cycles={}, busy_rej={leader_busy_rejected}",
+                scanner.last_usage_bootstrap_status, scanner.summary.completed_cycles
+            ),
         );
     }
 
-    // Verify object manifests remain 100% byte-identical after usage metadata recovery.
-    let via = nodes[0].clone();
+    // Verify full object manifest byte-identity on `scanner.site_a`.
     let mut manifests_intact = true;
     for ((bkt, key), (expected_sha, expected_len)) in &manifest {
-        match cluster_reset.get_object(&via, bkt, key).await {
+        match scanner.site_a.get_object(&via, bkt, key).await {
             Ok(got)
                 if sha256_hex(&got.payload) == *expected_sha
                     && got.payload.len() == *expected_len => {}
@@ -372,51 +373,46 @@ pub async fn run_upgrade_scanner_usage_deadlock_scenario(
         json!({"objects": manifest.len()}),
     );
 
-    // 3. Fixed Path B: Direct upgrade automatic compat migration discards/migrates both
-    //    `.usage.json` and per-bucket `.usage-cache.bin` (+ `.bkp`) automatically on startup.
-    let (cluster_auto, manifest_auto) =
-        seed_legacy_beta11_cluster(topology, seed.wrapping_add(1), probes.clone(), &buckets).await;
-    let auto_expected_objs = manifest_auto.len() as u64;
-    let auto_expected_bytes: u64 = manifest_auto.values().map(|(_, len)| *len as u64).sum();
+    // 3. Fixed Path B: Direct-upgrade automatic compat migration through `crate::scanner`
+    //    allows a fresh `SimDataScanner` to converge in 1 cycle with zero manual reset!
+    let (mut scanner_auto, manifest_auto) =
+        build_legacy_beta11_scanner(topology, seed.wrapping_add(1), probes.clone(), &buckets).await;
+    let migrated = migrate_legacy_beta11_usage_state(&scanner_auto.site_a, &buckets).await;
+    ops += scanner_auto.run_cycle(trace).await;
 
-    if !any_drive_has_durable(&cluster_auto, V2_TOP_USAGE_PATH)
-        && any_drive_has_durable(&cluster_auto, LEGACY_TOP_USAGE_PATH)
-    {
-        remove_durable_file_all_drives(&cluster_auto, LEGACY_TOP_USAGE_PATH).await;
-        for &bkt in &buckets {
-            remove_durable_file_all_drives(&cluster_auto, &legacy_bucket_cache_path(bkt)).await;
-            remove_durable_file_all_drives(&cluster_auto, &legacy_bucket_cache_bkp_path(bkt)).await;
-        }
-    }
-    let auto_cycle = run_scanner_usage_cycle(&cluster_auto, &buckets, 1).await;
-    let auto_ok = auto_cycle
-        == UsageCycleOutcome::Fresh {
-            cycle: 1,
-            total_objects: auto_expected_objs,
-            total_bytes: auto_expected_bytes,
-        };
+    let auto_ok = migrated
+        && scanner_auto.last_usage_bootstrap_status == UsageBootstrapStatus::Ready
+        && scanner_auto.summary.completed_cycles == 1
+        && published_usage_matches_manifest(&scanner_auto, &buckets, &manifest_auto);
     probes.always(
         "backlog3489.direct_upgrade_auto_migrates_without_deadlock",
         auto_ok,
-        json!({"outcome": format!("{auto_cycle:?}")}),
+        json!({
+            "migrated": migrated,
+            "completed_cycles": scanner_auto.summary.completed_cycles,
+        }),
     );
     if !auto_ok {
         oracle.record_violation(
             "backlog3489_auto_migration",
             "scanner_usage",
-            format!("auto direct-upgrade failed to converge: {auto_cycle:?}"),
+            format!(
+                "SimDataScanner direct-upgrade auto-migration failed: migrated={migrated}, status={:?}",
+                scanner_auto.last_usage_bootstrap_status
+            ),
         );
     }
-    ops += 2;
 
     trace.push(format!(
-        "backlog3489:objs={expected_objs}:bytes={expected_bytes}:rebuild_ok={rebuild_ok}:auto_ok={auto_ok}"
+        "backlog3489:scanner_cycles={}:rebuild_ok={rebuild_ok}:auto_ok={auto_ok}",
+        scanner.summary.completed_cycles
     ));
     ops
 }
 
 // ===========================================================================
 // 2. rustfs/backlog#3485: Multi-Pool Replication Status Write-Back Lock Re-Entry
+//    True discrete-event concurrent read/write lock contention via SimClock::drive_until
 // ===========================================================================
 
 const LOCK_TIMEOUT_MS: u64 = 5_000;
@@ -429,115 +425,196 @@ struct HeldWriteLockCapability {
     fence_token: u64,
 }
 
-#[derive(Clone, Debug)]
-struct DomainLockEntry {
+#[derive(Debug)]
+struct AsyncDomainSlot {
     writer: Option<(String, u64)>,
     readers: usize,
     next_fence: u64,
+    notify: Arc<Notify>,
 }
 
-impl Default for DomainLockEntry {
+impl Default for AsyncDomainSlot {
     fn default() -> Self {
         Self {
             writer: None,
             readers: 0,
             next_fence: 1,
+            notify: Arc::new(Notify::new()),
         }
     }
 }
 
-/// Deterministic multi-pool object namespace RW lock model mirroring RustFS
-/// `object_namespace_lock` (`external_capacity_order` outer write lock vs inner
-/// `put_object_metadata` replication status write-back + concurrent `get_object_info`).
-struct MultiPoolNamespaceLock {
+/// Async multi-pool object namespace RW lock backed by discrete-event [`SimClock`]
+/// and [`tokio::sync::Notify`], allowing concurrent readers and writers to genuinely
+/// park and race against the 5000ms namespace lock timeout.
+#[derive(Clone)]
+struct AsyncMultiPoolNamespaceLock {
     clock: SimClock,
-    domains: BTreeMap<(String, String), DomainLockEntry>,
+    domains: Arc<Mutex<BTreeMap<(String, String), AsyncDomainSlot>>>,
 }
 
-impl MultiPoolNamespaceLock {
+impl AsyncMultiPoolNamespaceLock {
     fn new(clock: SimClock) -> Self {
         Self {
             clock,
-            domains: BTreeMap::new(),
+            domains: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
-    fn acquire_write(
-        &mut self,
+    async fn acquire_write(
+        &self,
         pool_domain: &str,
         resource: &str,
         req_id: &str,
+        timeout: Duration,
     ) -> Result<HeldWriteLockCapability, u16> {
-        let entry = self
-            .domains
-            .entry((pool_domain.to_string(), resource.to_string()))
-            .or_default();
-        if entry.writer.is_some() || entry.readers > 0 {
-            // Self-reentry or contention stalls until the 5000ms namespace lock timeout.
-            self.clock
-                .advance(Duration::from_millis(LOCK_TIMEOUT_MS + 1));
-            return Err(503);
+        let deadline = self.clock.global_instant().saturating_add(timeout);
+        loop {
+            let notify = {
+                let mut guard = self.domains.lock().expect("lock table poisoned");
+                let entry = guard
+                    .entry((pool_domain.to_string(), resource.to_string()))
+                    .or_default();
+                if entry.writer.is_none() && entry.readers == 0 {
+                    let fence = entry.next_fence;
+                    entry.next_fence += 1;
+                    entry.writer = Some((req_id.to_string(), fence));
+                    return Ok(HeldWriteLockCapability {
+                        pool_domain: pool_domain.to_string(),
+                        resource: resource.to_string(),
+                        req_id: req_id.to_string(),
+                        fence_token: fence,
+                    });
+                }
+                Arc::clone(&entry.notify)
+            };
+
+            let now = self.clock.global_instant();
+            if now >= deadline {
+                return Err(503);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            tokio::select! {
+                _ = notified.as_mut() => {}
+                _ = self.clock.sleep(remaining) => {
+                    return Err(503);
+                }
+            }
         }
-        let fence = entry.next_fence;
-        entry.next_fence += 1;
-        entry.writer = Some((req_id.to_string(), fence));
-        Ok(HeldWriteLockCapability {
-            pool_domain: pool_domain.to_string(),
-            resource: resource.to_string(),
-            req_id: req_id.to_string(),
-            fence_token: fence,
-        })
+    }
+
+    /// Acquire a shared read lock while returning `(observed_active_writer, wait_ms)`.
+    /// `observed_active_writer` proves the reader genuinely arrived while a write lock
+    /// was actively held and had to wait for release!
+    async fn acquire_read(
+        &self,
+        pool_domain: &str,
+        resource: &str,
+        timeout: Duration,
+    ) -> Result<(bool, u64), (bool, u16)> {
+        let start = self.clock.global_instant();
+        let deadline = start.saturating_add(timeout);
+        let mut observed_active_writer = false;
+
+        loop {
+            let notify = {
+                let mut guard = self.domains.lock().expect("lock table poisoned");
+                let entry = guard
+                    .entry((pool_domain.to_string(), resource.to_string()))
+                    .or_default();
+                if entry.writer.is_none() {
+                    entry.readers += 1;
+                    let wait_ms = self
+                        .clock
+                        .global_instant()
+                        .saturating_duration_since(start)
+                        .as_millis() as u64;
+                    return Ok((observed_active_writer, wait_ms));
+                }
+                observed_active_writer = true;
+                Arc::clone(&entry.notify)
+            };
+
+            let now = self.clock.global_instant();
+            if now >= deadline {
+                return Err((observed_active_writer, 503));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            tokio::select! {
+                _ = notified.as_mut() => {}
+                _ = self.clock.sleep(remaining) => {
+                    return Err((observed_active_writer, 503));
+                }
+            }
+        }
     }
 
     fn is_capability_valid(&self, cap: &HeldWriteLockCapability) -> bool {
-        self.domains
+        let guard = self.domains.lock().expect("lock table poisoned");
+        guard
             .get(&(cap.pool_domain.clone(), cap.resource.clone()))
             .and_then(|e| e.writer.as_ref())
             .is_some_and(|(owner, fence)| owner == &cap.req_id && *fence == cap.fence_token)
     }
 
-    fn release_write(&mut self, cap: &HeldWriteLockCapability) {
-        if let Some(entry) = self
-            .domains
-            .get_mut(&(cap.pool_domain.clone(), cap.resource.clone()))
-            && entry
-                .writer
-                .as_ref()
-                .is_some_and(|(o, f)| o == &cap.req_id && *f == cap.fence_token)
-        {
-            entry.writer = None;
+    fn release_write(&self, cap: &HeldWriteLockCapability) {
+        let notify = {
+            let mut guard = self.domains.lock().expect("lock table poisoned");
+            guard
+                .get_mut(&(cap.pool_domain.clone(), cap.resource.clone()))
+                .and_then(|entry| {
+                    if entry
+                        .writer
+                        .as_ref()
+                        .is_some_and(|(o, f)| o == &cap.req_id && *f == cap.fence_token)
+                    {
+                        entry.writer = None;
+                        Some(Arc::clone(&entry.notify))
+                    } else {
+                        None
+                    }
+                })
+        };
+        if let Some(n) = notify {
+            n.notify_waiters();
         }
     }
 
-    /// Force-expire an active writer (modeling lease loss before inner commit).
-    fn force_expire_writer(&mut self, pool_domain: &str, resource: &str) {
-        if let Some(entry) = self
-            .domains
-            .get_mut(&(pool_domain.to_string(), resource.to_string()))
-        {
-            entry.writer = None;
+    fn release_read(&self, pool_domain: &str, resource: &str) {
+        let notify = {
+            let mut guard = self.domains.lock().expect("lock table poisoned");
+            guard
+                .get_mut(&(pool_domain.to_string(), resource.to_string()))
+                .map(|entry| {
+                    entry.readers = entry.readers.saturating_sub(1);
+                    Arc::clone(&entry.notify)
+                })
+        };
+        if let Some(n) = notify {
+            n.notify_waiters();
         }
     }
 
-    fn try_read_lock(&mut self, pool_domain: &str, resource: &str) -> Result<(), u16> {
-        let entry = self
-            .domains
-            .entry((pool_domain.to_string(), resource.to_string()))
-            .or_default();
-        if entry.writer.is_some() {
-            self.clock.advance(Duration::from_millis(LOCK_TIMEOUT_MS));
-            return Err(503);
-        }
-        entry.readers += 1;
-        Ok(())
-    }
-
-    fn release_read_lock(&mut self, pool_domain: &str, resource: &str) {
-        if let Some(entry) = self
-            .domains
-            .get_mut(&(pool_domain.to_string(), resource.to_string()))
-        {
-            entry.readers = entry.readers.saturating_sub(1);
+    fn force_expire_writer(&self, pool_domain: &str, resource: &str) {
+        let notify = {
+            let mut guard = self.domains.lock().expect("lock table poisoned");
+            guard
+                .get_mut(&(pool_domain.to_string(), resource.to_string()))
+                .map(|entry| {
+                    entry.writer = None;
+                    Arc::clone(&entry.notify)
+                })
+        };
+        if let Some(n) = notify {
+            n.notify_waiters();
         }
     }
 }
@@ -550,6 +627,8 @@ struct ReplMetaRecord {
     last_fence: u64,
 }
 
+type ReadLockOutcome = Result<(bool, u64), (bool, u16)>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WritebackOutcome {
     Updated,
@@ -558,9 +637,9 @@ enum WritebackOutcome {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn put_object_metadata_repl_writeback(
-    locks: &mut MultiPoolNamespaceLock,
-    meta_store: &mut BTreeMap<(String, String), ReplMetaRecord>,
+async fn put_object_metadata_repl_writeback(
+    locks: &AsyncMultiPoolNamespaceLock,
+    meta_store: &Arc<Mutex<BTreeMap<(String, String), ReplMetaRecord>>>,
     target_pool: &str,
     resource: &str,
     expected_version_id: &str,
@@ -579,7 +658,15 @@ fn put_object_metadata_repl_writeback(
         }
         cap.fence_token
     } else {
-        match locks.acquire_write(target_pool, resource, "inner-repl-writeback") {
+        match locks
+            .acquire_write(
+                target_pool,
+                resource,
+                "inner-repl-writeback",
+                Duration::from_millis(LOCK_TIMEOUT_MS + 1),
+            )
+            .await
+        {
             Ok(cap) => {
                 let f = cap.fence_token;
                 inner_acquired = Some(cap);
@@ -589,13 +676,21 @@ fn put_object_metadata_repl_writeback(
         }
     };
 
-    let outcome = match meta_store.get_mut(&(target_pool.to_string(), resource.to_string())) {
-        Some(rec) if rec.version_id == expected_version_id && active_fence >= rec.last_fence => {
-            rec.repl_status = new_status.to_string();
-            rec.last_fence = active_fence;
-            WritebackOutcome::Updated
+    // Model realistic 5ms metadata persistence I/O while lock is held.
+    locks.clock.sleep(Duration::from_millis(5)).await;
+
+    let outcome = {
+        let mut store = meta_store.lock().expect("meta_store poisoned");
+        match store.get_mut(&(target_pool.to_string(), resource.to_string())) {
+            Some(rec)
+                if rec.version_id == expected_version_id && active_fence >= rec.last_fence =>
+            {
+                rec.repl_status = new_status.to_string();
+                rec.last_fence = active_fence;
+                WritebackOutcome::Updated
+            }
+            _ => WritebackOutcome::StaleFenceOrVersionRejected,
         }
-        _ => WritebackOutcome::StaleFenceOrVersionRejected,
     };
 
     if let Some(cap) = inner_acquired {
@@ -613,24 +708,29 @@ pub async fn run_multipool_repl_lock_reentry_scenario(
     trace: &mut Vec<String>,
 ) -> u64 {
     let rng = SimRng::from_seed(seed ^ 0x3485_0002);
-    let clock = SimClock::new().with_auto_advance(true);
+    // Discrete-event clock (`auto_advance = false`) drives genuinely concurrent writer & reader tasks!
+    let sim_clock = SimClock::new().with_auto_advance(false);
+    let storage_clock = SimClock::new().with_auto_advance(true);
     let mut pool0 = SimCluster::new_with_shared_clock(
         topology,
         seed,
-        clock.clone(),
+        storage_clock.clone(),
         ClusterSimConfig {
+            auto_advance_clock: true,
+            disk_perf: None,
             buggify_prob: 0.0,
-            ..Default::default()
         },
     );
     pool0.probes = probes.clone();
+    let pool0 = Arc::new(pool0);
     let mut target = SimCluster::new_with_shared_clock(
         topology,
         seed.wrapping_add(10),
-        clock.clone(),
+        storage_clock,
         ClusterSimConfig {
+            auto_advance_clock: true,
+            disk_perf: None,
             buggify_prob: 0.0,
-            ..Default::default()
         },
     );
     target.probes = probes.clone();
@@ -653,194 +753,344 @@ pub async fn run_multipool_repl_lock_reentry_scenario(
         .await
         .expect("replicate v1 to target");
 
-    let mut locks = MultiPoolNamespaceLock::new(clock.clone());
-    let mut meta_store = BTreeMap::new();
-    meta_store.insert(
-        ("pool-0".to_string(), resource.clone()),
-        ReplMetaRecord {
-            version_id: put1.version_id.clone(),
-            payload_sha256: v1_sha.clone(),
-            repl_status: "PENDING".to_string(),
-            last_fence: 0,
-        },
-    );
-    meta_store.insert(
-        ("pool-1".to_string(), resource.clone()),
-        ReplMetaRecord {
-            version_id: put1.version_id.clone(),
-            payload_sha256: v1_sha.clone(),
-            repl_status: "PENDING".to_string(),
-            last_fence: 0,
-        },
-    );
+    let locks = AsyncMultiPoolNamespaceLock::new(sim_clock.clone());
+    let meta_store = Arc::new(Mutex::new(BTreeMap::from([
+        (
+            ("pool-0".to_string(), resource.clone()),
+            ReplMetaRecord {
+                version_id: put1.version_id.clone(),
+                payload_sha256: v1_sha.clone(),
+                repl_status: "PENDING".to_string(),
+                last_fence: 0,
+            },
+        ),
+        (
+            ("pool-1".to_string(), resource.clone()),
+            ReplMetaRecord {
+                version_id: put1.version_id.clone(),
+                payload_sha256: v1_sha.clone(),
+                repl_status: "PENDING".to_string(),
+                last_fence: 0,
+            },
+        ),
+    ])));
     let mut ops = 2u64;
 
-    // 1. Negative control: buggy inner forced re-lock deadlocks for 5001ms & causes concurrent HEAD/GET 503.
-    let t_before = clock.now_instant();
-    let outer_bug = locks
-        .acquire_write("pool-0", &resource, "req-83b5b9fb")
-        .expect("outer write lock");
-    let concurrent_head_during_bug = locks.try_read_lock("pool-0", &resource);
-    let buggy_wb = put_object_metadata_repl_writeback(
-        &mut locks,
-        &mut meta_store,
-        "pool-0",
-        &resource,
-        &put1.version_id,
-        "COMPLETED",
-        Some(&outer_bug),
-        true,
-    );
-    locks.release_write(&outer_bug);
-    let elapsed_bug_ms = clock
-        .now_instant()
-        .saturating_duration_since(t_before)
-        .as_millis();
+    // 1. Negative control (buggy #3485):
+    //    Task A acquires outer write lock on pool-0, sleeps 3ms, then inner write-back
+    //    forces write-lock re-entry and self-deadlocks for 5001ms.
+    //    Task B concurrently arrives at t=+2ms WHILE outer write lock is held, parks on
+    //    `acquire_read`, and times out at 5000ms returning HTTP 503!
+    let neg_wb_res: Arc<Mutex<Option<(WritebackOutcome, u64)>>> = Arc::new(Mutex::new(None));
+    let neg_rd_res: Arc<Mutex<Option<ReadLockOutcome>>> = Arc::new(Mutex::new(None));
+    {
+        let locks_w = locks.clone();
+        let meta_w = Arc::clone(&meta_store);
+        let res_w = resource.clone();
+        let vid_w = put1.version_id.clone();
+        let out_w = Arc::clone(&neg_wb_res);
+        tokio::spawn(async move {
+            let t0 = locks_w.clock.global_instant();
+            let outer = locks_w
+                .acquire_write("pool-0", &res_w, "req-83b5b9fb", Duration::from_secs(5))
+                .await
+                .expect("outer write lock");
+            locks_w.clock.sleep(Duration::from_millis(3)).await;
+            let wb = put_object_metadata_repl_writeback(
+                &locks_w,
+                &meta_w,
+                "pool-0",
+                &res_w,
+                &vid_w,
+                "COMPLETED",
+                Some(&outer),
+                true,
+            )
+            .await;
+            locks_w.release_write(&outer);
+            let held_ms = locks_w
+                .clock
+                .global_instant()
+                .saturating_duration_since(t0)
+                .as_millis() as u64;
+            *out_w.lock().unwrap() = Some((wb, held_ms));
+        });
+
+        let locks_r = locks.clone();
+        let res_r = resource.clone();
+        let out_r = Arc::clone(&neg_rd_res);
+        tokio::spawn(async move {
+            // Arrive at t=+2ms, strictly while Task A holds the outer write lock!
+            locks_r.clock.sleep(Duration::from_millis(2)).await;
+            let rd = locks_r
+                .acquire_read("pool-0", &res_r, Duration::from_millis(LOCK_TIMEOUT_MS))
+                .await;
+            if rd.is_ok() {
+                locks_r.release_read("pool-0", &res_r);
+            }
+            *out_r.lock().unwrap() = Some(rd);
+        });
+    }
+    let neg_driven = sim_clock
+        .drive_until(Duration::from_secs(15), || {
+            neg_wb_res.lock().unwrap().is_some() && neg_rd_res.lock().unwrap().is_some()
+        })
+        .await;
+    let neg_wb = neg_wb_res.lock().unwrap().take();
+    let neg_rd = neg_rd_res.lock().unwrap().take();
     ops += 2;
 
-    let neg_ok = buggy_wb == WritebackOutcome::LockTimeout503
-        && concurrent_head_during_bug == Err(503)
-        && elapsed_bug_ms >= u128::from(LOCK_TIMEOUT_MS);
+    let neg_ok = neg_driven
+        && matches!(neg_wb, Some((WritebackOutcome::LockTimeout503, held_ms)) if held_ms >= LOCK_TIMEOUT_MS)
+        && matches!(neg_rd, Some(Err((true, 503))));
     probes.always(
         "backlog3485.negative_control_reproduces_503_deadlock",
         neg_ok,
-        json!({"wb": format!("{buggy_wb:?}"), "head": format!("{concurrent_head_during_bug:?}"), "elapsed_ms": elapsed_bug_ms}),
+        json!({"wb": format!("{neg_wb:?}"), "concurrent_read": format!("{neg_rd:?}")}),
     );
     if !neg_ok {
         oracle.record_violation(
             "backlog3485_negative_control",
             &resource,
-            "negative control failed to reproduce lock re-entry 503 deadlock",
+            format!("negative control failed to reproduce concurrent 503 deadlock: wb={neg_wb:?}, rd={neg_rd:?}"),
         );
     }
 
-    // 2. Fixed Case A (Multi-pool same domain): inner reuses valid outer write lock -> zero stall, 200 GET/HEAD!
-    let t_fixed = clock.now_instant();
-    let outer_fixed = locks
-        .acquire_write("pool-0", &resource, "req-fixed-same-domain")
-        .expect("outer write lock");
-    let fixed_wb = put_object_metadata_repl_writeback(
-        &mut locks,
-        &mut meta_store,
-        "pool-0",
-        &resource,
-        &put1.version_id,
-        "COMPLETED",
-        Some(&outer_fixed),
-        false,
-    );
-    locks.release_write(&outer_fixed);
-    let elapsed_fixed_ms = clock
-        .now_instant()
-        .saturating_duration_since(t_fixed)
-        .as_millis();
+    // 2. Fixed Case A (Multi-pool same domain pool-0):
+    //    Task A holds outer write lock on pool-0; Task B concurrently arrives at t=+2ms
+    //    WHILE outer write lock is STILL HELD (`observed_active_writer == true`), parks
+    //    waiting for release, and wakes immediately once Task A's inner capability-reusing
+    //    write-back completes (~8ms), reading bit-exact v1 with HTTP 200 (zero 503)!
+    let fix_wb_res: Arc<Mutex<Option<(WritebackOutcome, u64)>>> = Arc::new(Mutex::new(None));
+    let fix_rd_res: Arc<Mutex<Option<(bool, u64, bool)>>> = Arc::new(Mutex::new(None));
+    {
+        let locks_w = locks.clone();
+        let meta_w = Arc::clone(&meta_store);
+        let res_w = resource.clone();
+        let vid_w = put1.version_id.clone();
+        let out_w = Arc::clone(&fix_wb_res);
+        tokio::spawn(async move {
+            let t0 = locks_w.clock.global_instant();
+            let outer = locks_w
+                .acquire_write(
+                    "pool-0",
+                    &res_w,
+                    "req-fixed-same-domain",
+                    Duration::from_secs(5),
+                )
+                .await
+                .expect("outer write lock");
+            locks_w.clock.sleep(Duration::from_millis(3)).await;
+            let wb = put_object_metadata_repl_writeback(
+                &locks_w,
+                &meta_w,
+                "pool-0",
+                &res_w,
+                &vid_w,
+                "COMPLETED",
+                Some(&outer),
+                false,
+            )
+            .await;
+            locks_w.release_write(&outer);
+            let held_ms = locks_w
+                .clock
+                .global_instant()
+                .saturating_duration_since(t0)
+                .as_millis() as u64;
+            *out_w.lock().unwrap() = Some((wb, held_ms));
+        });
 
-    let head_ok = locks.try_read_lock("pool-0", &resource).is_ok();
-    let got_v1 = pool0.get_object(&via, bucket, key).await;
-    locks.release_read_lock("pool-0", &resource);
+        let locks_r = locks.clone();
+        let res_r = resource.clone();
+        let pool0_r = Arc::clone(&pool0);
+        let via_r = via.clone();
+        let expected_sha = v1_sha.clone();
+        let out_r = Arc::clone(&fix_rd_res);
+        tokio::spawn(async move {
+            // Arrive at t=+2ms strictly WHILE Task A holds the outer write lock!
+            locks_r.clock.sleep(Duration::from_millis(2)).await;
+            let res = match locks_r
+                .acquire_read("pool-0", &res_r, Duration::from_millis(LOCK_TIMEOUT_MS))
+                .await
+            {
+                Ok((observed_writer, wait_ms)) => {
+                    let body_ok = pool0_r
+                        .get_object(&via_r, bucket, key)
+                        .await
+                        .is_ok_and(|g| sha256_hex(&g.payload) == expected_sha);
+                    locks_r.release_read("pool-0", &res_r);
+                    (observed_writer, wait_ms, body_ok)
+                }
+                Err((observed_writer, _)) => (observed_writer, LOCK_TIMEOUT_MS, false),
+            };
+            *out_r.lock().unwrap() = Some(res);
+        });
+    }
+    let fix_driven = sim_clock
+        .drive_until(Duration::from_secs(10), || {
+            fix_wb_res.lock().unwrap().is_some() && fix_rd_res.lock().unwrap().is_some()
+        })
+        .await;
+    let fix_wb = fix_wb_res.lock().unwrap().take();
+    let fix_rd = fix_rd_res.lock().unwrap().take();
     ops += 2;
 
-    let same_domain_ok = fixed_wb == WritebackOutcome::Updated
-        && elapsed_fixed_ms < 50
-        && head_ok
-        && got_v1
-            .as_ref()
-            .is_ok_and(|g| sha256_hex(&g.payload) == v1_sha)
-        && meta_store[&("pool-0".to_string(), resource.clone())].repl_status == "COMPLETED";
+    let same_domain_ok = fix_driven
+        && matches!(fix_wb, Some((WritebackOutcome::Updated, held_ms)) if held_ms < 50)
+        && matches!(fix_rd, Some((true, wait_ms, true)) if wait_ms < 50)
+        && meta_store.lock().unwrap()[&("pool-0".to_string(), resource.clone())].repl_status
+            == "COMPLETED";
     probes.always(
         "backlog3485.same_domain_reuses_held_write_lock_no_503",
         same_domain_ok,
-        json!({"elapsed_ms": elapsed_fixed_ms, "head_ok": head_ok}),
+        json!({"wb": format!("{fix_wb:?}"), "concurrent_read": format!("{fix_rd:?}")}),
     );
     if !same_domain_ok {
         oracle.record_violation(
             "backlog3485_same_domain",
             &resource,
-            format!("same-domain write-back failed: wb={fixed_wb:?}, elapsed={elapsed_fixed_ms}ms"),
+            format!("same-domain concurrent write-back/read failed: wb={fix_wb:?}, rd={fix_rd:?}"),
         );
     }
 
-    // 3. Fixed Case B (Multi-pool cross domain pool-0 -> pool-1) & Case C (direct single-pool call).
-    let outer_pool0 = locks
-        .acquire_write("pool-0", &resource, "req-cross-domain")
-        .expect("outer pool-0 lock");
-    let cross_wb = put_object_metadata_repl_writeback(
-        &mut locks,
-        &mut meta_store,
-        "pool-1",
-        &resource,
-        &put1.version_id,
-        "COMPLETED",
-        Some(&outer_pool0),
-        false,
-    );
-    locks.release_write(&outer_pool0);
-    let direct_wb = put_object_metadata_repl_writeback(
-        &mut locks,
-        &mut meta_store,
-        "pool-0",
-        &resource,
-        &put1.version_id,
-        "COMPLETED_DIRECT",
-        None,
-        false,
-    );
+    // 3. Fixed Case B (Multi-pool cross domain pool-0 -> pool-1) & Case C (direct single-pool call)
+    //    executed concurrently with a reader on pool-1.
+    let cross_done: Arc<Mutex<Option<(WritebackOutcome, WritebackOutcome, bool)>>> =
+        Arc::new(Mutex::new(None));
+    {
+        let locks_c = locks.clone();
+        let meta_c = Arc::clone(&meta_store);
+        let res_c = resource.clone();
+        let vid_c = put1.version_id.clone();
+        let out_c = Arc::clone(&cross_done);
+        tokio::spawn(async move {
+            let outer_pool0 = locks_c
+                .acquire_write("pool-0", &res_c, "req-cross-domain", Duration::from_secs(5))
+                .await
+                .expect("outer pool-0 lock");
+            let cross_wb = put_object_metadata_repl_writeback(
+                &locks_c,
+                &meta_c,
+                "pool-1",
+                &res_c,
+                &vid_c,
+                "COMPLETED",
+                Some(&outer_pool0),
+                false,
+            )
+            .await;
+            locks_c.release_write(&outer_pool0);
+            let direct_wb = put_object_metadata_repl_writeback(
+                &locks_c,
+                &meta_c,
+                "pool-0",
+                &res_c,
+                &vid_c,
+                "COMPLETED_DIRECT",
+                None,
+                false,
+            )
+            .await;
+            let p1_read_ok = locks_c
+                .acquire_read("pool-1", &res_c, Duration::from_secs(5))
+                .await
+                .is_ok();
+            if p1_read_ok {
+                locks_c.release_read("pool-1", &res_c);
+            }
+            *out_c.lock().unwrap() = Some((cross_wb, direct_wb, p1_read_ok));
+        });
+    }
+    let cross_driven = sim_clock
+        .drive_until(Duration::from_secs(5), || {
+            cross_done.lock().unwrap().is_some()
+        })
+        .await;
+    let cross_res = cross_done.lock().unwrap().take();
     ops += 2;
 
-    let cross_direct_ok = cross_wb == WritebackOutcome::Updated
-        && direct_wb == WritebackOutcome::Updated
-        && meta_store[&("pool-1".to_string(), resource.clone())].repl_status == "COMPLETED";
+    let cross_direct_ok = cross_driven
+        && matches!(
+            cross_res,
+            Some((WritebackOutcome::Updated, WritebackOutcome::Updated, true))
+        )
+        && meta_store.lock().unwrap()[&("pool-1".to_string(), resource.clone())].repl_status
+            == "COMPLETED";
     probes.always(
         "backlog3485.cross_domain_and_direct_acquire_cleanly",
         cross_direct_ok,
-        json!({"cross": format!("{cross_wb:?}"), "direct": format!("{direct_wb:?}")}),
+        json!({"res": format!("{cross_res:?}")}),
     );
     if !cross_direct_ok {
         oracle.record_violation(
             "backlog3485_cross_direct",
             &resource,
-            "cross-domain or direct write-back failed",
+            format!("cross-domain or direct write-back failed: {cross_res:?}"),
         );
     }
 
     // 4. Fixed Case D: Lost lease or concurrent v2 overwrite MUST reject stale v1 status write-back!
-    let stale_outer = locks
-        .acquire_write("pool-0", &resource, "req-stale-v1")
-        .expect("acquire for v1");
-    locks.force_expire_writer("pool-0", &resource);
-
-    // Concurrent v2 overwrite acquires fresh lock & commits.
-    let v2_lock = locks
-        .acquire_write("pool-0", &resource, "req-v2-overwrite")
-        .expect("v2 lock after v1 expiry");
     let put2 = pool0
         .put_object(&via, bucket, key, &v2_payload, PutConditions::default())
         .await
         .expect("commit v2");
-    meta_store.insert(
-        ("pool-0".to_string(), resource.clone()),
-        ReplMetaRecord {
-            version_id: put2.version_id.clone(),
-            payload_sha256: v2_sha.clone(),
-            repl_status: "PENDING".to_string(),
-            last_fence: v2_lock.fence_token,
-        },
-    );
-    locks.release_write(&v2_lock);
+    let stale_done: Arc<Mutex<Option<WritebackOutcome>>> = Arc::new(Mutex::new(None));
+    {
+        let locks_s = locks.clone();
+        let meta_s = Arc::clone(&meta_store);
+        let res_s = resource.clone();
+        let v1_id = put1.version_id.clone();
+        let v2_id = put2.version_id.clone();
+        let v2_sha_s = v2_sha.clone();
+        let out_s = Arc::clone(&stale_done);
+        tokio::spawn(async move {
+            let stale_outer = locks_s
+                .acquire_write("pool-0", &res_s, "req-stale-v1", Duration::from_secs(5))
+                .await
+                .expect("acquire for v1");
+            locks_s.force_expire_writer("pool-0", &res_s);
 
-    let stale_wb = put_object_metadata_repl_writeback(
-        &mut locks,
-        &mut meta_store,
-        "pool-0",
-        &resource,
-        &put1.version_id,
-        "COMPLETED",
-        Some(&stale_outer),
-        false,
-    );
-    let stale_rejected = stale_wb == WritebackOutcome::StaleFenceOrVersionRejected
-        && meta_store[&("pool-0".to_string(), resource.clone())].version_id == put2.version_id
-        && meta_store[&("pool-0".to_string(), resource.clone())].repl_status == "PENDING";
+            let v2_lock = locks_s
+                .acquire_write("pool-0", &res_s, "req-v2-overwrite", Duration::from_secs(5))
+                .await
+                .expect("v2 lock after v1 expiry");
+            meta_s.lock().unwrap().insert(
+                ("pool-0".to_string(), res_s.clone()),
+                ReplMetaRecord {
+                    version_id: v2_id,
+                    payload_sha256: v2_sha_s,
+                    repl_status: "PENDING".to_string(),
+                    last_fence: v2_lock.fence_token,
+                },
+            );
+            locks_s.release_write(&v2_lock);
+
+            let stale_wb = put_object_metadata_repl_writeback(
+                &locks_s,
+                &meta_s,
+                "pool-0",
+                &res_s,
+                &v1_id,
+                "COMPLETED",
+                Some(&stale_outer),
+                false,
+            )
+            .await;
+            *out_s.lock().unwrap() = Some(stale_wb);
+        });
+    }
+    let _ = sim_clock
+        .drive_until(Duration::from_secs(5), || {
+            stale_done.lock().unwrap().is_some()
+        })
+        .await;
+    let stale_wb = stale_done.lock().unwrap().take();
+    let stale_rejected = stale_wb == Some(WritebackOutcome::StaleFenceOrVersionRejected)
+        && meta_store.lock().unwrap()[&("pool-0".to_string(), resource.clone())].version_id
+            == put2.version_id
+        && meta_store.lock().unwrap()[&("pool-0".to_string(), resource.clone())].repl_status
+            == "PENDING";
     probes.always(
         "backlog3485.stale_fence_writeback_cannot_clobber_newer_version",
         stale_rejected,
@@ -859,27 +1109,44 @@ pub async fn run_multipool_repl_lock_reentry_scenario(
         .put_object(&via, bucket, key, &v2_payload, PutConditions::default())
         .await
         .expect("replicate v2 to target");
-    let v2_wb_lock = locks
-        .acquire_write("pool-0", &resource, "req-v2-wb")
-        .expect("v2 wb lock");
-    let v2_wb = put_object_metadata_repl_writeback(
-        &mut locks,
-        &mut meta_store,
-        "pool-0",
-        &resource,
-        &put2.version_id,
-        "COMPLETED",
-        Some(&v2_wb_lock),
-        false,
-    );
-    locks.release_write(&v2_wb_lock);
+    let v2_done: Arc<Mutex<Option<WritebackOutcome>>> = Arc::new(Mutex::new(None));
+    {
+        let locks_v2 = locks.clone();
+        let meta_v2 = Arc::clone(&meta_store);
+        let res_v2 = resource.clone();
+        let v2_id = put2.version_id.clone();
+        let out_v2 = Arc::clone(&v2_done);
+        tokio::spawn(async move {
+            let v2_wb_lock = locks_v2
+                .acquire_write("pool-0", &res_v2, "req-v2-wb", Duration::from_secs(5))
+                .await
+                .expect("v2 wb lock");
+            let wb = put_object_metadata_repl_writeback(
+                &locks_v2,
+                &meta_v2,
+                "pool-0",
+                &res_v2,
+                &v2_id,
+                "COMPLETED",
+                Some(&v2_wb_lock),
+                false,
+            )
+            .await;
+            locks_v2.release_write(&v2_wb_lock);
+            *out_v2.lock().unwrap() = Some(wb);
+        });
+    }
+    let _ = sim_clock
+        .drive_until(Duration::from_secs(5), || v2_done.lock().unwrap().is_some())
+        .await;
+    let v2_wb = v2_done.lock().unwrap().take();
 
     let nodes = pool0.topology.node_ids();
     let restart_node = nodes[nodes.len() - 1].clone();
     pool0.crash_node(&restart_node);
     pool0.restart_node(&restart_node);
 
-    let mut all_nodes_ok = v2_wb == WritebackOutcome::Updated;
+    let mut all_nodes_ok = v2_wb == Some(WritebackOutcome::Updated);
     for node in &nodes {
         let got_src = pool0.get_object(node, bucket, key).await;
         let got_dst = target.get_object(node, bucket, key).await;
@@ -911,15 +1178,8 @@ pub async fn run_multipool_repl_lock_reentry_scenario(
 
 // ===========================================================================
 // 3. rustfs/backlog#3478: Replication Read-Proxy Bypasses Local DeleteMarker
+//    Backed strictly by durable `SimCluster` media with ZERO volatile version maps
 // ===========================================================================
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct VersionEntry {
-    version_id: String,
-    storage_key: String,
-    is_delete_marker: bool,
-    payload_sha256: Option<String>,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ProxyReadResponse {
@@ -936,10 +1196,14 @@ enum ProxyReadResponse {
     },
 }
 
+/// Durable-only replicated site wrapper: holds NO volatile version shadow map.
+/// Every read/write/delete-marker inspects and mutates `SimCluster` durable drives
+/// directly, and [`Self::cold_restart`] discards the entire `SimCluster` instance
+/// and reopens from crash-rebooted durable media via [`SimCluster::reopen`].
 struct ReplicatedSite {
+    topology: TopologySpec,
     cluster: SimCluster,
     via: String,
-    versions: BTreeMap<(String, String), Vec<VersionEntry>>,
 }
 
 impl ReplicatedSite {
@@ -947,74 +1211,108 @@ impl ReplicatedSite {
         let cluster = clean_cluster(topology, seed, probes);
         let via = cluster.topology.node_ids()[0].clone();
         Self {
+            topology,
             cluster,
             via,
-            versions: BTreeMap::new(),
         }
     }
 
-    async fn put_version(&mut self, bucket: &str, key: &str, payload: &[u8]) -> VersionEntry {
+    fn version_data_key(key: &str, version_id: &str) -> String {
+        format!("__v__/{key}/{version_id}")
+    }
+
+    fn version_dm_key(key: &str, version_id: &str) -> String {
+        format!("__dm__/{key}/{version_id}")
+    }
+
+    /// Commit a new live version on durable `SimCluster` drives and store its
+    /// immutable versioned copy durably at `__v__/{key}/{version_id}`.
+    async fn put_version(&self, bucket: &str, key: &str, payload: &[u8]) -> String {
         let put = self
             .cluster
             .put_object(&self.via, bucket, key, payload, PutConditions::default())
             .await
-            .expect("site put");
-        let storage_key = format!("__v__/{key}/{}", put.version_id);
-        let _ = self
-            .cluster
+            .expect("site put head");
+        let ver_key = Self::version_data_key(key, &put.version_id);
+        self.cluster
             .put_object(
                 &self.via,
                 bucket,
-                &storage_key,
+                &ver_key,
                 payload,
                 PutConditions::default(),
             )
             .await
-            .expect("site put version copy");
-        let entry = VersionEntry {
-            version_id: put.version_id,
-            storage_key,
-            is_delete_marker: false,
-            payload_sha256: Some(put.payload_sha256),
-        };
-        self.versions
-            .entry((bucket.to_string(), key.to_string()))
-            .or_default()
-            .push(entry.clone());
-        entry
+            .expect("site put durable version copy");
+        put.version_id
     }
 
-    async fn put_delete_marker(&mut self, bucket: &str, key: &str) -> VersionEntry {
+    /// Replicate an explicit version ID from source onto this target site's durable media.
+    async fn put_replicated_version(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: &str,
+        payload: &[u8],
+    ) {
+        self.cluster
+            .put_object(&self.via, bucket, key, payload, PutConditions::default())
+            .await
+            .expect("target put head");
+        let ver_key = Self::version_data_key(key, version_id);
+        self.cluster
+            .put_object(
+                &self.via,
+                bucket,
+                &ver_key,
+                payload,
+                PutConditions::default(),
+            )
+            .await
+            .expect("target put durable version copy");
+    }
+
+    /// Evict a historical version copy from local durable storage (e.g. only on target).
+    async fn evict_local_version_copy(&self, bucket: &str, key: &str, version_id: &str) {
+        let ver_key = Self::version_data_key(key, version_id);
+        self.cluster
+            .delete_object(&self.via, bucket, &ver_key)
+            .await
+            .expect("evict local version copy");
+    }
+
+    /// Commit a durable `DeleteMarker` as the latest `xl.meta` on `SimCluster`
+    /// and persist its durable marker record at `__dm__/{key}/{version_id}`.
+    async fn put_delete_marker(&self, bucket: &str, key: &str) -> String {
         let del = self
             .cluster
             .delete_object(&self.via, bucket, key)
             .await
             .expect("site delete marker");
-        let entry = VersionEntry {
-            version_id: del.version_id,
-            storage_key: String::new(),
-            is_delete_marker: true,
-            payload_sha256: None,
-        };
-        self.versions
-            .entry((bucket.to_string(), key.to_string()))
-            .or_default()
-            .push(entry.clone());
-        entry
+        let dm_key = Self::version_dm_key(key, &del.version_id);
+        self.cluster
+            .put_object(
+                &self.via,
+                bucket,
+                &dm_key,
+                b"delete-marker",
+                PutConditions::default(),
+            )
+            .await
+            .expect("site put durable delete marker record");
+        del.version_id
     }
 
-    fn latest_version(&self, bucket: &str, key: &str) -> Option<&VersionEntry> {
-        self.versions
-            .get(&(bucket.to_string(), key.to_string()))
-            .and_then(|v| v.last())
+    /// Simulate a full cold cluster restart: discard the entire in-memory process
+    /// and reopen strictly over crash-rebooted durable media!
+    fn cold_restart(&mut self, seed: u64, probes: ProbeRegistry) {
+        let media = self.cluster.media();
+        let mut reopened = SimCluster::reopen(self.topology, seed, &media);
+        reopened.probes = probes;
+        self.cluster = reopened;
     }
 
-    fn find_version(&self, bucket: &str, key: &str, version_id: &str) -> Option<&VersionEntry> {
-        self.versions
-            .get(&(bucket.to_string(), key.to_string()))
-            .and_then(|v| v.iter().find(|e| e.version_id == version_id))
-    }
-
+    /// Read directly from durable `SimCluster` quorum storage (zero volatile state).
     async fn read_local(
         &self,
         bucket: &str,
@@ -1022,20 +1320,42 @@ impl ReplicatedSite {
         version_id: Option<&str>,
     ) -> ProxyReadResponse {
         match version_id {
-            Some(vid) => match self.find_version(bucket, key, vid) {
-                None => ProxyReadResponse::NotFound404 {
+            Some(vid) => {
+                let dm_key = Self::version_dm_key(key, vid);
+                if matches!(
+                    self.cluster.inspect_object_state(&self.via, bucket, &dm_key).await,
+                    Ok(Some(meta)) if !meta.is_delete_marker
+                ) {
+                    return ProxyReadResponse::MethodNotAllowed405 {
+                        delete_marker: true,
+                    };
+                }
+                let ver_key = Self::version_data_key(key, vid);
+                match self.cluster.get_object(&self.via, bucket, &ver_key).await {
+                    Ok(g) => ProxyReadResponse::Ok200 {
+                        version_id: vid.to_string(),
+                        payload_sha256: sha256_hex(&g.payload),
+                        served_from: "local",
+                    },
+                    Err(_) => ProxyReadResponse::NotFound404 {
+                        delete_marker: false,
+                    },
+                }
+            }
+            None => match self
+                .cluster
+                .inspect_object_state(&self.via, bucket, key)
+                .await
+            {
+                Ok(None) => ProxyReadResponse::NotFound404 {
                     delete_marker: false,
                 },
-                Some(v) if v.is_delete_marker => ProxyReadResponse::MethodNotAllowed405 {
+                Ok(Some(meta)) if meta.is_delete_marker => ProxyReadResponse::NotFound404 {
                     delete_marker: true,
                 },
-                Some(v) => match self
-                    .cluster
-                    .get_object(&self.via, bucket, &v.storage_key)
-                    .await
-                {
+                Ok(Some(meta)) => match self.cluster.get_object(&self.via, bucket, key).await {
                     Ok(g) => ProxyReadResponse::Ok200 {
-                        version_id: v.version_id.clone(),
+                        version_id: meta.version_id,
                         payload_sha256: sha256_hex(&g.payload),
                         served_from: "local",
                     },
@@ -1043,23 +1363,8 @@ impl ReplicatedSite {
                         delete_marker: false,
                     },
                 },
-            },
-            None => match self.latest_version(bucket, key) {
-                None => ProxyReadResponse::NotFound404 {
+                Err(_) => ProxyReadResponse::NotFound404 {
                     delete_marker: false,
-                },
-                Some(v) if v.is_delete_marker => ProxyReadResponse::NotFound404 {
-                    delete_marker: true,
-                },
-                Some(v) => match self.cluster.get_object(&self.via, bucket, key).await {
-                    Ok(g) => ProxyReadResponse::Ok200 {
-                        version_id: v.version_id.clone(),
-                        payload_sha256: sha256_hex(&g.payload),
-                        served_from: "local",
-                    },
-                    Err(_) => ProxyReadResponse::NotFound404 {
-                        delete_marker: false,
-                    },
                 },
             },
         }
@@ -1083,8 +1388,8 @@ async fn read_with_replication_proxy(
         ProxyReadResponse::Ok200 { .. } => local,
         ProxyReadResponse::MethodNotAllowed405 { .. } => local,
         ProxyReadResponse::NotFound404 { delete_marker } => {
-            // Fixed #3478 guard: an authoritative local latest DeleteMarker MUST NOT
-            // fall through to the remote replication target!
+            // Fixed #3478 guard: an authoritative durable local latest DeleteMarker
+            // MUST NOT fall through to the remote replication target!
             if delete_marker && !buggy_ignore_local_delete_marker {
                 return ProxyReadResponse::NotFound404 {
                     delete_marker: true,
@@ -1116,7 +1421,7 @@ pub async fn run_repl_read_proxy_delete_marker_scenario(
 ) -> u64 {
     let rng = SimRng::from_seed(seed ^ 0x3478_0003);
     let mut source = ReplicatedSite::new(topology, seed, probes.clone());
-    let mut target = ReplicatedSite::new(topology, seed.wrapping_add(100), probes.clone());
+    let target = ReplicatedSite::new(topology, seed.wrapping_add(100), probes.clone());
     let bucket = "upgrade-replication";
     let key = "history/2";
     let missing_key = "target-only/keep";
@@ -1129,55 +1434,22 @@ pub async fn run_repl_read_proxy_delete_marker_scenario(
     let target_only_sha = sha256_hex(&target_only_bytes);
 
     // 1. Seed v1 on source and replicate to target; also seed a target-only key.
-    let src_v1 = source.put_version(bucket, key, &v1_bytes).await;
-    // Target receives v1 with identical version ID.
-    let dst_storage_key = format!("__v__/{key}/{}", src_v1.version_id);
+    let src_v1_id = source.put_version(bucket, key, &v1_bytes).await;
     target
-        .cluster
-        .put_object(
-            &target.via,
-            bucket,
-            key,
-            &v1_bytes,
-            PutConditions::default(),
-        )
-        .await
-        .expect("target put v1");
-    target
-        .cluster
-        .put_object(
-            &target.via,
-            bucket,
-            &dst_storage_key,
-            &v1_bytes,
-            PutConditions::default(),
-        )
-        .await
-        .expect("target put v1 copy");
-    target
-        .versions
-        .entry((bucket.to_string(), key.to_string()))
-        .or_default()
-        .push(VersionEntry {
-            version_id: src_v1.version_id.clone(),
-            storage_key: dst_storage_key,
-            is_delete_marker: false,
-            payload_sha256: Some(v1_sha.clone()),
-        });
+        .put_replicated_version(bucket, key, &src_v1_id, &v1_bytes)
+        .await;
     let _ = target
         .put_version(bucket, missing_key, &target_only_bytes)
         .await;
 
-    // Simulate v1 evicted from source local version copy (only on target) to test historical version proxy.
+    // Evict local v1 copy on source durable storage so reading v1 genuinely exercises target proxy.
     source
-        .versions
-        .get_mut(&(bucket.to_string(), key.to_string()))
-        .expect("versions")
-        .retain(|e| e.version_id != src_v1.version_id);
+        .evict_local_version_copy(bucket, key, &src_v1_id)
+        .await;
 
-    // 2. Target stops; source writes v2 and then creates latest unversioned DeleteMarker v3.
-    let src_v2 = source.put_version(bucket, key, &v2_bytes).await;
-    let src_dm = source.put_delete_marker(bucket, key).await;
+    // 2. Target stops; source writes v2 and commits latest unversioned DeleteMarker v3 on durable media.
+    let src_v2_id = source.put_version(bucket, key, &v2_bytes).await;
+    let src_dm_id = source.put_delete_marker(bucket, key).await;
     let mut ops = 5u64;
 
     // 3. Target returns BEFORE receiving DeleteMarker v3.
@@ -1205,31 +1477,24 @@ pub async fn run_repl_read_proxy_delete_marker_scenario(
         );
     }
 
-    // 4. Fixed proxy MUST respect local latest DeleteMarker -> 404 for both direct and proxied GET/HEAD,
-    //    and 405 when explicitly requesting the DeleteMarker version ID!
+    // 4. Fixed proxy reads durable `SimCluster` storage -> 404 before AND after cold reopen!
     let direct_unver =
         read_with_replication_proxy(&source, &target, bucket, key, None, false, false).await;
     let proxied_unver =
         read_with_replication_proxy(&source, &target, bucket, key, None, true, false).await;
-    let versioned_dm = read_with_replication_proxy(
-        &source,
-        &target,
-        bucket,
-        key,
-        Some(&src_dm.version_id),
-        true,
-        false,
-    )
-    .await;
+    let versioned_dm =
+        read_with_replication_proxy(&source, &target, bucket, key, Some(&src_dm_id), true, false)
+            .await;
 
-    // Restart every node in source cluster and verify 404 persists across full cluster restart!
-    for node in source.cluster.topology.node_ids() {
-        source.cluster.crash_node(&node);
-        source.cluster.restart_node(&node);
-    }
+    // Cold cluster restart: throw away the entire in-memory `SimCluster` process and reopen
+    // strictly over crash-rebooted durable media!
+    source.cold_restart(seed.wrapping_add(200), probes.clone());
     let proxied_after_restart =
         read_with_replication_proxy(&source, &target, bucket, key, None, true, false).await;
-    ops += 4;
+    let versioned_dm_after_restart =
+        read_with_replication_proxy(&source, &target, bucket, key, Some(&src_dm_id), true, false)
+            .await;
+    ops += 5;
 
     let dm_404_ok = direct_unver
         == ProxyReadResponse::NotFound404 {
@@ -1249,25 +1514,29 @@ pub async fn run_repl_read_proxy_delete_marker_scenario(
         json!({
             "direct": format!("{direct_unver:?}"),
             "proxied": format!("{proxied_unver:?}"),
-            "after_restart": format!("{proxied_after_restart:?}")
+            "after_cold_reopen": format!("{proxied_after_restart:?}")
         }),
     );
     if !dm_404_ok {
         oracle.record_violation(
             "backlog3478_delete_marker_bypass",
             key,
-            "read-proxy bypassed local latest DeleteMarker",
+            "read-proxy bypassed durable local latest DeleteMarker",
         );
     }
 
     let dm_405_ok = versioned_dm
         == ProxyReadResponse::MethodNotAllowed405 {
             delete_marker: true,
-        };
+        }
+        && versioned_dm_after_restart
+            == ProxyReadResponse::MethodNotAllowed405 {
+                delete_marker: true,
+            };
     probes.always(
         "backlog3478.versioned_delete_marker_returns_405",
         dm_405_ok,
-        json!({"versioned_dm": format!("{versioned_dm:?}")}),
+        json!({"before": format!("{versioned_dm:?}"), "after": format!("{versioned_dm_after_restart:?}")}),
     );
     if !dm_405_ok {
         oracle.record_violation(
@@ -1277,27 +1546,14 @@ pub async fn run_repl_read_proxy_delete_marker_scenario(
         );
     }
 
-    // 5. Historical version reads (local v2 & proxied v1) AND truly missing key proxy STILL work!
-    let read_v2 = read_with_replication_proxy(
-        &source,
-        &target,
-        bucket,
-        key,
-        Some(&src_v2.version_id),
-        true,
-        false,
-    )
-    .await;
-    let read_v1_proxied = read_with_replication_proxy(
-        &source,
-        &target,
-        bucket,
-        key,
-        Some(&src_v1.version_id),
-        true,
-        false,
-    )
-    .await;
+    // 5. Historical version reads (local durable v2 & proxied v1) AND truly missing key proxy
+    //    STILL work cleanly after cold restart!
+    let read_v2 =
+        read_with_replication_proxy(&source, &target, bucket, key, Some(&src_v2_id), true, false)
+            .await;
+    let read_v1_proxied =
+        read_with_replication_proxy(&source, &target, bucket, key, Some(&src_v1_id), true, false)
+            .await;
     let read_missing_proxied =
         read_with_replication_proxy(&source, &target, bucket, missing_key, None, true, false).await;
     ops += 3;
@@ -1325,11 +1581,11 @@ pub async fn run_repl_read_proxy_delete_marker_scenario(
         oracle.record_violation(
             "backlog3478_legitimate_proxy",
             key,
-            "legitimate historical version or truly-missing key proxy regressed",
+            "legitimate historical version or truly-missing key proxy regressed after cold restart",
         );
     }
 
-    // 6. Replicate DeleteMarker to target -> both sides converge to 404.
+    // 6. Replicate DeleteMarker to target -> both sides converge to durable 404.
     let _ = target.put_delete_marker(bucket, key).await;
     let target_direct = target.read_local(bucket, key, None).await;
     let conv_ok = target_direct
@@ -1387,9 +1643,7 @@ struct ListedPartSummary {
 struct MultiPoolRebalanceEnv {
     pools: Vec<SimCluster>,
     pool_states: Vec<PoolState>,
-    /// Tracks which pool owns each active multipart upload and its staged part summaries.
     upload_pool_map: BTreeMap<String, (usize, String, String, BTreeMap<u32, ListedPartSummary>)>,
-    /// Tracks which pool currently holds each `(bucket, key)` object.
     object_locations: BTreeMap<(String, String), usize>,
 }
 
@@ -1441,12 +1695,11 @@ impl MultiPoolRebalanceEnv {
         let bytes = serde_json::to_vec(&sidecar).expect("serialize incarnation sidecar");
         let path = bucket_incarnation_path(bucket);
         for pool in &self.pools {
-            write_durable_file_all_drives(pool, &path, &bytes).await;
+            write_durable_metadata_all_drives(pool, &path, &bytes).await;
         }
         sidecar
     }
 
-    /// Enumerate candidate pools when resolving an existing multipart upload (`ListParts`).
     fn candidate_pools_for_existing_upload(&self, buggy_exclude_rebalancing: bool) -> Vec<usize> {
         self.pool_states
             .iter()
@@ -1474,7 +1727,6 @@ impl MultiPoolRebalanceEnv {
         if !candidates.contains(owner_pool) {
             return Err("NoSuchUpload");
         }
-        // Verify staged part artifacts physically exist on the owning pool's durable media.
         if self.pools[*owner_pool].count_multipart_artifacts(upload_id) == 0 {
             return Err("NoSuchUpload");
         }
@@ -1503,7 +1755,6 @@ pub async fn run_rebalance_mpu_incarnation_scenario(
         let key = format!("hist/obj-{i}");
         let v1 = deterministic_payload(&rng, 512 + i * 64);
         let v2 = deterministic_payload(&rng, 768 + i * 64);
-        // Preserve historical v1 key + latest v2 key.
         let v1_key = format!("__ver__/{key}/v1");
         env.pools[0]
             .put_object(&via0, bucket, &v1_key, &v1, PutConditions::default())
@@ -1576,7 +1827,6 @@ pub async fn run_rebalance_mpu_incarnation_scenario(
         .await;
     env.pool_states[0] = PoolState::RebalancingSource;
 
-    // Migrate the first half of objects from Pool 0 -> Pool 1 while Pool 0 remains actively rebalancing.
     let all_keys: Vec<String> = expected_hashes.keys().cloned().collect();
     let split = all_keys.len() / 2;
     let mut migrated_to_pool1 = BTreeSet::new();
@@ -1639,7 +1889,6 @@ pub async fn run_rebalance_mpu_incarnation_scenario(
     env.pools[0].crash_node(&owner_node);
     env.pools[0].restart_node(&owner_node);
     if env.pools[0].topology.nodes == 1 {
-        // Single-node topologies must wait out Gray & Cheriton post-crash lease recovery grace.
         env.pools[0]
             .clock
             .advance(Duration::from_millis(DEFAULT_MAX_LEASE_TTL_MS + 1));
@@ -1868,5 +2117,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn backlog3478_cold_reopen_reads_durable_delete_marker_without_volatile_state() {
+        let topo = TopologyKind::ThreeByTwo.spec();
+        let probes = ProbeRegistry::new();
+        let mut site = ReplicatedSite::new(topo, 3478, probes.clone());
+        let v1_id = site.put_version("bkt", "k", b"durable-v1").await;
+        let dm_id = site.put_delete_marker("bkt", "k").await;
+
+        // Completely replace the in-memory `SimCluster` with a reopened instance over durable media.
+        site.cold_restart(9999, probes);
+
+        assert_eq!(
+            site.read_local("bkt", "k", None).await,
+            ProxyReadResponse::NotFound404 {
+                delete_marker: true
+            }
+        );
+        assert_eq!(
+            site.read_local("bkt", "k", Some(&dm_id)).await,
+            ProxyReadResponse::MethodNotAllowed405 {
+                delete_marker: true
+            }
+        );
+        assert!(matches!(
+            site.read_local("bkt", "k", Some(&v1_id)).await,
+            ProxyReadResponse::Ok200 { .. }
+        ));
     }
 }

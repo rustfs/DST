@@ -598,6 +598,10 @@ pub struct SimDataScanner {
     pub leader_epoch: u64,
     pub cycle: u64,
     pub summary: SimScannerSummary,
+    /// Latest usage-state bootstrap status observed by [`Self::run_cycle`] (`rustfs/backlog#3489`).
+    pub last_usage_bootstrap_status: crate::scanner::UsageBootstrapStatus,
+    /// When `true`, step 8 durably persists `.rustfs.sys/buckets/.usage.v2.json` across drives.
+    pub persist_usage_v2_floor: bool,
 }
 
 impl SimDataScanner {
@@ -650,6 +654,8 @@ impl SimDataScanner {
                 sources,
                 ..Default::default()
             },
+            last_usage_bootstrap_status: crate::scanner::UsageBootstrapStatus::Ready,
+            persist_usage_v2_floor: false,
         }
     }
 
@@ -1005,6 +1011,18 @@ impl SimDataScanner {
 
         // Order buckets fairly with per-bucket checkpoint resume so a huge bucket never starves others.
         let mut bucket_order: Vec<String> = discovered_by_bucket.keys().cloned().collect();
+        let usage_bootstrap =
+            crate::scanner::inspect_cluster_usage_bootstrap(&self.site_a, &bucket_order);
+        self.last_usage_bootstrap_status = usage_bootstrap.clone();
+        if usage_bootstrap != crate::scanner::UsageBootstrapStatus::Ready {
+            self.src_mut(ScannerWorkSource::Usage).failed += 1;
+            self.summary.published_usage.clear();
+            lock_client.release(&lease).await;
+            trace.push(format!(
+                "cycle={cycle_id} usage_bootstrap_blocked={usage_bootstrap:?}"
+            ));
+            return ops;
+        }
         if let Some(resume_b) = self.bucket_checkpoints.keys().next().cloned()
             && let Some(pos) = bucket_order.iter().position(|b| b == &resume_b)
         {
@@ -1128,6 +1146,16 @@ impl SimDataScanner {
                     snap.certified_epoch = self.leader_epoch;
                 }
                 self.summary.published_usage = self.completed_bucket_usage.clone();
+                if self.persist_usage_v2_floor {
+                    let encoded = serde_json::to_vec(&self.summary.published_usage)
+                        .expect("serialize published_usage v2 floor");
+                    crate::scanner::write_durable_metadata_all_drives(
+                        &self.site_a,
+                        crate::scanner::V2_DATA_USAGE_OBJECT_NAME,
+                        &encoded,
+                    )
+                    .await;
+                }
                 self.src_mut(ScannerWorkSource::Usage).executed +=
                     self.summary.published_usage.len() as u64;
             }
