@@ -32,9 +32,10 @@ use crate::enterprise_data::{
     run_capacity_quota_scenario, run_on_demand_migration_scenario, run_s3_tables_scenario,
 };
 use crate::gaps::{
-    run_conditional_etag_scenario, run_ec0_fail_closed_scenario, run_ec1_heal_scenario,
-    run_format_bootstrap_scenario, run_lock_congestion_scenario, run_peer_dns_bootstrap_scenario,
-    run_sse_key_routing_scenario, run_suspended_versioning_scenario,
+    run_conditional_etag_scenario, run_delete_legacy_ambiguous_scenario,
+    run_ec0_fail_closed_scenario, run_ec1_heal_scenario, run_format_bootstrap_scenario,
+    run_lock_congestion_scenario, run_peer_dns_bootstrap_scenario, run_sse_key_routing_scenario,
+    run_suspended_versioning_scenario,
 };
 use crate::governance::{
     run_lifecycle_expiration_scenario, run_lifecycle_tag_scenario,
@@ -215,6 +216,8 @@ pub enum ScenarioKind {
     ReplReadProxyDeleteMarker,
     /// Active rebalance must keep in-flight Multipart `ListParts` visible on source pools and admit legacy buckets lacking an incarnation sidecar (rustfs/backlog#3475, #3476).
     RebalanceMpuIncarnation,
+    /// Finished delete TxA + unjournaled 1/12 legacy xl.meta.bkp TxB parks MRF in blocked_delete_legacy_ambiguous, suppresses duplicate repair events, and converges on post-resolution recheck (rustfs/rustfs#9669).
+    DeleteLegacyAmbiguous,
 }
 
 impl ScenarioKind {
@@ -313,7 +316,7 @@ impl ScenarioKind {
         ScenarioKind::PoolHotReloadDecommission,
     ];
 
-    pub const GAPS: [ScenarioKind; 15] = [
+    pub const GAPS: [ScenarioKind; 16] = [
         ScenarioKind::Ec0FailClosed,
         ScenarioKind::SuspendedVersioning,
         ScenarioKind::PostObjectSts,
@@ -329,6 +332,7 @@ impl ScenarioKind {
         ScenarioKind::MultipoolReplLockReentry,
         ScenarioKind::ReplReadProxyDeleteMarker,
         ScenarioKind::RebalanceMpuIncarnation,
+        ScenarioKind::DeleteLegacyAmbiguous,
     ];
 
     pub const BACKLOG_REGRESSIONS: [ScenarioKind; 4] = [
@@ -338,7 +342,7 @@ impl ScenarioKind {
         ScenarioKind::RebalanceMpuIncarnation,
     ];
 
-    pub const ALL: [ScenarioKind; 59] = [
+    pub const ALL: [ScenarioKind; 60] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -398,6 +402,7 @@ impl ScenarioKind {
         ScenarioKind::MultipoolReplLockReentry,
         ScenarioKind::ReplReadProxyDeleteMarker,
         ScenarioKind::RebalanceMpuIncarnation,
+        ScenarioKind::DeleteLegacyAmbiguous,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -463,6 +468,7 @@ impl ScenarioKind {
             Self::MultipoolReplLockReentry => "multipool-repl-lock-reentry",
             Self::ReplReadProxyDeleteMarker => "repl-read-proxy-delete-marker",
             Self::RebalanceMpuIncarnation => "rebalance-mpu-incarnation",
+            Self::DeleteLegacyAmbiguous => "delete-legacy-ambiguous",
         }
     }
 
@@ -644,6 +650,9 @@ impl ScenarioKind {
             }
             Self::RebalanceMpuIncarnation => {
                 "[backlog#3475/#3476] Active rebalance preserves in-flight Multipart ListParts across owner restarts and admits legacy buckets missing incarnation sidecar"
+            }
+            Self::DeleteLegacyAmbiguous => {
+                "[#9669] Finished delete TxA + 1/12 unjournaled xl.meta.bkp TxB parks MRF in blocked_delete_legacy_ambiguous, suppresses duplicate repair events, and converges on recheck"
             }
         }
     }
@@ -1262,6 +1271,16 @@ async fn run_scenario_async(
         }
         ScenarioKind::RebalanceMpuIncarnation => {
             ops = run_rebalance_mpu_incarnation_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::DeleteLegacyAmbiguous => {
+            ops = run_delete_legacy_ambiguous_scenario(
                 topology,
                 seed,
                 cluster.probes.clone(),

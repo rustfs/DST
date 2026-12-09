@@ -23,8 +23,8 @@ use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 59);
-    assert_eq!(ScenarioKind::GAPS.len(), 15);
+    assert_eq!(ScenarioKind::ALL.len(), 60);
+    assert_eq!(ScenarioKind::GAPS.len(), 16);
     assert_eq!(ScenarioKind::CORE.len(), 9);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
     assert_eq!(ScenarioKind::SCANNER.len(), 11);
@@ -719,4 +719,52 @@ fn reliability_gate_scenarios_pass_deterministically_with_required_probes() {
             }
         }
     }
+}
+
+#[test]
+fn delete_legacy_ambiguous_verifies_issue_9669_probes_deterministically() {
+    let required = [
+        "delete_legacy_ambiguous.txa_receipts_and_txb_backup_preserved",
+        "delete_legacy_ambiguous.exact_recovery_surfaces_legacy_ambiguous_and_stops_requeue",
+        "delete_legacy_ambiguous.keyed_heal_storage_repair_op_emitted_and_deduplicated",
+        "delete_legacy_ambiguous.mrf_parked_rejects_risk_acceptance_and_stops_redispatch",
+        "delete_legacy_ambiguous.restart_reinspect_and_post_resolution_recheck_converge",
+        "delete_legacy_ambiguous.mutants_unparked_loop_and_backup_loss_rejected",
+    ];
+    let mut traces = std::collections::BTreeSet::new();
+    for topo in [
+        TopologyKind::FourByFour,
+        TopologyKind::ThreeByTwo,
+        TopologyKind::FourByTwo,
+    ] {
+        for seed in 1..=5u64 {
+            let first = run_scenario(ScenarioKind::DeleteLegacyAmbiguous, topo, seed);
+            let second = run_scenario(ScenarioKind::DeleteLegacyAmbiguous, topo, seed);
+            assert!(
+                first.passed,
+                "DeleteLegacyAmbiguous failed on {topo} seed={seed}: {:?}",
+                first.violations
+            );
+            assert_eq!(
+                first, second,
+                "non-determinism in DeleteLegacyAmbiguous ({topo} seed={seed})"
+            );
+            if seed == 1 {
+                traces.insert(first.trace_sha256.clone());
+            }
+            for probe_id in required {
+                let stats = first
+                    .probes
+                    .get(probe_id)
+                    .unwrap_or_else(|| panic!("missing probe {probe_id}"));
+                assert!(stats.pass_count > 0, "{probe_id} was not hit");
+                assert_eq!(stats.fail_count, 0, "{probe_id} had failures");
+            }
+        }
+    }
+    assert_eq!(
+        traces.len(),
+        3,
+        "each topology must drive a distinct cluster execution trace"
+    );
 }
