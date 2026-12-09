@@ -20,8 +20,9 @@ use rustfs_dst_sim::ecstore::{
     PutConditions, SimCluster, SimCompressionCluster, SsecCustomerKey, StoreError, crc32_hex,
 };
 use rustfs_dst_sim::ephyra_harness::{
-    EphyraConfig, MultiSetScaleCluster, ReplayCase, S3SimOp, Shrinker, StatefulOpGenerator,
-    StatefulS3ExplorerOracle, TargetAmplificationExplorer, filter_replay_cases, load_replay_corpus,
+    EphyraConfig, ListAmplificationParams, MultiSetScaleCluster, ReplayCase, S3SimOp, Shrinker,
+    StatefulOpGenerator, StatefulS3ExplorerOracle, TargetAmplificationExplorer,
+    filter_replay_cases, load_replay_corpus,
 };
 use rustfs_dst_sim::erasure::{RangeError, RangeSpec, sha256_hex};
 use rustfs_dst_sim::lock::{BatchLockMode, BatchLockRequest, SimBatchLockManager};
@@ -338,6 +339,35 @@ async fn ephyra_target_amplification_explorer_bounded() {
     );
     assert!(report.worst_list_amplification > 0.0);
     assert!(report.worst_churn_ops_per_mutation > 0.0);
+
+    // Regression: paginated `ListObjectsV2` real disk I/O ops per returned key must stay
+    // sub-quadratic (constant/bounded as N grows from 16 to 64 objects with `max_keys = 1`).
+    let small_amp =
+        TargetAmplificationExplorer::measure_list_amplification(&ListAmplificationParams {
+            prefix_depth: 2,
+            fanout_dirs: 8,
+            live_keys: 16,
+            tombstone_ratio_pct: 50,
+            max_keys: 1,
+            use_delimiter: false,
+        })
+        .await
+        .expect("small list amplification");
+    let large_amp =
+        TargetAmplificationExplorer::measure_list_amplification(&ListAmplificationParams {
+            prefix_depth: 2,
+            fanout_dirs: 8,
+            live_keys: 64,
+            tombstone_ratio_pct: 50,
+            max_keys: 1,
+            use_delimiter: false,
+        })
+        .await
+        .expect("large list amplification");
+    assert!(
+        large_amp <= small_amp * 1.5 + 2.0,
+        "paginated list disk amplification regressed super-linearly: small={small_amp:.2}, large={large_amp:.2}"
+    );
 }
 
 #[tokio::test]
@@ -529,6 +559,67 @@ async fn compression_tracker_eliminates_shutdown_lock_storm_and_lost_updates() {
             compression_operations_total: 16,
         }
     );
+
+    // 5. Concurrent `shutdown_flush_node` MUST wait for an in-flight `flush_node_background`
+    //    (even after `persist_node_inner` has cleared `dirty`/`pending_delta`), and must flush
+    //    any delta rolled back if the in-flight background flush fails or is cancelled.
+    {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
+        // 5a: Background flush completes cleanly -> shutdown waits until persisted.
+        let race_ok =
+            SimCompressionCluster::new(&["n01".to_string()], CompressionPersistMode::FixedDeltaCas);
+        race_ok.record_on_node("n01", 500, 200, 1_000);
+        let mut bg_fut = pin!(race_ok.flush_node_background("n01"));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(bg_fut.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(race_ok.is_node_in_flight("n01"));
+        assert!(!race_ok.is_node_dirty("n01"));
+
+        let mut sd_fut = pin!(race_ok.shutdown_flush_node("n01"));
+        assert!(
+            matches!(sd_fut.as_mut().poll(&mut cx), Poll::Pending),
+            "shutdown_flush_node must not return early while background flush is in flight"
+        );
+        bg_fut.await.unwrap();
+        sd_fut.await.unwrap();
+        assert_eq!(
+            race_ok.backend_total(),
+            CompressionTotalInfo {
+                original_bytes_total: 500,
+                compressed_bytes_total: 200,
+                compression_operations_total: 1,
+            }
+        );
+
+        // 5b: Background flush is cancelled (rolls back delta) -> waiting shutdown persists it.
+        let race_cancel =
+            SimCompressionCluster::new(&["n01".to_string()], CompressionPersistMode::FixedDeltaCas);
+        race_cancel.record_on_node("n01", 750, 300, 1_000);
+        let mut sd_fut = pin!(race_cancel.shutdown_flush_node("n01"));
+        {
+            let mut bg_fut = pin!(race_cancel.flush_node_background("n01"));
+            assert!(matches!(bg_fut.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(
+                matches!(sd_fut.as_mut().poll(&mut cx), Poll::Pending),
+                "shutdown_flush_node must wait while cancelled-to-be background flush holds in_flight"
+            );
+        }
+        // `bg_fut` dropped -> rolled back `pending_delta` & released `in_flight`.
+        sd_fut.await.unwrap();
+        assert!(!race_cancel.is_node_dirty("n01"));
+        assert!(!race_cancel.is_node_in_flight("n01"));
+        assert_eq!(
+            race_cancel.backend_total(),
+            CompressionTotalInfo {
+                original_bytes_total: 750,
+                compressed_bytes_total: 300,
+                compression_operations_total: 1,
+            }
+        );
+    }
 }
 
 #[tokio::test]

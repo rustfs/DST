@@ -1495,6 +1495,110 @@ pub struct TargetAmplificationReport {
 pub struct TargetAmplificationExplorer;
 
 impl TargetAmplificationExplorer {
+    fn sample_list_params(rng: &SimRng) -> ListAmplificationParams {
+        ListAmplificationParams {
+            prefix_depth: 1 + rng.gen_range_usize(5),
+            fanout_dirs: 2 + rng.gen_range_usize(12),
+            live_keys: 8 + rng.gen_range_usize(18),
+            tombstone_ratio_pct: 20 + rng.gen_range_usize(68),
+            max_keys: 1 + rng.gen_range_usize(2),
+            use_delimiter: rng.gen_bool(0.25),
+        }
+    }
+
+    fn mutate_list_params(cur: &ListAmplificationParams, rng: &SimRng) -> ListAmplificationParams {
+        if rng.gen_bool(0.2) {
+            return Self::sample_list_params(rng);
+        }
+        let mut next = cur.clone();
+        let mutations = 1 + rng.gen_range_usize(2);
+        for _ in 0..mutations {
+            match rng.gen_range_usize(6) {
+                0 => {
+                    let step = if rng.gen_bool(0.5) { 1isize } else { -1isize };
+                    next.prefix_depth = ((next.prefix_depth as isize) + step).clamp(1, 5) as usize;
+                }
+                1 => {
+                    let mag = 1 + rng.gen_range_usize(3) as isize;
+                    let delta = if rng.gen_bool(0.5) { mag } else { -mag };
+                    next.fanout_dirs = ((next.fanout_dirs as isize) + delta).clamp(2, 13) as usize;
+                }
+                2 => {
+                    let mag = 2 + rng.gen_range_usize(5) as isize;
+                    let delta = if rng.gen_bool(0.5) { mag } else { -mag };
+                    next.live_keys = ((next.live_keys as isize) + delta).clamp(8, 25) as usize;
+                }
+                3 => {
+                    let mag = 5 + rng.gen_range_usize(12) as isize;
+                    let delta = if rng.gen_bool(0.5) { mag } else { -mag };
+                    next.tombstone_ratio_pct =
+                        ((next.tombstone_ratio_pct as isize) + delta).clamp(20, 87) as usize;
+                }
+                4 => {
+                    next.max_keys = if next.max_keys == 1 { 2 } else { 1 };
+                }
+                _ => {
+                    next.use_delimiter = !next.use_delimiter;
+                }
+            }
+        }
+        if next == *cur {
+            next.tombstone_ratio_pct = (next.tombstone_ratio_pct + 7).clamp(20, 87);
+            if next == *cur {
+                next.live_keys = if next.live_keys < 25 {
+                    next.live_keys + 2
+                } else {
+                    next.live_keys - 2
+                };
+            }
+        }
+        next
+    }
+
+    fn sample_churn_params(rng: &SimRng) -> DeleteChurnParams {
+        DeleteChurnParams {
+            key_count: 2 + rng.gen_range_usize(4),
+            overwrite_rounds: 2 + rng.gen_range_usize(4),
+            payload_bytes: if rng.gen_bool(0.35) {
+                1024
+            } else {
+                64 + rng.gen_range_usize(512)
+            },
+        }
+    }
+
+    fn mutate_churn_params(cur: &DeleteChurnParams, rng: &SimRng) -> DeleteChurnParams {
+        if rng.gen_bool(0.2) {
+            return Self::sample_churn_params(rng);
+        }
+        let mut next = cur.clone();
+        match rng.gen_range_usize(3) {
+            0 => {
+                let step = if rng.gen_bool(0.5) { 1isize } else { -1isize };
+                next.key_count = ((next.key_count as isize) + step).clamp(2, 5) as usize;
+            }
+            1 => {
+                let step = if rng.gen_bool(0.5) { 1isize } else { -1isize };
+                next.overwrite_rounds =
+                    ((next.overwrite_rounds as isize) + step).clamp(2, 5) as usize;
+            }
+            _ => {
+                let mag = 64 + rng.gen_range_usize(256) as isize;
+                let delta = if rng.gen_bool(0.5) { mag } else { -mag };
+                next.payload_bytes =
+                    ((next.payload_bytes as isize) + delta).clamp(64, 1024) as usize;
+            }
+        }
+        if next == *cur {
+            next.overwrite_rounds = if next.overwrite_rounds < 5 {
+                next.overwrite_rounds + 1
+            } else {
+                2
+            };
+        }
+        next
+    }
+
     /// Search for worst-case `ListObjectsV2` (`max_keys=1..2`, tombstones, prefix fanout) and
     /// `DELETE_CHURN` amplification over `SimCluster`, asserting bounded amplification invariants.
     pub async fn explore(
@@ -1502,27 +1606,25 @@ impl TargetAmplificationExplorer {
         iterations: usize,
     ) -> Result<TargetAmplificationReport, String> {
         let rng = SimRng::from_seed(seed);
-        let mut best_list_amp = 0.0f64;
-        let mut max_objects_tested = 0usize;
-        let mut best_list_params = ListAmplificationParams {
+        let initial_list = ListAmplificationParams {
             prefix_depth: 3,
             fanout_dirs: 6,
-            live_keys: 8,
-            tombstone_ratio_pct: 50,
+            live_keys: 14,
+            tombstone_ratio_pct: 60,
             max_keys: 1,
             use_delimiter: false,
         };
+        let mut max_objects_tested = initial_list.live_keys
+            + (initial_list.live_keys * initial_list.tombstone_ratio_pct)
+                / (100 - initial_list.tombstone_ratio_pct).max(1);
+        let initial_list_amp = Self::measure_list_amplification(&initial_list).await?;
+        let mut best_list_amp = initial_list_amp;
+        let mut best_list_params = initial_list.clone();
+        let mut cur_list = initial_list;
+        let mut cur_list_amp = initial_list_amp;
 
-        let mut cur_list = best_list_params.clone();
         for _ in 0..iterations.max(1) {
-            let candidate = ListAmplificationParams {
-                prefix_depth: 1 + rng.gen_range_usize(5),
-                fanout_dirs: 2 + rng.gen_range_usize(12),
-                live_keys: 8 + rng.gen_range_usize(18),
-                tombstone_ratio_pct: 20 + rng.gen_range_usize(68),
-                max_keys: 1 + rng.gen_range_usize(2),
-                use_delimiter: rng.gen_bool(0.25),
-            };
+            let candidate = Self::mutate_list_params(&cur_list, &rng);
             let total_objects = candidate.live_keys
                 + (candidate.live_keys * candidate.tombstone_ratio_pct)
                     / (100 - candidate.tombstone_ratio_pct).max(1);
@@ -1531,39 +1633,40 @@ impl TargetAmplificationExplorer {
             if amp >= best_list_amp {
                 best_list_amp = amp;
                 best_list_params = candidate.clone();
-                cur_list = candidate;
-            } else if rng.gen_bool(0.2) {
-                cur_list = candidate;
             }
-            let _ = &cur_list;
+            if amp >= cur_list_amp || rng.gen_bool(0.15) {
+                cur_list = candidate;
+                cur_list_amp = amp;
+            }
         }
 
-        let mut best_churn_amp = 0.0f64;
-        let mut best_churn_params = DeleteChurnParams {
+        let initial_churn = DeleteChurnParams {
             key_count: 3,
             overwrite_rounds: 3,
             payload_bytes: 256,
         };
+        let initial_churn_amp = Self::measure_delete_churn_amplification(&initial_churn).await?;
+        let mut best_churn_amp = initial_churn_amp;
+        let mut best_churn_params = initial_churn.clone();
+        let mut cur_churn = initial_churn;
+        let mut cur_churn_amp = initial_churn_amp;
+
         for _ in 0..iterations.max(1) {
-            let candidate = DeleteChurnParams {
-                key_count: 2 + rng.gen_range_usize(4),
-                overwrite_rounds: 2 + rng.gen_range_usize(4),
-                payload_bytes: if rng.gen_bool(0.35) {
-                    1024
-                } else {
-                    64 + rng.gen_range_usize(512)
-                },
-            };
+            let candidate = Self::mutate_churn_params(&cur_churn, &rng);
             let amp = Self::measure_delete_churn_amplification(&candidate).await?;
             if amp >= best_churn_amp {
                 best_churn_amp = amp;
-                best_churn_params = candidate;
+                best_churn_params = candidate.clone();
+            }
+            if amp >= cur_churn_amp || rng.gen_bool(0.15) {
+                cur_churn = candidate;
+                cur_churn_amp = amp;
             }
         }
 
         // Bounded amplification invariants:
-        // - List scan amplification per returned key must stay bounded linearly by
-        //   (1 + tombstone_ratio) * drive_count * bounded_factor (never O(N^2)).
+        // - List disk I/O ops & scan amplification per returned key (normalized per drive)
+        //   must stay bounded linearly by (1 + tombstone_ratio) * bounded_factor (never O(N^2)).
         // - Delete churn disk I/O ops per logical mutation stay bounded by O(total_drives).
         let bounded_list_ok = best_list_amp <= 160.0;
         let bounded_churn_ok = best_churn_amp <= 48.0;
@@ -1579,9 +1682,18 @@ impl TargetAmplificationExplorer {
         })
     }
 
-    async fn measure_list_amplification(params: &ListAmplificationParams) -> Result<f64, String> {
+    pub async fn measure_list_amplification(
+        params: &ListAmplificationParams,
+    ) -> Result<f64, String> {
         let topology = TopologySpec::new("3x2", 3, 2);
-        let cluster = SimCluster::new(topology, 7001);
+        let cluster = SimCluster::new_with_config(
+            topology,
+            7001,
+            ClusterSimConfig {
+                disk_perf: Some(DiskPerfConfig::hdd_default()),
+                ..Default::default()
+            },
+        );
         let bucket = "perf-list-bkt";
         let via = "n1";
 
@@ -1610,6 +1722,7 @@ impl TargetAmplificationExplorer {
                 live_expected += 1;
             }
         }
+        cluster.reset_all_disk_metrics();
 
         let mut token = None;
         let mut returned_total = 0usize;
@@ -1653,10 +1766,17 @@ impl TargetAmplificationExplorer {
                 "list pagination lost keys: got {returned_total} expected {live_expected}"
             ));
         }
+        let metrics = cluster.aggregate_disk_metrics();
+        let disk_ops = metrics.fg_ops_total.saturating_add(metrics.bg_ops_total);
+        if disk_ops == 0 {
+            return Err("list amplification measurement observed zero disk ops".to_string());
+        }
         let denom = returned_total.max(1) as f64;
-        // Per-drive scanned entries normalized by drive_count
+        // Measure real simulated disk I/O ops (`list_dir` + `read_file`) per drive alongside
+        // scanned entries so O(N^2) directory-tree re-walks are caught immediately.
+        let normalized_disk_ops = (disk_ops as f64) / (topology.total_drives as f64);
         let normalized_scans = (total_scanned as f64) / (topology.total_drives as f64);
-        Ok(normalized_scans / denom)
+        Ok(normalized_disk_ops.max(normalized_scans) / denom)
     }
 
     async fn measure_delete_churn_amplification(params: &DeleteChurnParams) -> Result<f64, String> {

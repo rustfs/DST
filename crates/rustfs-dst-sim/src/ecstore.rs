@@ -45,7 +45,8 @@ use rustfs_dst_runtime::rng::{RngSource, SimRng};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1674,39 +1675,121 @@ impl NodeRpcServer {
             }
         };
 
-        let bucket_prefix = format!("{}/", req.bucket);
-        let start_dir = match req.prefix.rsplit_once('/') {
-            Some((sub, _)) if !sub.is_empty() => format!("{}/{sub}", req.bucket),
-            _ => req.bucket.clone(),
-        };
-        let mut stack = match disk.list_dir(&start_dir).await {
-            Ok(entries) => {
-                if start_dir != req.bucket && entries.iter().any(|e| e == "xl.meta") {
-                    Vec::new()
-                } else {
-                    entries
-                        .into_iter()
-                        .map(|e| format!("{start_dir}/{e}"))
-                        .collect::<Vec<_>>()
+        let can_subtree_match = |rel_key: &str| -> bool {
+            if !req.prefix.is_empty()
+                && !rel_key.starts_with(&req.prefix)
+                && !(req.prefix.starts_with(rel_key)
+                    && req.prefix.as_bytes().get(rel_key.len()) == Some(&b'/'))
+            {
+                return false;
+            }
+            let rel_slash = format!("{rel_key}/");
+            if let Some(bound) = req.key_after.as_deref()
+                && rel_slash.as_str() < bound
+                && !bound.starts_with(rel_slash.as_str())
+            {
+                return false;
+            }
+            if let Some(m) = req.marker.as_deref() {
+                if rel_slash.as_str() < m && !m.starts_with(rel_slash.as_str()) {
+                    return false;
+                }
+                if !req.delimiter.is_empty() && rel_key.starts_with(&req.prefix) {
+                    if let Some(folded) =
+                        folded_listing_prefix(rel_key, &req.prefix, &req.delimiter)
+                    {
+                        if folded <= m {
+                            return false;
+                        }
+                    } else if let Some(folded_desc) =
+                        folded_listing_prefix(&rel_slash, &req.prefix, &req.delimiter)
+                        && rel_key <= m
+                        && folded_desc <= m
+                    {
+                        return false;
+                    }
                 }
             }
-            Err(DiskError::NotFound(_) | DiskError::InvalidPath(_)) => Vec::new(),
-            Err(e) => return Err(NetError::Io(e.to_string())),
+            true
         };
-        // Check if `start_dir` itself is an object dir (has `xl.meta`, e.g., when prefix ends in `/`,
-        // its key won't start with `prefix`, so only subdirs matter; if `start_dir == req.bucket`, it's a bucket dir).
-        let mut candidate_keys: Vec<(String, String)> = Vec::new();
-        while let Some(dir) = stack.pop() {
+
+        let (start_dir, start_rel_prefix) = match req.prefix.rsplit_once('/') {
+            Some((sub, _)) if !sub.is_empty() => {
+                (format!("{}/{sub}", req.bucket), format!("{sub}/"))
+            }
+            _ => (req.bucket.clone(), String::new()),
+        };
+        let mut heap: BinaryHeap<Reverse<String>> = BinaryHeap::new();
+        match disk.list_dir(&start_dir).await {
+            Ok(entries) => {
+                if !(start_dir != req.bucket && entries.iter().any(|e| e == "xl.meta")) {
+                    for child in entries {
+                        if child == "xl.meta.bkp"
+                            || (child.starts_with(DELETE_RECEIPT_PREFIX)
+                                && child.ends_with(".json"))
+                        {
+                            continue;
+                        }
+                        let child_rel = format!("{start_rel_prefix}{child}");
+                        if can_subtree_match(&child_rel) {
+                            heap.push(Reverse(child_rel));
+                        }
+                    }
+                }
+            }
+            Err(DiskError::NotFound(_) | DiskError::InvalidPath(_)) => {}
+            Err(e) => return Err(NetError::Io(e.to_string())),
+        }
+
+        let mut metas = Vec::new();
+        let mut seen_live_entries = BTreeSet::new();
+        let mut truncated = false;
+        let mut last_key = None;
+
+        while let Some(Reverse(rel_key)) = heap.pop() {
+            let dir = format!("{}/{rel_key}", req.bucket);
             let entries = match disk.list_dir(&dir).await {
                 Ok(entries) => entries,
                 Err(DiskError::NotFound(_) | DiskError::InvalidPath(_)) => continue,
                 Err(e) => return Err(NetError::Io(e.to_string())),
             };
             if entries.iter().any(|e| e == "xl.meta") {
-                if let Some(key) = dir.strip_prefix(&bucket_prefix)
-                    && passes_filter(key)
+                if !passes_filter(&rel_key) {
+                    continue;
+                }
+                if let Some(limit) = req.max_entries
+                    && seen_live_entries.len() >= limit
                 {
-                    candidate_keys.push((key.to_string(), format!("{dir}/xl.meta")));
+                    truncated = true;
+                    break;
+                }
+                let meta_path = format!("{dir}/xl.meta");
+                if let Some(bytes) = read_file_optional(disk, &meta_path).await?
+                    && let Ok(meta) = serde_json::from_slice::<XlMeta>(&bytes)
+                    && !all_watermarks
+                        .get(&meta.key)
+                        .is_some_and(|&wm_gen| wm_gen >= meta.generation)
+                {
+                    last_key = Some(meta.key.clone());
+                    let counts_as_live = !meta.is_delete_marker;
+                    let entry_key = if counts_as_live {
+                        folded_listing_prefix(&meta.key, &req.prefix, &req.delimiter)
+                            .unwrap_or(&meta.key)
+                            .to_string()
+                    } else {
+                        String::new()
+                    };
+                    metas.push(meta);
+                    if counts_as_live {
+                        seen_live_entries.insert(entry_key);
+                        if let Some(limit) = req.max_entries
+                            && seen_live_entries.len() >= limit
+                            && !heap.is_empty()
+                        {
+                            truncated = true;
+                            break;
+                        }
+                    }
                 }
                 continue;
             }
@@ -1716,42 +1799,9 @@ impl NodeRpcServer {
                 {
                     continue;
                 }
-                stack.push(format!("{dir}/{child}"));
-            }
-        }
-        candidate_keys.sort_by(|a, b| a.0.cmp(&b.0));
-
-        let mut metas = Vec::new();
-        let mut seen_live_entries = BTreeSet::new();
-        let mut truncated = false;
-        let mut last_key = None;
-        let total_candidates = candidate_keys.len();
-        for (idx, (_key, meta_path)) in candidate_keys.into_iter().enumerate() {
-            if let Some(bytes) = read_file_optional(disk, &meta_path).await?
-                && let Ok(meta) = serde_json::from_slice::<XlMeta>(&bytes)
-                && !all_watermarks
-                    .get(&meta.key)
-                    .is_some_and(|&wm_gen| wm_gen >= meta.generation)
-            {
-                last_key = Some(meta.key.clone());
-                let counts_as_live = !meta.is_delete_marker;
-                let entry_key = if counts_as_live {
-                    folded_listing_prefix(&meta.key, &req.prefix, &req.delimiter)
-                        .unwrap_or(&meta.key)
-                        .to_string()
-                } else {
-                    String::new()
-                };
-                metas.push(meta);
-                if counts_as_live {
-                    seen_live_entries.insert(entry_key);
-                    if let Some(limit) = req.max_entries
-                        && seen_live_entries.len() >= limit
-                        && idx + 1 < total_candidates
-                    {
-                        truncated = true;
-                        break;
-                    }
+                let child_rel = format!("{rel_key}/{child}");
+                if can_subtree_match(&child_rel) {
+                    heap.push(Reverse(child_rel));
                 }
             }
         }
@@ -9006,20 +9056,30 @@ impl SimCompressionCluster {
         let tracker_cell = self.nodes.get(node_id).expect("unknown compression node");
         if self.mode == CompressionPersistMode::FixedDeltaCas {
             loop {
-                let (inited, is_clean, guard_opt) = {
+                // Always acquire single-flight ownership BEFORE checking `dirty`/`pending_delta`
+                // so shutdown never returns early while an in-flight `flush_node_background` has
+                // cleared `dirty`/`pending_delta` prior to persisting (or may still roll back on
+                // I/O failure or cancellation).
+                let guard_opt = {
                     let tracker = tracker_cell.lock().expect("compression tracker poisoned");
                     if !tracker.inited {
                         return Ok(());
                     }
-                    let is_clean = !tracker.dirty || tracker.pending_delta.is_zero();
-                    let guard_opt = if is_clean {
-                        None
-                    } else {
-                        tracker.try_acquire_in_flight()
-                    };
-                    (tracker.inited, is_clean, guard_opt)
+                    tracker.try_acquire_in_flight()
+                };
+                let Some(in_flight_guard) = guard_opt else {
+                    tokio::task::yield_now().await;
+                    continue;
+                };
+                let (inited, is_clean) = {
+                    let tracker = tracker_cell.lock().expect("compression tracker poisoned");
+                    (
+                        tracker.inited,
+                        !tracker.dirty || tracker.pending_delta.is_zero(),
+                    )
                 };
                 if !inited {
+                    drop(in_flight_guard);
                     return Ok(());
                 }
                 if is_clean {
@@ -9027,14 +9087,12 @@ impl SimCompressionCluster {
                         .lock()
                         .expect("metrics poisoned")
                         .skipped_clean_shutdowns += 1;
+                    drop(in_flight_guard);
                     return Ok(());
                 }
-                if let Some(in_flight_guard) = guard_opt {
-                    let res = self.persist_node_inner(tracker_cell, true).await;
-                    drop(in_flight_guard);
-                    return res;
-                }
-                tokio::task::yield_now().await;
+                let res = self.persist_node_inner(tracker_cell, true).await;
+                drop(in_flight_guard);
+                return res;
             }
         } else {
             self.persist_node_inner(tracker_cell, true).await
