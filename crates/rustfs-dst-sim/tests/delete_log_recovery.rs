@@ -31,6 +31,7 @@ const OBJECTS: &str = "objects";
 const LEGACY: &str = "legacy";
 const CONTROL: &str = "objects/control";
 const CONTROL_BYTES: &[u8] = b"unrelated object";
+const SEED: u64 = 10_197;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 struct Delete {
@@ -69,8 +70,8 @@ enum State {
     HandedOver,
 }
 
-async fn fixture() -> SimDiskIo {
-    let disk = SimDiskIo::new("delete-log", SimRng::from_seed(10_197));
+async fn fixture(seed: u64) -> SimDiskIo {
+    let disk = SimDiskIo::new("delete-log", SimRng::from_seed(seed));
     disk.set_crash_semantics(CrashSemantics::CleanUnfsyncedDrop);
     for dir in [LOG, OBJECTS, LEGACY] {
         disk.create_dir_all(dir).await.unwrap();
@@ -154,22 +155,24 @@ async fn replay(disk: &SimDiskIo) {
                     assert!(deletes.insert(delete, State::Prepared(original)).is_none());
                 }
                 Record::Commit(delete) => {
-                    assert!(matches!(
-                        deletes.insert(delete, State::Committed),
-                        Some(State::Prepared(_))
-                    ));
+                    // A durable prefix retirement can leave the terminal
+                    // records in a younger segment without their INTENT.
+                    if let Some(state) = deletes.get_mut(&delete) {
+                        assert!(matches!(state, State::Prepared(_)));
+                        *state = State::Committed;
+                    }
                 }
                 Record::Done(delete) => {
-                    assert!(matches!(
-                        deletes.insert(delete, State::Done),
-                        Some(State::Committed)
-                    ));
+                    if let Some(state) = deletes.get_mut(&delete) {
+                        assert!(matches!(state, State::Committed));
+                        *state = State::Done;
+                    }
                 }
                 Record::Handover(delete) => {
-                    assert!(matches!(
-                        deletes.insert(delete, State::HandedOver),
-                        Some(State::Committed)
-                    ));
+                    if let Some(state) = deletes.get_mut(&delete) {
+                        assert!(matches!(state, State::Committed));
+                        *state = State::HandedOver;
+                    }
                 }
             }
         }
@@ -215,7 +218,7 @@ async fn assert_absent(disk: &SimDiskIo, path: &str) {
 
 #[tokio::test]
 async fn only_the_synced_commit_batch_survives_crash() {
-    let disk = fixture().await;
+    let disk = fixture(SEED).await;
     let committed = Delete {
         transaction: 1,
         key: 1,
@@ -255,7 +258,7 @@ async fn only_the_synced_commit_batch_survives_crash() {
 
 #[tokio::test]
 async fn handover_across_rotation_preserves_replacement_of_one_batch_key() {
-    let disk = fixture().await;
+    let disk = fixture(SEED).await;
     let replaced = Delete {
         transaction: 2,
         key: 1,
@@ -301,7 +304,7 @@ async fn handover_across_rotation_preserves_replacement_of_one_batch_key() {
 #[tokio::test]
 async fn checkpoint_retires_done_only_after_namespace_sync() {
     for retire in [false, true] {
-        let disk = fixture().await;
+        let disk = fixture(SEED).await;
         let delete = Delete {
             transaction: 3,
             key: 1,
@@ -334,5 +337,42 @@ async fn checkpoint_retires_done_only_after_namespace_sync() {
         replay(&disk).await;
         assert_absent(&disk, &delete.object()).await;
         assert_contents(&disk, CONTROL, CONTROL_BYTES).await;
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_crash_can_leave_markers_but_never_a_stranded_intent() {
+    let delete = Delete {
+        transaction: 4,
+        key: 1,
+    };
+    for seed in SEED..SEED + 32 {
+        for unlink_second in [false, true] {
+            let disk = fixture(seed).await;
+            prepare_deletes(&disk, &[(delete, b"old")]).await;
+            open_segment(&disk, SECOND).await;
+            write_batch(
+                &disk,
+                SECOND,
+                &[Record::Commit(delete), Record::Done(delete)],
+            )
+            .await;
+            disk.fsync_file(SECOND).await.unwrap();
+            disk.fsync_dir(&delete.object_dir()).await.unwrap();
+
+            disk.set_crash_semantics(CrashSemantics::DirtySubsetAndSectorTear);
+            disk.remove_file(FIRST).await.unwrap();
+            // Persist the older unlink before even issuing the younger one.
+            disk.fsync_dir(LOG).await.unwrap();
+            if unlink_second {
+                disk.remove_file(SECOND).await.unwrap();
+            }
+            disk.crash_and_reboot();
+
+            replay(&disk).await;
+            assert_absent(&disk, &delete.proof("prepared")).await;
+            assert_absent(&disk, &delete.object()).await;
+            assert_contents(&disk, CONTROL, CONTROL_BYTES).await;
+        }
     }
 }
