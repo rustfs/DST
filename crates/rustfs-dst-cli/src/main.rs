@@ -15,14 +15,22 @@
 //! `rustfs-dst`: Joshua-style multi-seed deterministic simulation runner,
 //! reproducer, and determinism verifier for RustFS.
 
-use clap::{Parser, Subcommand};
+mod cert_report;
+
+use cert_report::{
+    CandidateMetadata, CertMetrics, CertSummary, Gate1CertReport, RegressionEntry,
+    load_regression_corpus,
+};
+use clap::{Args, Parser, Subcommand};
 use rayon::prelude::*;
 use rustfs_dst_faults::probe::ProbeRegistry;
 use rustfs_dst_sim::oracle::InvariantViolation;
 use rustfs_dst_sim::scenarios::{ScenarioKind, ScenarioReport, run_scenario};
 use rustfs_dst_sim::topology::TopologyKind;
+use std::collections::BTreeSet;
 use std::ops::RangeInclusive;
 use std::panic::{UnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
 
@@ -107,6 +115,33 @@ struct Cli {
     command: Command,
 }
 
+/// Shared Gate 1 certification verdict export flags supported by `run` and `regress`.
+#[derive(Args, Clone, Debug, Default)]
+struct CertReportArgs {
+    /// Emit a standardized Gate 1 certification JSON verdict (`schema_version: 1`) to this path.
+    #[arg(long)]
+    cert_report: Option<PathBuf>,
+    /// Optional candidate version string recorded in the certification report.
+    #[arg(long)]
+    candidate_version: Option<String>,
+    /// Optional candidate Git source SHA recorded in the certification report.
+    #[arg(long)]
+    candidate_source_sha: Option<String>,
+    /// Optional candidate package SHA-256 recorded in the certification report.
+    #[arg(long)]
+    candidate_package_sha256: Option<String>,
+}
+
+impl CertReportArgs {
+    fn candidate(&self) -> CandidateMetadata {
+        CandidateMetadata {
+            version: self.candidate_version.clone(),
+            source_sha: self.candidate_source_sha.clone(),
+            package_sha256: self.candidate_package_sha256.clone(),
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum Command {
     /// Run a multi-seed deterministic simulation campaign in parallel.
@@ -131,6 +166,19 @@ enum Command {
         /// full `model_trace` and `probes`.
         #[arg(long)]
         include_model_trace: bool,
+        #[command(flatten)]
+        cert: CertReportArgs,
+    },
+    /// Replay every pinned bug-to-seed entry in a regression corpus deterministically (fail-closed).
+    Regress {
+        /// Path to the JSON regression seed corpus.
+        #[arg(long, default_value = "corpus/regressions.json")]
+        corpus: PathBuf,
+        /// Emit machine-readable JSON summary to stdout.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        cert: CertReportArgs,
     },
     /// Replay one specific `(scenario, topology, seed)` deterministically.
     Repro {
@@ -221,6 +269,15 @@ fn parse_scenario_token(token: &str) -> Result<Vec<ScenarioKind>, String> {
             ScenarioKind::OverwriteRecoveryFencing,
             ScenarioKind::BulkDeleteWindowedIoAndCoalescing,
             ScenarioKind::BucketReplication,
+        ]),
+        "backlog-regressions" => Ok(ScenarioKind::BACKLOG_REGRESSIONS.to_vec()),
+        "reliability-gate" => Ok(vec![
+            ScenarioKind::CancelSafety,
+            ScenarioKind::RefinementOracle,
+            ScenarioKind::UpgradeScannerUsageDeadlock,
+            ScenarioKind::MultipoolReplLockReentry,
+            ScenarioKind::ReplReadProxyDeleteMarker,
+            ScenarioKind::RebalanceMpuIncarnation,
         ]),
         single => single.parse::<ScenarioKind>().map(|sc| vec![sc]),
     }
@@ -390,6 +447,43 @@ fn aggregate_campaign(
     }
 }
 
+struct RegressEntryOutcome {
+    entry: RegressionEntry,
+    report: ScenarioReport,
+    deterministic: bool,
+}
+
+impl RegressEntryOutcome {
+    fn passed(&self) -> bool {
+        self.report.passed && self.deterministic
+    }
+}
+
+fn run_regression_entry(
+    entry: &RegressionEntry,
+    simulate: impl Fn(ScenarioKind, TopologyKind, u64) -> ScenarioReport + UnwindSafe + Copy,
+) -> RegressEntryOutcome {
+    let mut r1 = run_case(entry.scenario, entry.topology, entry.seed, simulate);
+    let r2 = run_case(entry.scenario, entry.topology, entry.seed, simulate);
+    let deterministic = r1 == r2;
+    if !deterministic {
+        r1.passed = false;
+        r1.violations.push(InvariantViolation {
+            invariant: "determinism_replay_mismatch".to_string(),
+            key: entry.id.clone(),
+            detail: format!(
+                "replay 1 (trace={}) differed from replay 2 (trace={})",
+                r1.trace_sha256, r2.trace_sha256
+            ),
+        });
+    }
+    RegressEntryOutcome {
+        entry: entry.clone(),
+        report: r1,
+        deterministic,
+    }
+}
+
 fn build_run_json_summary(
     topology: TopologyKind,
     scenarios: &[ScenarioKind],
@@ -496,6 +590,192 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
+        Command::Regress { corpus, json, cert } => {
+            let entries = match load_regression_corpus(&corpus) {
+                Ok(entries) => entries,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    if let Some(ref cert_path) = cert.cert_report {
+                        let report = Gate1CertReport::build(
+                            cert.candidate(),
+                            CertSummary {
+                                total_checks: 1,
+                                passed: 0,
+                                failed: 1,
+                                skipped: 0,
+                            },
+                            CertMetrics {
+                                scenarios_executed: 0,
+                                total_seeds_executed: 0,
+                                determinism_verified: false,
+                            },
+                            vec![serde_json::json!({
+                                "kind": "corpus_load_error",
+                                "corpus": corpus.display().to_string(),
+                                "detail": err,
+                            })],
+                            vec![corpus.display().to_string()],
+                        );
+                        if let Err(write_err) = report.write_to_path(cert_path) {
+                            eprintln!("error: {write_err}");
+                        }
+                    }
+                    return ExitCode::FAILURE;
+                }
+            };
+
+            ProbeRegistry::new().emit_setup_complete(serde_json::json!({
+                "mode": "regress",
+                "corpus": corpus.display().to_string(),
+                "entries": entries.len(),
+            }));
+
+            let results: Vec<RegressEntryOutcome> = entries
+                .par_iter()
+                .map(|entry| run_regression_entry(entry, run_scenario))
+                .collect();
+
+            let mut passed = 0usize;
+            let mut failed = 0usize;
+            let mut total_ops = 0u64;
+            let mut all_deterministic = true;
+            let mut unique_scenarios = BTreeSet::new();
+            let mut failure_records = Vec::new();
+            let mut evidence_refs = vec![format!("corpus:{}", corpus.display())];
+
+            for outcome in &results {
+                unique_scenarios.insert(outcome.entry.scenario.slug());
+                total_ops += outcome.report.operations;
+                if !outcome.deterministic {
+                    all_deterministic = false;
+                }
+                if outcome.passed() {
+                    passed += 1;
+                } else {
+                    failed += 1;
+                    let repro = format!(
+                        "rustfs-dst repro --scenario {} --topology {} --seed {}",
+                        outcome.entry.scenario.slug(),
+                        outcome.entry.topology,
+                        outcome.entry.seed
+                    );
+                    evidence_refs.push(repro.clone());
+                    failure_records.push(serde_json::json!({
+                        "id": outcome.entry.id,
+                        "backlog_issue": outcome.entry.backlog_issue,
+                        "scenario": outcome.entry.scenario.slug(),
+                        "topology": outcome.entry.topology.to_string(),
+                        "seed": outcome.entry.seed,
+                        "required": outcome.entry.required,
+                        "deterministic": outcome.deterministic,
+                        "violations": outcome.report.violations,
+                        "repro": repro,
+                    }));
+                }
+            }
+
+            let cert_verdict = Gate1CertReport::build(
+                cert.candidate(),
+                CertSummary {
+                    total_checks: results.len(),
+                    passed,
+                    failed,
+                    skipped: 0,
+                },
+                CertMetrics {
+                    scenarios_executed: unique_scenarios.len(),
+                    total_seeds_executed: results.len(),
+                    determinism_verified: all_deterministic,
+                },
+                failure_records.clone(),
+                evidence_refs,
+            );
+
+            if let Some(ref cert_path) = cert.cert_report
+                && let Err(write_err) = cert_verdict.write_to_path(cert_path)
+            {
+                eprintln!("error: {write_err}");
+                return ExitCode::FAILURE;
+            }
+
+            if json {
+                let summary = serde_json::json!({
+                    "mode": "regress",
+                    "corpus": corpus.display().to_string(),
+                    "status": cert_verdict.status,
+                    "total_checks": results.len(),
+                    "passed": passed,
+                    "failed": failed,
+                    "total_operations": total_ops,
+                    "determinism_verified": all_deterministic,
+                    "results": results.iter().map(|r| serde_json::json!({
+                        "id": r.entry.id,
+                        "backlog_issue": r.entry.backlog_issue,
+                        "scenario": r.entry.scenario.slug(),
+                        "topology": r.entry.topology.to_string(),
+                        "seed": r.entry.seed,
+                        "required": r.entry.required,
+                        "passed": r.passed(),
+                        "deterministic": r.deterministic,
+                        "operations": r.report.operations,
+                        "trace_sha256": r.report.trace_sha256,
+                        "violations": r.report.violations,
+                    })).collect::<Vec<_>>(),
+                    "failures": failure_records,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).expect("serialize regress summary")
+                );
+            } else {
+                println!(
+                    "RustFS DST Regression Ledger ({}): status={} checks={} passed={} failed={} determinism_verified={} ops={}",
+                    corpus.display(),
+                    cert_verdict.status,
+                    results.len(),
+                    passed,
+                    failed,
+                    all_deterministic,
+                    total_ops
+                );
+                for outcome in &results {
+                    let prefix = if outcome.passed() { "PASS" } else { "FAIL" };
+                    let short_trace = if outcome.report.trace_sha256.len() >= 16 {
+                        &outcome.report.trace_sha256[..16]
+                    } else {
+                        &outcome.report.trace_sha256
+                    };
+                    println!(
+                        "  {prefix} {:<44} [{}] {} topo={} seed={} ops={:<4} det={} trace={}",
+                        outcome.entry.id,
+                        outcome.entry.backlog_issue,
+                        outcome.entry.scenario.slug(),
+                        outcome.entry.topology,
+                        outcome.entry.seed,
+                        outcome.report.operations,
+                        outcome.deterministic,
+                        short_trace,
+                    );
+                    if !outcome.passed() {
+                        eprintln!(
+                            "    repro: rustfs-dst repro --scenario {} --topology {} --seed {}",
+                            outcome.entry.scenario.slug(),
+                            outcome.entry.topology,
+                            outcome.entry.seed
+                        );
+                        for v in &outcome.report.violations {
+                            eprintln!("    - [{}] {}: {}", v.invariant, v.key, v.detail);
+                        }
+                    }
+                }
+            }
+
+            if cert_verdict.status == "PASS" {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         Command::Run {
             scenario,
             topology,
@@ -503,6 +783,7 @@ fn main() -> ExitCode {
             seeds,
             json,
             include_model_trace,
+            cert,
         } => {
             let scenarios = match parse_scenarios(&scenario) {
                 Ok(s) => s,
@@ -547,6 +828,81 @@ fn main() -> ExitCode {
                 .collect();
 
             let agg = aggregate_campaign(outcomes, &scenarios, seeds, include_model_trace);
+
+            let mut determinism_ok = true;
+            if let Some(ref cert_path) = cert.cert_report {
+                // Live determinism verification on the first (scenario, seed) pair when exporting Gate 1 cert report.
+                if let Some(&first_sc) = scenarios.first() {
+                    let first_seed = *range.start();
+                    let r1 = run_case(first_sc, topology, first_seed, run_scenario);
+                    let r2 = run_case(first_sc, topology, first_seed, run_scenario);
+                    determinism_ok = r1.passed && r1 == r2;
+                } else {
+                    determinism_ok = false;
+                }
+
+                let mut cert_failures: Vec<serde_json::Value> = agg
+                    .failures
+                    .iter()
+                    .map(|f| {
+                        serde_json::json!({
+                            "kind": "scenario_failure",
+                            "scenario": f.scenario.slug(),
+                            "topology": f.topology,
+                            "seed": f.seed,
+                            "violations": f.violations,
+                            "repro": format!(
+                                "rustfs-dst repro --scenario {} --topology {} --seed {}",
+                                f.scenario.slug(),
+                                f.topology,
+                                f.seed
+                            ),
+                        })
+                    })
+                    .collect();
+                for st in &agg.unhit {
+                    cert_failures.push(serde_json::json!({
+                        "kind": "unhit_must_hit_probe",
+                        "probe": st.id,
+                        "assertion_kind": st.kind,
+                    }));
+                }
+                if !determinism_ok {
+                    cert_failures.push(serde_json::json!({
+                        "kind": "determinism_mismatch",
+                        "detail": "double-replay of leading campaign seed diverged or failed",
+                    }));
+                }
+
+                let passed_checks = total_runs.saturating_sub(agg.failures.len());
+                let failed_checks = cert_failures.len();
+                let evidence_refs = vec![format!(
+                    "run:topology={topology}:scenarios={}:seeds={}..={}",
+                    scenarios.len(),
+                    range.start(),
+                    range.end()
+                )];
+                let cert_verdict = Gate1CertReport::build(
+                    cert.candidate(),
+                    CertSummary {
+                        total_checks: passed_checks + failed_checks,
+                        passed: passed_checks,
+                        failed: failed_checks,
+                        skipped: 0,
+                    },
+                    CertMetrics {
+                        scenarios_executed: scenarios.len(),
+                        total_seeds_executed: total_runs,
+                        determinism_verified: determinism_ok,
+                    },
+                    cert_failures,
+                    evidence_refs,
+                );
+                if let Err(write_err) = cert_verdict.write_to_path(cert_path) {
+                    eprintln!("error: {write_err}");
+                    return ExitCode::FAILURE;
+                }
+            }
 
             if json {
                 let summary =
@@ -598,7 +954,7 @@ fn main() -> ExitCode {
                 }
             }
 
-            if agg.failures.is_empty() && agg.unhit.is_empty() {
+            if agg.failures.is_empty() && agg.unhit.is_empty() && determinism_ok {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
@@ -852,5 +1208,117 @@ mod tests {
 
         assert!("20..=1".parse::<SeedSpec>().is_err());
         assert!(resolve_seed_spec(Some(1), "1..=20".parse().unwrap()).is_err());
+    }
+
+    #[test]
+    fn cli_parses_regress_and_cert_report_flags() {
+        let regress_cli = Cli::try_parse_from([
+            "rustfs-dst",
+            "regress",
+            "--corpus",
+            "corpus/regressions.json",
+            "--json",
+            "--cert-report",
+            "/tmp/gate1.json",
+            "--candidate-version",
+            "1.0.8",
+            "--candidate-source-sha",
+            "deadbeef",
+            "--candidate-package-sha256",
+            "cafebabe",
+        ])
+        .expect("parse regress");
+        match regress_cli.command {
+            Command::Regress { corpus, json, cert } => {
+                assert_eq!(corpus, PathBuf::from("corpus/regressions.json"));
+                assert!(json);
+                assert_eq!(cert.cert_report, Some(PathBuf::from("/tmp/gate1.json")));
+                assert_eq!(cert.candidate_version.as_deref(), Some("1.0.8"));
+                assert_eq!(cert.candidate_source_sha.as_deref(), Some("deadbeef"));
+                assert_eq!(cert.candidate_package_sha256.as_deref(), Some("cafebabe"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let run_cli = Cli::try_parse_from([
+            "rustfs-dst",
+            "run",
+            "--scenario",
+            "cancel-safety,refinement-oracle,backlog-regressions",
+            "--seeds",
+            "2",
+            "--cert-report",
+            "/tmp/run-gate1.json",
+        ])
+        .expect("parse run with cert-report");
+        match run_cli.command {
+            Command::Run { scenario, cert, .. } => {
+                let parsed = parse_scenarios(&scenario).expect("parse new scenarios");
+                assert_eq!(parsed.len(), 6);
+                assert_eq!(cert.cert_report, Some(PathBuf::from("/tmp/run-gate1.json")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn repository_regression_corpus_parses_and_contains_backlog_entries() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let corpus_path = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root")
+            .join("corpus/regressions.json");
+        let entries = load_regression_corpus(&corpus_path).expect("load corpus/regressions.json");
+        assert!(entries.len() >= 15);
+        assert!(entries.iter().all(|e| e.required));
+        for expected in [
+            ScenarioKind::CancelSafety,
+            ScenarioKind::RefinementOracle,
+            ScenarioKind::UpgradeScannerUsageDeadlock,
+            ScenarioKind::MultipoolReplLockReentry,
+            ScenarioKind::ReplReadProxyDeleteMarker,
+            ScenarioKind::RebalanceMpuIncarnation,
+        ] {
+            assert!(
+                entries.iter().any(|e| e.scenario == expected),
+                "corpus/regressions.json missing pinned entry for {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn regress_entry_detects_non_determinism_fail_closed() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let calls = AtomicU64::new(0);
+        let entry = RegressionEntry {
+            id: "flaky-det".into(),
+            backlog_issue: "rustfs/backlog#3491".into(),
+            scenario: ScenarioKind::CancelSafety,
+            topology: TopologyKind::FourByFour,
+            seed: 42,
+            description: "detect drift".into(),
+            required: true,
+        };
+        let outcome = run_regression_entry(&entry, |sc, topo, seed| {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            ScenarioReport {
+                scenario: sc,
+                topology: topo.to_string(),
+                seed,
+                passed: true,
+                operations: 10,
+                trace_sha256: format!("trace-{n}"),
+                violations: Vec::new(),
+                probes: Default::default(),
+                model_trace: Vec::new(),
+            }
+        });
+        assert!(!outcome.deterministic);
+        assert!(!outcome.passed());
+        assert_eq!(
+            outcome.report.violations[0].invariant,
+            "determinism_replay_mismatch"
+        );
     }
 }

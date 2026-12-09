@@ -4558,6 +4558,28 @@ impl SimCluster {
         via_node: &str,
         upload_id: &str,
     ) -> Result<PutResult, StoreError> {
+        self.complete_multipart_inner(via_node, upload_id, None)
+            .await
+    }
+
+    /// Assemble staged multipart parts and commit using an externally held
+    /// distributed lock fencing epoch (used by cancel-safe multipart tests).
+    pub async fn complete_multipart_with_explicit_fence(
+        &mut self,
+        via_node: &str,
+        upload_id: &str,
+        fence_token: u64,
+    ) -> Result<PutResult, StoreError> {
+        self.complete_multipart_inner(via_node, upload_id, Some(fence_token))
+            .await
+    }
+
+    async fn complete_multipart_inner(
+        &mut self,
+        via_node: &str,
+        upload_id: &str,
+        explicit_fence: Option<u64>,
+    ) -> Result<PutResult, StoreError> {
         let sess = self
             .multipart_sessions
             .get(upload_id)
@@ -4624,7 +4646,7 @@ impl SimCluster {
                 false,
                 PutConditions::default(),
                 true,
-                None,
+                explicit_fence,
                 None,
             )
             .await?;
@@ -4821,7 +4843,9 @@ impl SimCluster {
 
         let mut healed_count = 0usize;
         for (node_id, drive_idx, global_idx) in heal_slots {
-            if healthy_by_slot.contains_key(&global_idx) {
+            if healthy_by_slot.contains_key(&global_idx)
+                && self.is_slot_durably_healthy(&node_id, drive_idx, bucket, key, &canonical)
+            {
                 continue;
             }
             if let Some((lock_client, lease, lease_ms)) = lease_ctx.as_mut() {
@@ -6519,6 +6543,160 @@ impl SimCluster {
             }
         }
         errors
+    }
+
+    /// Check whether `(node_id, drive_idx)` already holds a crash-durable `xl.meta`
+    /// and (when not a delete marker) matching `part.1` shard for `canonical`.
+    /// Prevents a prior cancelled `handle_heal_write` that left dirty un-fsynced
+    /// bytes in volatile page cache from fooling a follow-up heal into skipping fsync.
+    fn is_slot_durably_healthy(
+        &self,
+        node_id: &str,
+        drive_idx: usize,
+        bucket: &str,
+        key: &str,
+        canonical: &XlMeta,
+    ) -> bool {
+        let Some(disk) = self.nodes.get(node_id).and_then(|n| n.disks.get(drive_idx)) else {
+            return false;
+        };
+        let meta_path = format!("{bucket}/{key}/xl.meta");
+        let Some(raw_meta) = disk.read_durable_file_sync(&meta_path) else {
+            return false;
+        };
+        let Ok(durable_meta) = serde_json::from_slice::<XlMeta>(&raw_meta) else {
+            return false;
+        };
+        if durable_meta.generation != canonical.generation
+            || durable_meta.version_id != canonical.version_id
+            || durable_meta.is_delete_marker != canonical.is_delete_marker
+        {
+            return false;
+        }
+        if canonical.is_delete_marker {
+            return true;
+        }
+        let part_path = format!("{bucket}/{key}/{}/part.1", durable_meta.version_id);
+        disk.read_durable_file_sync(&part_path)
+            .is_some_and(|bytes| sha256_hex(&bytes) == durable_meta.shard_sha256)
+    }
+
+    /// Count how many lock peers currently hold a non-expired lease on `resource`.
+    pub fn active_lock_count(&self, resource: &str) -> usize {
+        self.lock_services
+            .values()
+            .filter(|svc| svc.active_lease_owner(resource).is_some())
+            .count()
+    }
+
+    /// Count staged multipart artifact files remaining on disk for `upload_id`.
+    pub fn count_multipart_artifacts(&self, upload_id: &str) -> usize {
+        let prefix = format!(".rustfs.sys/multipart/{upload_id}/");
+        self.nodes
+            .values()
+            .flat_map(|env| env.disks.iter())
+            .map(|disk| {
+                disk.all_files()
+                    .into_iter()
+                    .filter(|p| p.starts_with(&prefix))
+                    .count()
+            })
+            .sum()
+    }
+
+    /// Synchronously inspect every drive for torn or mismatched `xl.meta` vs
+    /// `part.1` shard data for `(bucket, key)`.
+    pub fn verify_no_torn_meta_or_data(&self, bucket: &str, key: &str) -> Vec<String> {
+        let mut errors = Vec::new();
+        let meta_path = format!("{bucket}/{key}/xl.meta");
+        for (node_id, env) in &self.nodes {
+            for (idx, disk) in env.disks.iter().enumerate() {
+                if let Some(raw) = disk.read_durable_file_sync(&meta_path) {
+                    match serde_json::from_slice::<XlMeta>(&raw) {
+                        Err(err) => {
+                            errors.push(format!(
+                                "{node_id}:data{} corrupt xl.meta for {bucket}/{key}: {err}",
+                                idx + 1
+                            ));
+                        }
+                        Ok(meta) => {
+                            if !meta.is_delete_marker {
+                                let part_path =
+                                    format!("{bucket}/{key}/{}/part.1", meta.version_id);
+                                match disk.read_durable_file_sync(&part_path) {
+                                    None => errors.push(format!(
+                                        "{node_id}:data{} torn meta without shard data at {part_path}",
+                                        idx + 1
+                                    )),
+                                    Some(bytes) => {
+                                        let digest = sha256_hex(&bytes);
+                                        if digest != meta.shard_sha256 {
+                                            errors.push(format!(
+                                                "{node_id}:data{} mismatched meta/shard digest for {bucket}/{key} gen={}",
+                                                idx + 1,
+                                                meta.generation
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        errors
+    }
+
+    /// Recover a cancelled write at `target_generation`:
+    /// - If `0 < votes < write_quorum`, roll back the uncommitted partial commits
+    ///   using `xl.meta.bkp` so the predecessor version remains cleanly readable.
+    /// - If `votes >= write_quorum`, heal the committed generation across all drives.
+    /// - Always sweep `.rustfs.sys/tmp` orphans.
+    pub async fn recover_cancelled_write(
+        &self,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+        target_generation: u64,
+    ) -> Result<(), StoreError> {
+        let (_responded, _corrupt, found, _watermarks) = self
+            .read_all_metas_detailed(via_node, bucket, key, false, false)
+            .await;
+
+        let matching_slots: Vec<(usize, String)> = found
+            .iter()
+            .filter(|(_, meta, _)| meta.generation == target_generation)
+            .map(|(global_idx, meta, _)| (*global_idx, meta.version_id.clone()))
+            .collect();
+
+        if !matching_slots.is_empty() && matching_slots.len() < self.topology.write_quorum {
+            for (node_id, drive_idx, global_idx) in self.drive_slots() {
+                if let Some((_, vid)) = matching_slots.iter().find(|(g, _)| *g == global_idx) {
+                    let rb = RollbackMetaReq {
+                        drive_idx,
+                        bucket: bucket.to_string(),
+                        key: key.to_string(),
+                        failed_generation: target_generation,
+                        expected_version_id: Some(vid.clone()),
+                    };
+                    let rb_bytes = serde_json::to_vec(&rb).expect("serialize RollbackMetaReq");
+                    let _ = self
+                        .network
+                        .call(
+                            via_node,
+                            &node_id,
+                            RpcFrame::new(METHOD_DISK_ROLLBACK, rb_bytes),
+                        )
+                        .await;
+                }
+            }
+        } else if matching_slots.len() >= self.topology.write_quorum {
+            self.heal_object(via_node, bucket, key).await?;
+        }
+
+        self.sweep_tmp_orphans(via_node).await;
+        Ok(())
     }
 }
 

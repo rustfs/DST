@@ -57,6 +57,158 @@ fn scanner_skips_internal_metadata(path: &str) -> bool {
         || name == "xl.meta"
         || name.ends_with(".usage.json")
         || name.ends_with(".usage-progress.json")
+        || name.ends_with(".usage-cache.bin")
+        || name.ends_with(".usage-cache.bin.bkp")
+}
+
+/// Legacy `beta.11` top-level cluster usage snapshot path.
+pub const LEGACY_DATA_USAGE_OBJECT_NAME: &str = ".rustfs.sys/buckets/.usage.json";
+/// V2 fenced cluster usage snapshot path introduced in `beta.12` / `1.0.x`.
+pub const V2_DATA_USAGE_OBJECT_NAME: &str = ".rustfs.sys/buckets/.usage.v2.json";
+/// Distributed lock resource held by the scanner leader during cycles and usage resets.
+pub const SCANNER_LEADER_LOCK_RESOURCE: &str = ".rustfs.sys/scanner-leader";
+
+/// Legacy `beta.11` per-bucket usage cache path (`rustfs/backlog#3489`).
+pub fn legacy_bucket_usage_cache_path(bucket: &str) -> String {
+    format!(".rustfs.sys/buckets/{bucket}/.usage-cache.bin")
+}
+
+/// Legacy `beta.11` per-bucket usage cache backup path (`rustfs/backlog#3489`).
+pub fn legacy_bucket_usage_cache_bkp_path(bucket: &str) -> String {
+    format!(".rustfs.sys/buckets/{bucket}/.usage-cache.bin.bkp")
+}
+
+/// Mode for `POST /rustfs/admin/v3/scanner/usage-state/reset`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsageStateResetMode {
+    /// Buggy pre-fix reset that clears only top-level `.usage.v2.json` and `.usage.json`,
+    /// leaving per-bucket `.usage-cache.bin` (+ `.bkp`) behind (`rustfs/backlog#3489`).
+    TopLevelOnlyLegacyBug,
+    /// Fixed `mode=full-rebuild`: clears both top-level usage floors AND every
+    /// per-bucket legacy `.usage-cache.bin` (+ `.bkp`) across all cluster drives.
+    FullRebuild,
+}
+
+/// Result of inspecting cluster durable media before a scanner usage cycle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UsageBootstrapStatus {
+    Ready,
+    UsageFloorLoadFailed,
+    RemoteNamespaceCacheLoadFailed { bucket: String },
+}
+
+/// Persist a crash-durable metadata file across every drive in `cluster`.
+pub async fn write_durable_metadata_all_drives(cluster: &SimCluster, path: &str, data: &[u8]) {
+    let dir = path.rfind('/').map_or("", |i| &path[..i]);
+    for env in cluster.nodes.values() {
+        for disk in &env.disks {
+            if !dir.is_empty() {
+                disk.create_dir_all(dir).await.expect("create dir");
+            }
+            disk.write_file(path, Bytes::copy_from_slice(data))
+                .await
+                .expect("write metadata file");
+            disk.fsync_file(path).await.expect("fsync metadata file");
+            fsync_dir_chain(disk, dir).await.expect("fsync dir chain");
+        }
+    }
+}
+
+/// Remove a metadata file durably across every drive in `cluster`.
+pub async fn remove_durable_metadata_all_drives(cluster: &SimCluster, path: &str) {
+    let dir = path.rfind('/').map_or("", |i| &path[..i]);
+    for env in cluster.nodes.values() {
+        for disk in &env.disks {
+            let _ = disk.remove_file(path).await;
+            let _ = fsync_dir_chain(disk, dir).await;
+        }
+    }
+}
+
+fn any_drive_has_durable_metadata(cluster: &SimCluster, path: &str) -> bool {
+    cluster.nodes.values().any(|env| {
+        env.disks
+            .iter()
+            .any(|disk| disk.read_durable_file_sync(path).is_some())
+    })
+}
+
+/// Inspect durable media across all drives to determine whether the scanner
+/// usage-state pipeline can proceed or is blocked by un-migrated `beta.11` state.
+pub fn inspect_cluster_usage_bootstrap(
+    cluster: &SimCluster,
+    buckets: &[String],
+) -> UsageBootstrapStatus {
+    let has_v2 = any_drive_has_durable_metadata(cluster, V2_DATA_USAGE_OBJECT_NAME);
+    let has_legacy_top = any_drive_has_durable_metadata(cluster, LEGACY_DATA_USAGE_OBJECT_NAME);
+    if !has_v2 && has_legacy_top {
+        return UsageBootstrapStatus::UsageFloorLoadFailed;
+    }
+    for bucket in buckets {
+        if any_drive_has_durable_metadata(cluster, &legacy_bucket_usage_cache_path(bucket))
+            || any_drive_has_durable_metadata(cluster, &legacy_bucket_usage_cache_bkp_path(bucket))
+        {
+            return UsageBootstrapStatus::RemoteNamespaceCacheLoadFailed {
+                bucket: bucket.clone(),
+            };
+        }
+    }
+    UsageBootstrapStatus::Ready
+}
+
+/// Execute `POST /rustfs/admin/v3/scanner/usage-state/reset` under the real
+/// `.rustfs.sys/scanner-leader` quorum lock (failing closed with `LockUnavailable`
+/// when the leader supervisor currently holds the lock).
+pub async fn reset_cluster_usage_state(
+    cluster: &SimCluster,
+    buckets: &[String],
+    mode: UsageStateResetMode,
+) -> Result<(), StoreError> {
+    let via = cluster.topology.node_ids()[0].clone();
+    let lock_client = cluster.lock_client(&via);
+    let lease = lock_client
+        .acquire(
+            SCANNER_LEADER_LOCK_RESOURCE,
+            "admin-usage-state-reset",
+            5_000,
+            false,
+        )
+        .await
+        .map_err(|err| StoreError::LockUnavailable(err.to_string()))?;
+
+    remove_durable_metadata_all_drives(cluster, V2_DATA_USAGE_OBJECT_NAME).await;
+    remove_durable_metadata_all_drives(cluster, LEGACY_DATA_USAGE_OBJECT_NAME).await;
+    if mode == UsageStateResetMode::FullRebuild {
+        for bucket in buckets {
+            remove_durable_metadata_all_drives(cluster, &legacy_bucket_usage_cache_path(bucket))
+                .await;
+            remove_durable_metadata_all_drives(
+                cluster,
+                &legacy_bucket_usage_cache_bkp_path(bucket),
+            )
+            .await;
+        }
+    }
+
+    lock_client.release(&lease).await;
+    Ok(())
+}
+
+/// Automatic direct-upgrade compat migration for `beta.11 -> 1.0.x`: clears
+/// incompatible pre-beta.12 `.usage.json` and per-bucket `.usage-cache.bin` (+ `.bkp`)
+/// across all volumes so the next scanner cycle bootstraps a fresh v2 floor cleanly.
+pub async fn migrate_legacy_beta11_usage_state(cluster: &SimCluster, buckets: &[String]) -> bool {
+    let status = inspect_cluster_usage_bootstrap(cluster, buckets);
+    if status == UsageBootstrapStatus::Ready {
+        return false;
+    }
+    remove_durable_metadata_all_drives(cluster, LEGACY_DATA_USAGE_OBJECT_NAME).await;
+    for bucket in buckets {
+        remove_durable_metadata_all_drives(cluster, &legacy_bucket_usage_cache_path(bucket)).await;
+        remove_durable_metadata_all_drives(cluster, &legacy_bucket_usage_cache_bkp_path(bucket))
+            .await;
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------

@@ -21,7 +21,12 @@
 //! Issue numbers cited by a scenario are the upstream `rustfs/rustfs` behavior
 //! the model is intended to pin. A green run is not a product pass.
 
+use crate::backlog_regressions::{
+    run_multipool_repl_lock_reentry_scenario, run_rebalance_mpu_incarnation_scenario,
+    run_repl_read_proxy_delete_marker_scenario, run_upgrade_scanner_usage_deadlock_scenario,
+};
 use crate::bulk_delete::run_bulk_delete_windowed_io_scenario;
+use crate::cancel_safety::run_cancel_safety_scenario;
 use crate::ecstore::{PartChecksum, PutConditions, SimCluster, StoreError};
 use crate::enterprise_data::{
     run_capacity_quota_scenario, run_on_demand_migration_scenario, run_s3_tables_scenario,
@@ -45,6 +50,7 @@ use crate::pools::{
     run_pool_hot_reload_expansion_scenario, run_pool_rebalance_scenario,
     run_rebalance_consistency_safety_scenario,
 };
+use crate::refinement_oracle::run_refinement_oracle_scenario;
 use crate::replication::{run_bucket_replication_scenario, run_site_replication_scenario};
 use crate::scanner::{
     run_scanner_checkpoint_failover_scenario, run_scanner_deep_bitrot_heal_scenario,
@@ -80,7 +86,7 @@ use std::time::Duration;
 /// All supported deterministic simulation scenarios.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ScenarioKind {
-    // --- Core Storage & Consensus Scenarios (7) ---
+    // --- Core Storage & Consensus Scenarios (9) ---
     /// Quorum PUT/GET/DELETE/If-Match under node loss & partitions.
     ErasureQuorum,
     /// Exhaustive RustFS `xl.meta` commit crash-point & un-fsynced power-loss matrix.
@@ -95,6 +101,10 @@ pub enum ScenarioKind {
     TurmoilTcpCluster,
     /// Full Swizzle-Clog chaos combining partitions, asymmetric cuts, clog, crashes, bitrot, and heal.
     SwizzleClogChaos,
+    /// Exhaustive async yield-boundary cancel-safety verification across PUT, lock acquire/renew, multipart commit, and online heal.
+    CancelSafety,
+    /// AWS S3 ShardStore-style executable reference model refinement (`RefS3Oracle`) with crash-refinement and delta-debugging shrinker.
+    RefinementOracle,
 
     // --- Enterprise Domain Scenarios (19) ---
     /// #1 Multi-site active-active IAM/policy/bucket/object replication under partitions & skew.
@@ -197,6 +207,14 @@ pub enum ScenarioKind {
     OverwriteRecoveryFencing,
     /// Windowed bulk-delete locks, path independence, alias/hot-key coalescing, per-row preconditions, degraded WORM AccessDenied, shared per-set I/O budgets, and S3C-1307 inventory (rustfs/rustfs#9707, #9893, #9892).
     BulkDeleteWindowedIoAndCoalescing,
+    /// Direct upgrade from legacy beta.11 cluster with stale per-bucket `.usage-cache.bin` must not deadlock scanner usage-state recovery (rustfs/backlog#3489).
+    UpgradeScannerUsageDeadlock,
+    /// Multi-pool replication status write-back must reuse valid outer write locks instead of re-acquiring and wedging concurrent GET/HEAD into 503 (rustfs/backlog#3485).
+    MultipoolReplLockReentry,
+    /// Replication read-proxy must respect local latest DeleteMarker (404/405) rather than serving a stale target version (rustfs/backlog#3478).
+    ReplReadProxyDeleteMarker,
+    /// Active rebalance must keep in-flight Multipart `ListParts` visible on source pools and admit legacy buckets lacking an incarnation sidecar (rustfs/backlog#3475, #3476).
+    RebalanceMpuIncarnation,
 }
 
 impl ScenarioKind {
@@ -240,7 +258,7 @@ impl ScenarioKind {
         ),
     ];
 
-    pub const CORE: [ScenarioKind; 7] = [
+    pub const CORE: [ScenarioKind; 9] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -248,6 +266,8 @@ impl ScenarioKind {
         ScenarioKind::DistributedLockSkew,
         ScenarioKind::TurmoilTcpCluster,
         ScenarioKind::SwizzleClogChaos,
+        ScenarioKind::CancelSafety,
+        ScenarioKind::RefinementOracle,
     ];
 
     pub const ENTERPRISE: [ScenarioKind; 19] = [
@@ -293,7 +313,7 @@ impl ScenarioKind {
         ScenarioKind::PoolHotReloadDecommission,
     ];
 
-    pub const GAPS: [ScenarioKind; 11] = [
+    pub const GAPS: [ScenarioKind; 15] = [
         ScenarioKind::Ec0FailClosed,
         ScenarioKind::SuspendedVersioning,
         ScenarioKind::PostObjectSts,
@@ -305,9 +325,20 @@ impl ScenarioKind {
         ScenarioKind::PeerDnsBootstrap,
         ScenarioKind::OverwriteRecoveryFencing,
         ScenarioKind::BulkDeleteWindowedIoAndCoalescing,
+        ScenarioKind::UpgradeScannerUsageDeadlock,
+        ScenarioKind::MultipoolReplLockReentry,
+        ScenarioKind::ReplReadProxyDeleteMarker,
+        ScenarioKind::RebalanceMpuIncarnation,
     ];
 
-    pub const ALL: [ScenarioKind; 53] = [
+    pub const BACKLOG_REGRESSIONS: [ScenarioKind; 4] = [
+        ScenarioKind::UpgradeScannerUsageDeadlock,
+        ScenarioKind::MultipoolReplLockReentry,
+        ScenarioKind::ReplReadProxyDeleteMarker,
+        ScenarioKind::RebalanceMpuIncarnation,
+    ];
+
+    pub const ALL: [ScenarioKind; 59] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -315,6 +346,8 @@ impl ScenarioKind {
         ScenarioKind::DistributedLockSkew,
         ScenarioKind::TurmoilTcpCluster,
         ScenarioKind::SwizzleClogChaos,
+        ScenarioKind::CancelSafety,
+        ScenarioKind::RefinementOracle,
         ScenarioKind::SiteReplication,
         ScenarioKind::BucketReplication,
         ScenarioKind::WormObjectLock,
@@ -361,6 +394,10 @@ impl ScenarioKind {
         ScenarioKind::PeerDnsBootstrap,
         ScenarioKind::OverwriteRecoveryFencing,
         ScenarioKind::BulkDeleteWindowedIoAndCoalescing,
+        ScenarioKind::UpgradeScannerUsageDeadlock,
+        ScenarioKind::MultipoolReplLockReentry,
+        ScenarioKind::ReplReadProxyDeleteMarker,
+        ScenarioKind::RebalanceMpuIncarnation,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -372,6 +409,8 @@ impl ScenarioKind {
             Self::DistributedLockSkew => "distributed-lock-skew",
             Self::TurmoilTcpCluster => "turmoil-tcp-cluster",
             Self::SwizzleClogChaos => "swizzle-clog-chaos",
+            Self::CancelSafety => "cancel-safety",
+            Self::RefinementOracle => "refinement-oracle",
             Self::SiteReplication => "site-replication",
             Self::BucketReplication => "bucket-replication",
             Self::WormObjectLock => "worm-object-lock",
@@ -420,6 +459,10 @@ impl ScenarioKind {
             Self::PeerDnsBootstrap => "peer-dns-bootstrap",
             Self::OverwriteRecoveryFencing => "overwrite-recovery-fencing",
             Self::BulkDeleteWindowedIoAndCoalescing => "bulk-delete-windowed-io",
+            Self::UpgradeScannerUsageDeadlock => "upgrade-scanner-usage-deadlock",
+            Self::MultipoolReplLockReentry => "multipool-repl-lock-reentry",
+            Self::ReplReadProxyDeleteMarker => "repl-read-proxy-delete-marker",
+            Self::RebalanceMpuIncarnation => "rebalance-mpu-incarnation",
         }
     }
 
@@ -445,6 +488,12 @@ impl ScenarioKind {
             }
             Self::SwizzleClogChaos => {
                 "Full Swizzle-Clog chaos: asymmetric cuts, reply drops, node crashes, drive faults, and convergence"
+            }
+            Self::CancelSafety => {
+                "Exhaustive async yield-boundary cancel-safety across quorum PUT, lock acquire/renew, multipart commit, and online heal"
+            }
+            Self::RefinementOracle => {
+                "AWS S3 ShardStore-style executable reference model refinement (RefS3Oracle) with crash-refinement and delta-debugging shrinker"
             }
             Self::SiteReplication => {
                 "[#1] Multi-site active-active IAM/policy/bucket/object replication under partitions, crashes, and clock skew"
@@ -583,6 +632,18 @@ impl ScenarioKind {
             }
             Self::BulkDeleteWindowedIoAndCoalescing => {
                 "[#9707/#9893/#9892] Windowed bulk-delete early lock release, path independence, hot-key/alias coalescing & dedup cache invalidation, per-row preconditions, degraded WORM AccessDenied, shared 16/32 I/O budget, and S3C-1307 inventory"
+            }
+            Self::UpgradeScannerUsageDeadlock => {
+                "[backlog#3489] Direct beta.11 upgrade and full-rebuild clearing stale per-bucket .usage-cache.bin without scanner usage-state deadlock"
+            }
+            Self::MultipoolReplLockReentry => {
+                "[backlog#3485] Multi-pool replication status write-back reuses held outer write lock without 503 read deadlock while fencing stale write-backs"
+            }
+            Self::ReplReadProxyDeleteMarker => {
+                "[backlog#3478] Replication read-proxy honors local latest DeleteMarker (404/405) across restarts instead of serving stale target versions"
+            }
+            Self::RebalanceMpuIncarnation => {
+                "[backlog#3475/#3476] Active rebalance preserves in-flight Multipart ListParts across owner restarts and admits legacy buckets missing incarnation sidecar"
             }
         }
     }
@@ -754,6 +815,26 @@ async fn run_scenario_async(
         ScenarioKind::SwizzleClogChaos => {
             ops =
                 scenario_swizzle_clog_chaos(&cluster, &mut oracle, &workload_rng, &mut trace).await;
+        }
+        ScenarioKind::CancelSafety => {
+            ops = run_cancel_safety_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::RefinementOracle => {
+            ops = run_refinement_oracle_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
         }
         ScenarioKind::SiteReplication => {
             ops = run_site_replication_scenario(
@@ -1141,6 +1222,46 @@ async fn run_scenario_async(
         }
         ScenarioKind::BulkDeleteWindowedIoAndCoalescing => {
             ops = run_bulk_delete_windowed_io_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::UpgradeScannerUsageDeadlock => {
+            ops = run_upgrade_scanner_usage_deadlock_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::MultipoolReplLockReentry => {
+            ops = run_multipool_repl_lock_reentry_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::ReplReadProxyDeleteMarker => {
+            ops = run_repl_read_proxy_delete_marker_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::RebalanceMpuIncarnation => {
+            ops = run_rebalance_mpu_incarnation_scenario(
                 topology,
                 seed,
                 cluster.probes.clone(),

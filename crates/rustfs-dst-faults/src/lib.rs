@@ -16,6 +16,7 @@
 //! Antithesis-compatible property assertions for RustFS DST.
 
 pub mod buggify;
+pub mod cancel;
 pub mod crash;
 pub mod probe;
 pub mod scheduler;

@@ -38,7 +38,7 @@ Inspired by FoundationDB's Flow simulator, Tokio [`turmoil`](https://github.com/
 | [`rustfs-dst-runtime`](crates/rustfs-dst-runtime) | Unified traits (`Clock`, `RngSource`, `Network`, `DiskIo`, `RuntimeEnv`) with production implementations, deterministic in-memory simulators (`SimClock`, `SimRng`, `SimNetwork`, `SimDiskIo` with both clean un-fsynced drop and ALICE/CrashMonkey 4 KiB dirty-subset & 512 B sector-tear power-loss modes), Tokio `turmoil` virtual TCP adapter, and a compile-time `madsim` cfg hook. |
 | [`rustfs-dst-faults`](crates/rustfs-dst-faults) | Two-stage deterministic `Buggify` injector, zero-cost declarative macros (`dst_buggify!`, `dst_assert_always!`, `dst_assert_sometimes!`, `dst_assert_reachable!`, `dst_assert_unreachable!`), `CodeProbe` coverage tracker (`ProbeRegistry`) with live `unhit_must_hit()` gating and Antithesis-compatible JSONL output, drive-targeted `CrashPoint` registry, and `SwizzleClogScheduler`. |
 | [`rustfs-dst-sim`](crates/rustfs-dst-sim) | Standalone behavioral models of RustFS distributed erasure-coded storage (`SimECStore`) with GF(2^8) Cauchy Reed-Solomon, `xl.meta` atomic two-phase commit, crash-safe quorum locking with storage-node fencing, online healing, Turmoil TCP quorum tests, and a 6-invariant `ConsistencyOracle`. |
-| [`rustfs-dst-cli`](crates/rustfs-dst-cli) | Parallel multi-seed runner (`rustfs-dst run`), single-seed bit-exact reproducer (`rustfs-dst repro`), and determinism prover (`rustfs-dst verify-determinism`). |
+| [`rustfs-dst-cli`](crates/rustfs-dst-cli) | Parallel multi-seed runner (`rustfs-dst run`), permanent bug-to-seed regression ledger runner (`rustfs-dst regress`), single-seed bit-exact reproducer (`rustfs-dst repro`), determinism prover (`rustfs-dst verify-determinism`), and standardized Gate 1 `--cert-report` JSON exporter. |
 
 ## Verified Invariants
 
@@ -66,6 +66,9 @@ cargo run --release -p rustfs-dst-cli -- verify-determinism --topology 4x2 --see
 cargo run --release -p rustfs-dst-cli -- run --scenario all --topology 4x4 --seeds 25
 cargo run --release -p rustfs-dst-cli -- run --scenario all --topology 3x2 --seeds 25
 cargo run --release -p rustfs-dst-cli -- run --scenario all --topology 4x2 --seeds 25
+
+# Replay the permanent bug-to-seed regression ledger and export a Gate 1 verdict
+cargo run --release -p rustfs-dst-cli -- regress --corpus corpus/regressions.json --cert-report /tmp/dst-cert-verdict.json
 
 # Replay a single failing seed deterministically
 cargo run --release -p rustfs-dst-cli -- repro --scenario swizzle-clog-chaos --topology 4x4 --seed 42
