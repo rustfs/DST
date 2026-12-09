@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Deterministic model for `rustfs/rustfs#9669`: finished delete transaction
-//! (`TxA CommitFinished` on 12/12 drives, 0/12 `xl.meta`) coexisting with a
-//! separate unjournaled legacy backup (`TxB LegacyAmbiguous xl.meta.bkp` on
-//! 1/12 drives, absent on 11/12).
+//! Deterministic model for `rustfs/rustfs#9669` and `rustfs/rustfs#10207`:
+//! finished delete transaction (`TxA CommitFinished` on N/N drives, 0/N `xl.meta`)
+//! coexisting with a separate unjournaled legacy backup (`TxB LegacyAmbiguous
+//! xl.meta.bkp` on 1/N drives, absent on (N-1)/N).
 
 use crate::ecstore::{
     AdoptCommitSelectionMode, ClusterSimConfig, DeleteBucketOutcome, DeleteReceipt,
@@ -44,21 +44,10 @@ enum ExecutionMode {
     MutantBackupLoss,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-enum MrfResponsibilityStatus {
-    Pending,
-    BlockedDeleteLegacyAmbiguous,
-    Converged,
-}
-
-impl MrfResponsibilityStatus {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::BlockedDeleteLegacyAmbiguous => "blocked_delete_legacy_ambiguous",
-            Self::Converged => "converged",
-        }
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LegacyAmbiguousBlock {
+    drive_slot: usize,
+    residue_entry: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,10 +58,25 @@ struct MrfPartialWriteResponsibility {
     object: String,
     version_id: Option<String>,
     bucket_incarnation_id: u64,
-    status: MrfResponsibilityStatus,
-    drive_slot: Option<usize>,
-    residue_entry: Option<String>,
+    converged: bool,
     dispatch_count: u32,
+    /// In-memory only (`#[serde(skip)]`, matching `rustfs/rustfs#10207`) so restart
+    /// reloads unresolved entries as active/pending and performs one clean
+    /// re-inspection pass through `recover_unversioned_delete_multi_receipt`.
+    #[serde(skip)]
+    blocked_state: Option<LegacyAmbiguousBlock>,
+}
+
+impl MrfPartialWriteResponsibility {
+    fn status_label(&self) -> &'static str {
+        if self.converged {
+            "converged"
+        } else if self.blocked_state.is_some() {
+            "blocked_delete_legacy_ambiguous"
+        } else {
+            "pending"
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,10 +214,9 @@ impl DurableMrfCoordinator {
             object: object.into(),
             version_id,
             bucket_incarnation_id,
-            status: MrfResponsibilityStatus::Pending,
-            drive_slot: None,
-            residue_entry: None,
+            converged: false,
             dispatch_count: 0,
+            blocked_state: None,
         });
         self.persist().await;
     }
@@ -221,33 +224,50 @@ impl DurableMrfCoordinator {
     fn list_responsibilities(&self) -> Vec<MrfResponsibilityView> {
         self.entries
             .iter()
-            .filter(|entry| entry.status != MrfResponsibilityStatus::Converged)
+            .filter(|entry| !entry.converged)
             .map(|entry| MrfResponsibilityView {
                 id: entry.id.clone(),
-                status: entry.status.as_str(),
+                status: entry.status_label(),
                 bucket: entry.bucket.clone(),
                 object: entry.object.clone(),
                 version_id: entry.version_id.clone(),
-                drive_slot: entry.drive_slot,
-                residue_entry: entry.residue_entry.clone(),
+                drive_slot: entry.blocked_state.as_ref().map(|b| b.drive_slot),
+                residue_entry: entry
+                    .blocked_state
+                    .as_ref()
+                    .map(|b| b.residue_entry.clone()),
                 dispatch_count: entry.dispatch_count,
             })
             .collect()
     }
 
-    async fn accept_risk(&mut self, id: &str) -> Result<(), MrfActionError> {
+    async fn accept_unverified_legacy_risk(
+        &mut self,
+        cluster: &SimCluster,
+        id: &str,
+    ) -> Result<(), MrfActionError> {
         let Some(pos) = self.entries.iter().position(|entry| entry.id == id) else {
             return Err(MrfActionError::NotFound);
         };
-        if self.entries[pos].status == MrfResponsibilityStatus::BlockedDeleteLegacyAmbiguous
-            && self.mode != ExecutionMode::MutantBackupLoss
-        {
-            return Err(MrfActionError::RiskAcceptanceRejected {
-                id: id.to_string(),
-                state: MrfResponsibilityStatus::BlockedDeleteLegacyAmbiguous.as_str(),
-            });
+        if let Some(block) = self.entries[pos].blocked_state.clone() {
+            if self.mode != ExecutionMode::MutantBackupLoss {
+                return Err(MrfActionError::RiskAcceptanceRejected {
+                    id: id.to_string(),
+                    state: "blocked_delete_legacy_ambiguous",
+                });
+            }
+            // MutantBackupLoss defect: erroneously accepts unverified legacy risk
+            // and removes the conflicting `xl.meta.bkp` on the real SimCluster drive.
+            remove_legacy_backup_on_slot(
+                cluster,
+                &self.entries[pos].bucket,
+                &self.entries[pos].object,
+                block.drive_slot,
+            )
+            .await;
         }
-        self.entries[pos].status = MrfResponsibilityStatus::Converged;
+        self.entries[pos].blocked_state = None;
+        self.entries[pos].converged = true;
         self.persist().await;
         Ok(())
     }
@@ -263,12 +283,12 @@ impl DurableMrfCoordinator {
         let deduplicate = self.mode != ExecutionMode::MutantUnparkedLoop;
 
         for entry in &mut self.entries {
-            let should_dispatch = match entry.status {
-                MrfResponsibilityStatus::Pending => true,
-                MrfResponsibilityStatus::BlockedDeleteLegacyAmbiguous => {
-                    self.mode == ExecutionMode::MutantUnparkedLoop
-                }
-                MrfResponsibilityStatus::Converged => false,
+            if entry.converged {
+                continue;
+            }
+            let should_dispatch = match entry.blocked_state {
+                None => true,
+                Some(_) => self.mode == ExecutionMode::MutantUnparkedLoop,
             };
             if !should_dispatch {
                 continue;
@@ -277,13 +297,8 @@ impl DurableMrfCoordinator {
             dispatched += 1;
             mutated = true;
 
-            if self.mode == ExecutionMode::MutantBackupLoss {
-                purge_legacy_backup_and_receipts(cluster, &entry.bucket, &entry.object).await;
-                entry.status = MrfResponsibilityStatus::Converged;
-                continue;
-            }
-
-            match cluster
+            // Every mode inspects the real SimCluster state first.
+            let outcome = cluster
                 .recover_unversioned_delete_multi_receipt(
                     via_node,
                     &entry.bucket,
@@ -291,8 +306,9 @@ impl DurableMrfCoordinator {
                     None,
                     AdoptCommitSelectionMode::PerCopyMatchingAuthority,
                 )
-                .await
-            {
+                .await;
+
+            match outcome {
                 Ok(DeleteRecoveryOutcome::DeleteRecoveryLegacyAmbiguous {
                     drive_slot,
                     residue_entry,
@@ -309,19 +325,23 @@ impl DurableMrfCoordinator {
                         },
                         deduplicate,
                     );
-                    entry.drive_slot = Some(drive_slot);
-                    entry.residue_entry = Some(residue_entry);
-                    if self.mode == ExecutionMode::Fixed9669 {
-                        entry.status = MrfResponsibilityStatus::BlockedDeleteLegacyAmbiguous;
+                    if self.mode == ExecutionMode::MutantUnparkedLoop {
+                        // MutantUnparkedLoop defect: treats DeleteRecoveryLegacyAmbiguous
+                        // as retryable SlowDown instead of parking in-memory.
+                        entry.blocked_state = None;
+                    } else {
+                        entry.blocked_state = Some(LegacyAmbiguousBlock {
+                            drive_slot,
+                            residue_entry,
+                        });
                     }
                 }
                 Ok(
                     DeleteRecoveryOutcome::AdoptedAndSettled { .. }
                     | DeleteRecoveryOutcome::MultiReceiptAdoptedAndSettled { .. },
                 ) => {
-                    entry.status = MrfResponsibilityStatus::Converged;
-                    entry.drive_slot = None;
-                    entry.residue_entry = None;
+                    entry.blocked_state = None;
+                    entry.converged = true;
                 }
                 Ok(_) | Err(_) => {}
             }
@@ -357,7 +377,7 @@ impl DurableMrfCoordinator {
             if entry.bucket == bucket
                 && entry.object == object
                 && entry.version_id.as_deref() == version_id
-                && entry.status != MrfResponsibilityStatus::Converged
+                && !entry.converged
             {
                 match &outcome {
                     DeleteRecoveryOutcome::DeleteRecoveryLegacyAmbiguous {
@@ -376,18 +396,20 @@ impl DurableMrfCoordinator {
                             },
                             deduplicate,
                         );
-                        entry.drive_slot = Some(*drive_slot);
-                        entry.residue_entry = Some(residue_entry.clone());
-                        if self.mode == ExecutionMode::Fixed9669 {
-                            entry.status = MrfResponsibilityStatus::BlockedDeleteLegacyAmbiguous;
+                        if self.mode == ExecutionMode::MutantUnparkedLoop {
+                            entry.blocked_state = None;
+                        } else {
+                            entry.blocked_state = Some(LegacyAmbiguousBlock {
+                                drive_slot: *drive_slot,
+                                residue_entry: residue_entry.clone(),
+                            });
                         }
                         changed = true;
                     }
                     DeleteRecoveryOutcome::AdoptedAndSettled { .. }
                     | DeleteRecoveryOutcome::MultiReceiptAdoptedAndSettled { .. } => {
-                        entry.status = MrfResponsibilityStatus::Converged;
-                        entry.drive_slot = None;
-                        entry.residue_entry = None;
+                        entry.blocked_state = None;
+                        entry.converged = true;
                         changed = true;
                     }
                     _ => {}
@@ -422,13 +444,6 @@ async fn heal_object_incarnation_fenced(
             req.expected_incarnation, req.actual_incarnation
         )));
     }
-    if mode == ExecutionMode::MutantBackupLoss {
-        purge_legacy_backup_and_receipts(cluster, req.bucket, req.object).await;
-        return Ok(DeleteRecoveryOutcome::AdoptedAndSettled {
-            superseded_drives_adopted: 0,
-            rollback_backups_settled: 1,
-        });
-    }
     let deduplicate = mode != ExecutionMode::MutantUnparkedLoop;
     let outcome = cluster
         .recover_unversioned_delete_multi_receipt(
@@ -459,31 +474,34 @@ async fn heal_object_incarnation_fenced(
     Ok(outcome)
 }
 
-async fn purge_legacy_backup_and_receipts(cluster: &SimCluster, bucket: &str, key: &str) {
+async fn remove_legacy_backup_on_slot(
+    cluster: &SimCluster,
+    bucket: &str,
+    key: &str,
+    target_slot: usize,
+) {
+    let Some((bkp_node, bkp_drive, _)) = cluster
+        .drive_slots()
+        .into_iter()
+        .find(|(_, _, global_idx)| *global_idx == target_slot)
+    else {
+        return;
+    };
     let obj_dir = format!("{bucket}/{key}");
-    for (node_id, drive_idx, _) in cluster.drive_slots() {
-        let disk = &cluster.nodes[&node_id].disks[drive_idx];
-        let _ = disk.remove_file(&format!("{obj_dir}/xl.meta.bkp")).await;
-        let _ = disk
-            .remove_file(&format!("{obj_dir}/{TXA_RECEIPT_FILE}"))
-            .await;
-        let _ = disk.fsync_dir(&obj_dir).await;
-    }
+    let disk = &cluster.nodes[&bkp_node].disks[bkp_drive];
+    let _ = disk.remove_file(&format!("{obj_dir}/xl.meta.bkp")).await;
+    let _ = disk.fsync_dir(&obj_dir).await;
 }
 
-async fn seed_12_drive_ec4_txa_and_txb_legacy_bkp(
+async fn seed_txa_and_txb_legacy_bkp(
+    topology: TopologySpec,
     seed: u64,
     bucket: &str,
     key: &str,
     bkp_slot: usize,
 ) -> (SimCluster, String, DeleteReceipt) {
-    let ec4_12 = TopologySpec::new("3x4", 3, 4);
-    assert_eq!(ec4_12.total_drives, 12);
-    assert_eq!(ec4_12.parity_shards, 4);
-    assert_eq!(ec4_12.data_shards, 8);
-
     let cluster = SimCluster::new_with_config(
-        ec4_12,
+        topology,
         seed,
         ClusterSimConfig {
             buggify_prob: 0.0,
@@ -496,15 +514,15 @@ async fn seed_12_drive_ec4_txa_and_txb_legacy_bkp(
             &nodes[0],
             bucket,
             key,
-            b"issue-9669-payload-12-drive-ec4",
+            b"issue-9669-payload",
             PutConditions::default(),
         )
         .await
-        .expect("seed object on 12-drive EC:4 set");
+        .expect("seed object on cluster");
     let del_gen = cluster
         .delete_object_unversioned_absence(&nodes[0], bucket, key)
         .await
-        .expect("commit TxA delete on 12-drive EC:4 set");
+        .expect("commit TxA delete on cluster");
 
     let txa_receipt = DeleteReceipt {
         receipt_id: "txa-commit-finished".to_string(),
@@ -530,7 +548,7 @@ async fn seed_12_drive_ec4_txa_and_txb_legacy_bkp(
             let bkp_path = format!("{obj_dir}/xl.meta.bkp");
             disk.write_file(&bkp_path, Bytes::from_static(LEGACY_BKP_BYTES))
                 .await
-                .expect("plant TxB unjournaled xl.meta.bkp on 1/12 drive");
+                .expect("plant TxB unjournaled xl.meta.bkp on 1/N drive");
             disk.fsync_file(&bkp_path).await.expect("fsync TxB backup");
         }
         fsync_dir_chain(disk, &obj_dir)
@@ -581,29 +599,36 @@ struct ScenarioExecutionResult {
     keyed_events_emitted_and_deduplicated: bool,
     parked_with_identity_and_risk_rejected: bool,
     no_redispatch_loop: bool,
+    checkpoint_skips_blocked_state_on_disk: bool,
     restart_reinspection_clean: bool,
     post_resolution_recheck_converged: bool,
     incarnation_mismatch_fenced: bool,
     violations: Vec<(&'static str, String)>,
 }
 
-async fn execute_issue_9669_run(seed: u64, mode: ExecutionMode) -> ScenarioExecutionResult {
+async fn execute_issue_9669_run(
+    topology: TopologySpec,
+    seed: u64,
+    mode: ExecutionMode,
+) -> ScenarioExecutionResult {
     let rng = SimRng::from_seed(seed).fork("issue-9669");
-    let bkp_slot = rng.gen_range_usize(12);
+    let total_drives = topology.total_drives;
+    let bkp_slot = rng.gen_range_usize(total_drives);
     let bucket = "bkt-9669";
     let key = "obj-9669";
     let mut ops = 0u64;
     let mut violations = Vec::new();
 
     let (cluster, version_id, txa_receipt) =
-        seed_12_drive_ec4_txa_and_txb_legacy_bkp(seed ^ 0x9669, bucket, key, bkp_slot).await;
+        seed_txa_and_txb_legacy_bkp(topology, seed ^ 0x9669, bucket, key, bkp_slot).await;
+    let via_node = cluster.topology.node_ids()[0].clone();
     ops += 2;
 
     let initial_counts = count_disk_artifacts(&cluster, bucket, key).await;
-    if initial_counts != (0, 12, 1, Some(LEGACY_BKP_BYTES.to_vec())) {
+    if initial_counts != (0, total_drives, 1, Some(LEGACY_BKP_BYTES.to_vec())) {
         violations.push((
             "initial_state_mismatch",
-            format!("unexpected initial 12-drive state: {initial_counts:?}"),
+            format!("unexpected initial {total_drives}-drive state: {initial_counts:?}"),
         ));
     }
 
@@ -611,28 +636,27 @@ async fn execute_issue_9669_run(seed: u64, mode: ExecutionMode) -> ScenarioExecu
     let mut coordinator = DurableMrfCoordinator::open(mode, mrf_disk).await;
     let mut events = StorageEventLog::default();
 
-    // 1. Exact-key recovery surfaces DeleteRecoveryLegacyAmbiguous (never SlowDown)
-    //    and preserves both TxB xl.meta.bkp and all 12/12 TxA receipts.
-    let exact_res = if mode == ExecutionMode::MutantUnparkedLoop {
-        Err(StoreError::Internal("SlowDown".to_string()))
-    } else if mode == ExecutionMode::MutantBackupLoss {
-        purge_legacy_backup_and_receipts(&cluster, bucket, key).await;
-        Ok(DeleteRecoveryOutcome::AdoptedAndSettled {
-            superseded_drives_adopted: 0,
-            rollback_backups_settled: 1,
-        })
-    } else {
-        cluster
-            .recover_unversioned_delete_multi_receipt(
-                "n1",
-                bucket,
-                key,
-                None,
-                AdoptCommitSelectionMode::PerCopyMatchingAuthority,
-            )
-            .await
-    };
+    // 1. Exact-key recovery calls `recover_unversioned_delete_multi_receipt` on the
+    //    real SimCluster in every mode. Fixed9669 surfaces DeleteRecoveryLegacyAmbiguous;
+    //    MutantUnparkedLoop downgrades that real outcome into retryable SlowDown.
+    let real_exact_res = cluster
+        .recover_unversioned_delete_multi_receipt(
+            &via_node,
+            bucket,
+            key,
+            None,
+            AdoptCommitSelectionMode::PerCopyMatchingAuthority,
+        )
+        .await;
     ops += 1;
+
+    let exact_res = match (mode, real_exact_res) {
+        (
+            ExecutionMode::MutantUnparkedLoop,
+            Ok(DeleteRecoveryOutcome::DeleteRecoveryLegacyAmbiguous { .. }),
+        ) => Err(StoreError::Internal("SlowDown".to_string())),
+        (_, other) => other,
+    };
 
     let exact_recovery_legacy_ambiguous_no_slowdown = match &exact_res {
         Ok(DeleteRecoveryOutcome::DeleteRecoveryLegacyAmbiguous {
@@ -648,12 +672,25 @@ async fn execute_issue_9669_run(seed: u64, mode: ExecutionMode) -> ScenarioExecu
         ));
     }
 
-    // 2. Background DeleteRecoveryRuntime stops requeue cleanly without spinning.
+    // 2. Background DeleteRecoveryRuntime polls real SimCluster state. Fixed9669 parks
+    //    and stops requeue; MutantUnparkedLoop reacts to the real outcome by re-queuing.
     cluster.enqueue_delete_recovery_hint(bucket, key, txa_receipt.delete_generation, 0);
-    let first_poll = cluster.poll_delete_recovery("n1", 0).await;
-    let second_poll = cluster.poll_delete_recovery("n1", 5_000).await;
+    let first_poll = cluster.poll_delete_recovery(&via_node, 0).await;
+    if mode == ExecutionMode::MutantUnparkedLoop
+        && matches!(
+            first_poll.as_slice(),
+            [DeleteRecoveryStepResult::ParkedUnadoptableConflict {
+                outcome: DeleteRecoveryOutcome::DeleteRecoveryLegacyAmbiguous { .. },
+                ..
+            }]
+        )
+    {
+        cluster.enqueue_delete_recovery_hint(bucket, key, txa_receipt.delete_generation, 5_000);
+    }
+    let second_poll = cluster.poll_delete_recovery(&via_node, 5_000).await;
     let rt_metrics = cluster.delete_recovery_metrics();
     ops += 2;
+
     let background_requeue_stopped = matches!(
         first_poll.as_slice(),
         [DeleteRecoveryStepResult::ParkedUnadoptableConflict {
@@ -664,8 +701,7 @@ async fn execute_issue_9669_run(seed: u64, mode: ExecutionMode) -> ScenarioExecu
     ) && second_poll.is_empty()
         && rt_metrics.pending_keys == 0
         && rt_metrics.unadoptable_conflicts_parked == 1
-        && rt_metrics.failed_spins == 0
-        && mode != ExecutionMode::MutantUnparkedLoop;
+        && rt_metrics.failed_spins == 0;
     if !background_requeue_stopped {
         violations.push((
             "background_requeue_not_stopped",
@@ -673,13 +709,14 @@ async fn execute_issue_9669_run(seed: u64, mode: ExecutionMode) -> ScenarioExecu
         ));
     }
 
-    // 3. Incarnation-fenced object heal emits keyed heal_storage_repair_op (result=failed)
-    //    with bucket/object/version_id and suppresses repeats; incarnation mismatch fails closed.
+    // 3. Incarnation-fenced object heal calls `recover_unversioned_delete_multi_receipt`,
+    //    emits keyed heal_storage_repair_op (result=failed) with bucket/object/version_id,
+    //    and suppresses repeats; incarnation mismatch fails closed.
     let incarnation = 7u64;
     let mismatch = heal_object_incarnation_fenced(
         &cluster,
         &IncarnationHealRequest {
-            via_node: "n1",
+            via_node: &via_node,
             bucket,
             object: key,
             version_id: Some(&version_id),
@@ -695,7 +732,7 @@ async fn execute_issue_9669_run(seed: u64, mode: ExecutionMode) -> ScenarioExecu
         let _ = heal_object_incarnation_fenced(
             &cluster,
             &IncarnationHealRequest {
-                via_node: "n1",
+                via_node: &via_node,
                 bucket,
                 object: key,
                 version_id: Some(&version_id),
@@ -709,8 +746,9 @@ async fn execute_issue_9669_run(seed: u64, mode: ExecutionMode) -> ScenarioExecu
         ops += 1;
     }
 
-    // 4. Durable MRF partial-write responsibility parks in blocked_delete_legacy_ambiguous,
-    //    exposes key identity in listing, rejects risk acceptance, emits deduplicated keyed
+    // 4. Durable MRF partial-write responsibility calls `recover_unversioned_delete_multi_receipt`,
+    //    parks in-memory (`#[serde(skip)]`) in blocked_delete_legacy_ambiguous, exposes key
+    //    identity in listing, rejects risk acceptance, emits deduplicated keyed
     //    heal_storage_repair_op, and stops re-dispatching repeated failing tasks.
     coordinator
         .enqueue_partial_write(
@@ -721,15 +759,37 @@ async fn execute_issue_9669_run(seed: u64, mode: ExecutionMode) -> ScenarioExecu
             incarnation,
         )
         .await;
-    let initial_dispatch = coordinator.step_worker(&cluster, "n1", &mut events).await;
+    let initial_dispatch = coordinator
+        .step_worker(&cluster, &via_node, &mut events)
+        .await;
     let mut later_dispatches = 0usize;
     for _ in 0..15 {
-        later_dispatches += coordinator.step_worker(&cluster, "n1", &mut events).await;
+        later_dispatches += coordinator
+            .step_worker(&cluster, &via_node, &mut events)
+            .await;
         ops += 1;
     }
 
+    let persisted_json = coordinator
+        .disk
+        .read_file(MRF_STATE_PATH)
+        .await
+        .expect("read persisted MRF checkpoint");
+    let persisted_str = String::from_utf8_lossy(&persisted_json);
+    let checkpoint_skips_blocked_state_on_disk = !persisted_str
+        .contains("blocked_delete_legacy_ambiguous")
+        && !persisted_str.contains("BlockedDeleteLegacyAmbiguous");
+    if !checkpoint_skips_blocked_state_on_disk {
+        violations.push((
+            "blocked_state_persisted_on_disk",
+            format!("unexpected persisted block marker in {persisted_str}"),
+        ));
+    }
+
     let listed = coordinator.list_responsibilities();
-    let risk_res = coordinator.accept_risk("mrf-pw-9669").await;
+    let risk_res = coordinator
+        .accept_unverified_legacy_risk(&cluster, "mrf-pw-9669")
+        .await;
     let listed_after_risk = coordinator.list_responsibilities();
 
     let parked_with_identity_and_risk_rejected = listed.len() == 1
@@ -787,7 +847,7 @@ async fn execute_issue_9669_run(seed: u64, mode: ExecutionMode) -> ScenarioExecu
 
     let counts_before_restart = count_disk_artifacts(&cluster, bucket, key).await;
     let backup_and_receipts_preserved =
-        counts_before_restart == (0, 12, 1, Some(LEGACY_BKP_BYTES.to_vec()));
+        counts_before_restart == (0, total_drives, 1, Some(LEGACY_BKP_BYTES.to_vec()));
     if !backup_and_receipts_preserved {
         violations.push((
             "ambiguous_backup_or_txa_receipts_lost",
@@ -795,7 +855,10 @@ async fn execute_issue_9669_run(seed: u64, mode: ExecutionMode) -> ScenarioExecu
         ));
     }
 
-    // 5. Simulate full crash/restart and re-inspection while residue is still present.
+    // 5. Simulate full crash/restart matching `rustfs/rustfs#10207`:
+    //    `#[serde(skip)]` reloads unresolved entries as `pending`, worker performs
+    //    exactly 1 re-inspection pass via `recover_unversioned_delete_multi_receipt`,
+    //    emits at most 1 post-restart keyed event, re-parks, and halts further dispatches.
     for env in cluster.nodes.values() {
         for disk in &env.disks {
             disk.crash_and_reboot();
@@ -804,30 +867,46 @@ async fn execute_issue_9669_run(seed: u64, mode: ExecutionMode) -> ScenarioExecu
     coordinator.disk.crash_and_reboot();
     let mut restarted_coordinator =
         DurableMrfCoordinator::open(mode, coordinator.disk.clone()).await;
+    let reloaded_listed = restarted_coordinator.list_responsibilities();
+    let reloaded_as_pending = mode != ExecutionMode::Fixed9669
+        || (reloaded_listed.len() == 1 && reloaded_listed[0].status == "pending");
+
     events.clear_dedup_epoch();
-    let reinspect_res = restarted_coordinator
-        .recheck(&cluster, "n1", bucket, key, Some(&version_id), &mut events)
+    let post_restart_first_dispatch = restarted_coordinator
+        .step_worker(&cluster, &via_node, &mut events)
         .await;
+    let mut post_restart_later_dispatches = 0usize;
+    for _ in 0..10 {
+        post_restart_later_dispatches += restarted_coordinator
+            .step_worker(&cluster, &via_node, &mut events)
+            .await;
+        ops += 1;
+    }
     let reinspect_repeat_res = restarted_coordinator
-        .recheck(&cluster, "n1", bucket, key, Some(&version_id), &mut events)
-        .await;
-    let post_restart_dispatch = restarted_coordinator
-        .step_worker(&cluster, "n1", &mut events)
+        .recheck(
+            &cluster,
+            &via_node,
+            bucket,
+            key,
+            Some(&version_id),
+            &mut events,
+        )
         .await;
     let post_restart_counts = count_disk_artifacts(&cluster, bucket, key).await;
     let post_restart_listed = restarted_coordinator.list_responsibilities();
-    ops += 3;
+    ops += 2;
 
-    let restart_reinspection_clean = matches!(
-        (&reinspect_res, &reinspect_repeat_res),
-        (
-            Ok(DeleteRecoveryOutcome::DeleteRecoveryLegacyAmbiguous { .. }),
-            Ok(DeleteRecoveryOutcome::DeleteRecoveryLegacyAmbiguous { .. }),
+    let restart_reinspection_clean = reloaded_as_pending
+        && post_restart_first_dispatch == 1
+        && post_restart_later_dispatches == 0
+        && matches!(
+            reinspect_repeat_res,
+            Ok(DeleteRecoveryOutcome::DeleteRecoveryLegacyAmbiguous { .. })
         )
-    ) && post_restart_dispatch == 0
-        && post_restart_counts == (0, 12, 1, Some(LEGACY_BKP_BYTES.to_vec()))
+        && post_restart_counts == (0, total_drives, 1, Some(LEGACY_BKP_BYTES.to_vec()))
         && post_restart_listed.len() == 1
         && post_restart_listed[0].status == "blocked_delete_legacy_ambiguous"
+        && post_restart_listed[0].dispatch_count == 2
         && events
             .failed_events_for_source(HealEventSource::MrfObjectHeal)
             .len()
@@ -836,31 +915,28 @@ async fn execute_issue_9669_run(seed: u64, mode: ExecutionMode) -> ScenarioExecu
         violations.push((
             "restart_reinspection_failed",
             format!(
-                "reinspect={reinspect_res:?}, dispatch={post_restart_dispatch}, counts={post_restart_counts:?}"
+                "reloaded_as_pending={reloaded_as_pending}, first_dispatch={post_restart_first_dispatch}, later={post_restart_later_dispatches}, reinspect={reinspect_repeat_res:?}, counts={post_restart_counts:?}, listed={post_restart_listed:?}"
             ),
         ));
     }
 
-    // 6. Operator resolves ambiguous residue on the 1/12 drive and invokes `recheck` ->
-    //    TxA receipts settle across all 12 drives, MRF converges, and DeleteBucket succeeds.
-    let (bkp_node, bkp_drive, _) = cluster
-        .drive_slots()
-        .into_iter()
-        .find(|(_, _, global_idx)| *global_idx == bkp_slot)
-        .expect("locate 1/12 backup drive slot");
-    let obj_dir = format!("{bucket}/{key}");
-    let bkp_disk = &cluster.nodes[&bkp_node].disks[bkp_drive];
-    let _ = bkp_disk
-        .remove_file(&format!("{obj_dir}/xl.meta.bkp"))
-        .await;
-    let _ = bkp_disk.fsync_dir(&obj_dir).await;
+    // 6. Operator resolves ambiguous residue on the 1/N drive and invokes `recheck` ->
+    //    TxA receipts settle across all N drives, MRF converges, and DeleteBucket succeeds.
+    remove_legacy_backup_on_slot(&cluster, bucket, key, bkp_slot).await;
 
     let recheck_after_resolve = restarted_coordinator
-        .recheck(&cluster, "n1", bucket, key, Some(&version_id), &mut events)
+        .recheck(
+            &cluster,
+            &via_node,
+            bucket,
+            key,
+            Some(&version_id),
+            &mut events,
+        )
         .await;
     let final_listed = restarted_coordinator.list_responsibilities();
     let final_counts = count_disk_artifacts(&cluster, bucket, key).await;
-    let delete_bucket_res = cluster.delete_bucket("n1", bucket).await;
+    let delete_bucket_res = cluster.delete_bucket(&via_node, bucket).await;
     ops += 2;
 
     // Verify convergence persists across another crash/reboot.
@@ -870,9 +946,9 @@ async fn execute_issue_9669_run(seed: u64, mode: ExecutionMode) -> ScenarioExecu
     let post_resolution_recheck_converged = matches!(
         recheck_after_resolve,
         Ok(DeleteRecoveryOutcome::MultiReceiptAdoptedAndSettled {
-            receipts_cleaned: 12,
+            receipts_cleaned,
             ..
-        } | DeleteRecoveryOutcome::AdoptedAndSettled { .. })
+        }) if receipts_cleaned == total_drives
     ) && final_listed.is_empty()
         && post_converge_reloaded.list_responsibilities().is_empty()
         && final_counts == (0, 0, 0, None)
@@ -894,6 +970,7 @@ async fn execute_issue_9669_run(seed: u64, mode: ExecutionMode) -> ScenarioExecu
         keyed_events_emitted_and_deduplicated,
         parked_with_identity_and_risk_rejected,
         no_redispatch_loop,
+        checkpoint_skips_blocked_state_on_disk,
         restart_reinspection_clean,
         post_resolution_recheck_converged,
         incarnation_mismatch_fenced,
@@ -901,10 +978,10 @@ async fn execute_issue_9669_run(seed: u64, mode: ExecutionMode) -> ScenarioExecu
     }
 }
 
-/// G25. Deterministic DST scenario modeling `rustfs/rustfs#9669`:
-/// 12-drive EC:4 finished delete (`TxA CommitFinished`, 12/12 receipts, 0/12 `xl.meta`)
-/// coexisting with an unjournaled legacy backup (`TxB LegacyAmbiguous xl.meta.bkp` on
-/// 1/12 drives, absent on 11/12).
+/// G29. Deterministic DST scenario modeling `rustfs/rustfs#9669` and `#10207`:
+/// On the active cluster `topology`, finished delete (`TxA CommitFinished`, N/N
+/// receipts, 0/N `xl.meta`) coexists with an unjournaled legacy backup (`TxB
+/// LegacyAmbiguous xl.meta.bkp` on 1/N drives, absent on (N-1)/N).
 pub(crate) async fn run_delete_legacy_ambiguous_scenario(
     topology: TopologySpec,
     seed: u64,
@@ -912,14 +989,17 @@ pub(crate) async fn run_delete_legacy_ambiguous_scenario(
     oracle: &mut ConsistencyOracle,
     trace: &mut Vec<String>,
 ) -> u64 {
-    let fixed = execute_issue_9669_run(seed, ExecutionMode::Fixed9669).await;
+    let fixed = execute_issue_9669_run(topology, seed, ExecutionMode::Fixed9669).await;
     let mutant_loop =
-        execute_issue_9669_run(seed ^ 0xBAD1, ExecutionMode::MutantUnparkedLoop).await;
-    let mutant_loss = execute_issue_9669_run(seed ^ 0xBAD2, ExecutionMode::MutantBackupLoss).await;
+        execute_issue_9669_run(topology, seed ^ 0xBAD1, ExecutionMode::MutantUnparkedLoop).await;
+    let mutant_loss =
+        execute_issue_9669_run(topology, seed ^ 0xBAD2, ExecutionMode::MutantBackupLoss).await;
 
     let loop_detected = !mutant_loop.no_redispatch_loop
         && !mutant_loop.background_requeue_stopped
         && !mutant_loop.keyed_events_emitted_and_deduplicated
+        && !mutant_loop.exact_recovery_legacy_ambiguous_no_slowdown
+        && !mutant_loop.restart_reinspection_clean
         && !mutant_loop.violations.is_empty();
     let backup_loss_detected = !mutant_loss.backup_and_receipts_preserved
         && !mutant_loss.parked_with_identity_and_risk_rejected
@@ -929,7 +1009,10 @@ pub(crate) async fn run_delete_legacy_ambiguous_scenario(
     probes.always(
         "delete_legacy_ambiguous.txa_receipts_and_txb_backup_preserved",
         fixed.backup_and_receipts_preserved,
-        json!({"preserved": fixed.backup_and_receipts_preserved}),
+        json!({
+            "preserved": fixed.backup_and_receipts_preserved,
+            "total_drives": topology.total_drives,
+        }),
     );
     probes.always(
         "delete_legacy_ambiguous.exact_recovery_surfaces_legacy_ambiguous_and_stops_requeue",
@@ -949,10 +1032,13 @@ pub(crate) async fn run_delete_legacy_ambiguous_scenario(
     );
     probes.always(
         "delete_legacy_ambiguous.mrf_parked_rejects_risk_acceptance_and_stops_redispatch",
-        fixed.parked_with_identity_and_risk_rejected && fixed.no_redispatch_loop,
+        fixed.parked_with_identity_and_risk_rejected
+            && fixed.no_redispatch_loop
+            && fixed.checkpoint_skips_blocked_state_on_disk,
         json!({
             "parked_and_risk_rejected": fixed.parked_with_identity_and_risk_rejected,
             "no_redispatch": fixed.no_redispatch_loop,
+            "checkpoint_skips_blocked": fixed.checkpoint_skips_blocked_state_on_disk,
         }),
     );
     probes.always(
@@ -986,12 +1072,14 @@ pub(crate) async fn run_delete_legacy_ambiguous_scenario(
     }
 
     trace.push(format!(
-        "delete_legacy_ambiguous:campaign={}:preserved={}:requeue_stopped={}:dedup={}:parked={}:restart={}:converged={}:mutants={mutants_detected}",
+        "delete_legacy_ambiguous:topology={}:drives={}:preserved={}:requeue_stopped={}:dedup={}:parked={}:serde_skip={}:restart={}:converged={}:mutants={mutants_detected}",
         topology.name,
+        topology.total_drives,
         fixed.backup_and_receipts_preserved,
         fixed.background_requeue_stopped,
         fixed.keyed_events_emitted_and_deduplicated,
         fixed.parked_with_identity_and_risk_rejected,
+        fixed.checkpoint_skips_blocked_state_on_disk,
         fixed.restart_reinspection_clean,
         fixed.post_resolution_recheck_converged
     ));
@@ -1002,10 +1090,20 @@ pub(crate) async fn run_delete_legacy_ambiguous_scenario(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::topology::TopologyKind;
+
+    fn ec4_12_drive_topology() -> TopologySpec {
+        let spec = TopologySpec::new("3x4", 3, 4);
+        assert_eq!(spec.total_drives, 12);
+        assert_eq!(spec.parity_shards, 4);
+        assert_eq!(spec.data_shards, 8);
+        spec
+    }
 
     #[tokio::test]
     async fn txa_committed_delete_and_txb_legacy_bkp_preserve_backup_and_park_mrf() {
-        let res = execute_issue_9669_run(9669, ExecutionMode::Fixed9669).await;
+        let res =
+            execute_issue_9669_run(ec4_12_drive_topology(), 9669, ExecutionMode::Fixed9669).await;
         assert!(
             res.violations.is_empty(),
             "unexpected violations: {:?}",
@@ -1017,27 +1115,56 @@ mod tests {
         assert!(res.keyed_events_emitted_and_deduplicated);
         assert!(res.parked_with_identity_and_risk_rejected);
         assert!(res.no_redispatch_loop);
+        assert!(res.checkpoint_skips_blocked_state_on_disk);
     }
 
     #[tokio::test]
     async fn restart_reinspection_and_operator_resolution_recheck_converge() {
-        let res = execute_issue_9669_run(19669, ExecutionMode::Fixed9669).await;
+        let res =
+            execute_issue_9669_run(ec4_12_drive_topology(), 19669, ExecutionMode::Fixed9669).await;
         assert!(
             res.violations.is_empty(),
             "unexpected violations: {:?}",
             res.violations
         );
+        assert!(res.checkpoint_skips_blocked_state_on_disk);
         assert!(res.restart_reinspection_clean);
         assert!(res.post_resolution_recheck_converged);
         assert!(res.incarnation_mismatch_fenced);
     }
 
     #[tokio::test]
+    async fn scenario_honors_passed_topologies_beyond_3x4() {
+        for topo in [
+            TopologyKind::FourByFour.spec(),
+            TopologyKind::ThreeByTwo.spec(),
+            TopologyKind::FourByTwo.spec(),
+        ] {
+            let res = execute_issue_9669_run(topo, 9669, ExecutionMode::Fixed9669).await;
+            assert!(
+                res.violations.is_empty(),
+                "topology {} had violations: {:?}",
+                topo.name,
+                res.violations
+            );
+            assert!(res.restart_reinspection_clean);
+            assert!(res.post_resolution_recheck_converged);
+        }
+    }
+
+    #[tokio::test]
     async fn mutant_unparked_mrf_loop_violates_invariants() {
-        let res = execute_issue_9669_run(9669, ExecutionMode::MutantUnparkedLoop).await;
+        let res = execute_issue_9669_run(
+            ec4_12_drive_topology(),
+            9669,
+            ExecutionMode::MutantUnparkedLoop,
+        )
+        .await;
         assert!(!res.no_redispatch_loop);
         assert!(!res.background_requeue_stopped);
         assert!(!res.keyed_events_emitted_and_deduplicated);
+        assert!(!res.exact_recovery_legacy_ambiguous_no_slowdown);
+        assert!(!res.restart_reinspection_clean);
         assert!(
             res.violations
                 .iter()
@@ -1056,7 +1183,12 @@ mod tests {
 
     #[tokio::test]
     async fn mutant_backup_loss_and_risk_acceptance_violate_invariants() {
-        let res = execute_issue_9669_run(9669, ExecutionMode::MutantBackupLoss).await;
+        let res = execute_issue_9669_run(
+            ec4_12_drive_topology(),
+            9669,
+            ExecutionMode::MutantBackupLoss,
+        )
+        .await;
         assert!(!res.backup_and_receipts_preserved);
         assert!(!res.parked_with_identity_and_risk_rejected);
         assert!(
@@ -1081,7 +1213,8 @@ mod tests {
         let key = "obj-inc";
         let bkp_slot = 5usize;
         let (cluster, version_id, _) =
-            seed_12_drive_ec4_txa_and_txb_legacy_bkp(96_691, bucket, key, bkp_slot).await;
+            seed_txa_and_txb_legacy_bkp(ec4_12_drive_topology(), 96_691, bucket, key, bkp_slot)
+                .await;
         let mut events = StorageEventLog::default();
         let err = heal_object_incarnation_fenced(
             &cluster,

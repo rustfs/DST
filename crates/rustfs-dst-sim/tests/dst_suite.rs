@@ -731,7 +731,12 @@ fn delete_legacy_ambiguous_verifies_issue_9669_probes_deterministically() {
         "delete_legacy_ambiguous.restart_reinspect_and_post_resolution_recheck_converge",
         "delete_legacy_ambiguous.mutants_unparked_loop_and_backup_loss_rejected",
     ];
-    for topo in [TopologyKind::FourByFour, TopologyKind::ThreeByTwo] {
+    let mut traces = std::collections::BTreeSet::new();
+    for topo in [
+        TopologyKind::FourByFour,
+        TopologyKind::ThreeByTwo,
+        TopologyKind::FourByTwo,
+    ] {
         for seed in 1..=5u64 {
             let first = run_scenario(ScenarioKind::DeleteLegacyAmbiguous, topo, seed);
             let second = run_scenario(ScenarioKind::DeleteLegacyAmbiguous, topo, seed);
@@ -744,6 +749,9 @@ fn delete_legacy_ambiguous_verifies_issue_9669_probes_deterministically() {
                 first, second,
                 "non-determinism in DeleteLegacyAmbiguous ({topo} seed={seed})"
             );
+            if seed == 1 {
+                traces.insert(first.trace_sha256.clone());
+            }
             for probe_id in required {
                 let stats = first
                     .probes
@@ -754,4 +762,9 @@ fn delete_legacy_ambiguous_verifies_issue_9669_probes_deterministically() {
             }
         }
     }
+    assert_eq!(
+        traces.len(),
+        3,
+        "each topology must drive a distinct cluster execution trace"
+    );
 }
