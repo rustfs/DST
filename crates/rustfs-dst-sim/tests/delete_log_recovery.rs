@@ -32,6 +32,8 @@ const LEGACY: &str = "legacy";
 const CONTROL: &str = "objects/control";
 const CONTROL_BYTES: &[u8] = b"unrelated object";
 const SEED: u64 = 10_197;
+// A separate fixture file models the durable extent in the segment header.
+const INSPECTION_EXTENT: &str = "inspection-extent";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 struct Delete {
@@ -140,17 +142,21 @@ async fn persist_legacy_proof(disk: &SimDiskIo, path: &str, bytes: Bytes) {
     disk.fsync_dir(LEGACY).await.unwrap();
 }
 
+fn records(bytes: &[u8]) -> impl Iterator<Item = Record> + '_ {
+    bytes
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).unwrap())
+}
+
 async fn replay(disk: &SimDiskIo) {
     let mut segments = disk.list_dir(LOG).await.unwrap();
     segments.sort_unstable();
     let mut deletes = BTreeMap::new();
     for segment in segments {
         let bytes = disk.read_file(&format!("{LOG}/{segment}")).await.unwrap();
-        for frame in bytes
-            .split(|byte| *byte == b'\n')
-            .filter(|line| !line.is_empty())
-        {
-            match serde_json::from_slice::<Record>(frame).unwrap() {
+        for record in records(&bytes) {
+            match record {
                 Record::Intent(delete, original) => {
                     assert!(deletes.insert(delete, State::Prepared(original)).is_none());
                 }
@@ -214,6 +220,146 @@ async fn assert_absent(disk: &SimDiskIo, path: &str) {
         matches!(disk.read_file(path).await, Err(DiskError::NotFound(_))),
         "expected {path} to be absent"
     );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Observation {
+    Absent,
+    Prepared,
+    Committed,
+    Deferred,
+}
+
+async fn inspect_receipt(disk: &SimDiskIo, requested: Delete) -> Observation {
+    let durable_extent = disk.read_durable_file_sync(INSPECTION_EXTENT).unwrap();
+    let durable_end: usize = serde_json::from_slice(&durable_extent).unwrap();
+    let log = disk.read_file(FIRST).await.unwrap();
+    let (durable, pending) = log.split_at(durable_end);
+
+    // A pending record for this key also invalidates clean absence for a
+    // different transaction requested by the coordinator.
+    if records(pending).any(|record| {
+        matches!(record, Record::Intent(entry, _) | Record::Commit(entry) if entry.key == requested.key)
+    }) {
+        return Observation::Deferred;
+    }
+
+    match disk.read_file(&requested.proof("committed")).await {
+        Ok(_)
+            if records(durable)
+                .any(|record| matches!(record, Record::Commit(entry) if entry == requested)) =>
+        {
+            Observation::Committed
+        }
+        Ok(_) => Observation::Deferred,
+        Err(DiskError::NotFound(_)) => {
+            if records(durable)
+                .any(|record| matches!(record, Record::Intent(entry, _) if entry == requested))
+            {
+                Observation::Prepared
+            } else {
+                Observation::Absent
+            }
+        }
+        Err(error) => panic!("inspect receipt: {error}"),
+    }
+}
+
+#[tokio::test]
+async fn heal_inspection_accepts_only_receipts_covered_by_the_synced_extent() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Cut {
+        ReceiptOnly,
+        ExtentSyncFailure,
+        AfterExtentSync,
+    }
+
+    let delete = Delete {
+        transaction: 5,
+        key: 1,
+    };
+    let older = Delete {
+        transaction: 4,
+        ..delete
+    };
+    let other = Delete { key: 2, ..delete };
+    for cut in [
+        Cut::ReceiptOnly,
+        Cut::ExtentSyncFailure,
+        Cut::AfterExtentSync,
+    ] {
+        let disk = fixture(SEED).await;
+        // Both keys share a batch UUID. A COMMIT for one key cannot certify
+        // the other key's visible receipt.
+        prepare_deletes(&disk, &[(delete, b"old"), (other, b"other")]).await;
+        write_batch(&disk, FIRST, &[Record::Commit(other)]).await;
+        disk.fsync_file(FIRST).await.unwrap();
+        let prepared_end = disk.read_file(FIRST).await.unwrap().len();
+        disk.write_file(
+            INSPECTION_EXTENT,
+            Bytes::from(serde_json::to_vec(&prepared_end).unwrap()),
+        )
+        .await
+        .unwrap();
+        disk.fsync_file(INSPECTION_EXTENT).await.unwrap();
+        disk.fsync_dir("").await.unwrap();
+        assert_eq!(inspect_receipt(&disk, delete).await, Observation::Prepared);
+        assert_eq!(inspect_receipt(&disk, older).await, Observation::Absent);
+
+        let receipt = delete.proof("committed");
+        disk.write_file(&receipt, Bytes::from_static(b"receipt"))
+            .await
+            .unwrap();
+        if cut != Cut::ReceiptOnly {
+            write_batch(&disk, FIRST, &[Record::Commit(delete)]).await;
+            // COMMIT bytes reach disk first. Only the extent sync makes
+            // that batch authoritative for inspection.
+            disk.fsync_file(FIRST).await.unwrap();
+            let end = disk.read_file(FIRST).await.unwrap().len();
+            disk.write_file(
+                INSPECTION_EXTENT,
+                Bytes::from(serde_json::to_vec(&end).unwrap()),
+            )
+            .await
+            .unwrap();
+            if cut == Cut::ExtentSyncFailure {
+                disk.set_offline(true);
+                assert_eq!(
+                    disk.fsync_file(INSPECTION_EXTENT).await,
+                    Err(DiskError::Offline)
+                );
+                disk.set_offline(false);
+            } else {
+                disk.fsync_file(INSPECTION_EXTENT).await.unwrap();
+            }
+        }
+
+        let durable_before = disk.durable_state_hash();
+        let log_before = disk.read_file(FIRST).await.unwrap();
+        let expected = if cut == Cut::AfterExtentSync {
+            Observation::Committed
+        } else {
+            Observation::Deferred
+        };
+        assert_eq!(inspect_receipt(&disk, delete).await, expected, "{cut:?}");
+        let expected_older = if cut == Cut::ExtentSyncFailure {
+            Observation::Deferred
+        } else {
+            Observation::Absent
+        };
+        assert_eq!(
+            inspect_receipt(&disk, older).await,
+            expected_older,
+            "{cut:?}"
+        );
+        assert_eq!(disk.durable_state_hash(), durable_before, "{cut:?}");
+        assert_contents(&disk, FIRST, &log_before).await;
+        assert_contents(&disk, &receipt, b"receipt").await;
+
+        disk.crash_and_reboot();
+        assert_absent(&disk, &receipt).await;
+        assert_contents(&disk, CONTROL, CONTROL_BYTES).await;
+    }
 }
 
 #[tokio::test]
