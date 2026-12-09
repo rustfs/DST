@@ -1,0 +1,51 @@
+name: Production HTTP/1 ETag
+
+on:
+  workflow_dispatch:
+    inputs:
+      rustfs_ref:
+        description: RustFS commit SHA or ref containing the HTTP/1 ETag test
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      rustfs_ref:
+        description: RustFS commit SHA or ref containing the HTTP/1 ETag test
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  http1-etag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Require a candidate ref
+        env:
+          RUSTFS_CANDIDATE_REF: ${{ inputs.rustfs_ref }}
+        run: test -n "$RUSTFS_CANDIDATE_REF"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: rustfs/rustfs
+          ref: ${{ inputs.rustfs_ref }}
+          path: rustfs-under-test
+          persist-credentials: false
+      - uses: ./rustfs-under-test/.github/actions/setup
+        with:
+          install-build-packaging-tools: 'false'
+          install-test-tools: 'false'
+          cache-save-if: 'false'
+      - name: Run the native HTTP/1 ETag regression
+        run: scripts/check-http1-etag.sh rustfs-under-test
