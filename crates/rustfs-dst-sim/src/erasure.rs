@@ -318,6 +318,204 @@ pub fn range_http_status(result: &Result<DecodedRange, ErasureError>) -> u16 {
     }
 }
 
+/// Errors returned while parsing or resolving an HTTP `Range` specification (`PR #10056`).
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum RangeError {
+    #[error("invalid range header: {0}")]
+    InvalidSyntax(String),
+    #[error("requested range is not satisfiable")]
+    NotSatisfiable,
+    #[error("range offset arithmetic overflow")]
+    Overflow,
+}
+
+/// HTTP `Range` byte specification (`bytes=start-end`, `bytes=start-`, or `bytes=-suffix`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum RangeSpec {
+    ByteRange { start: u64, end: Option<u64> },
+    Suffix { length: u64 },
+}
+
+/// Resolved inclusive byte range `[start, end_inclusive]` with exact `length`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedRange {
+    pub start: u64,
+    pub end_inclusive: u64,
+    pub length: u64,
+}
+
+impl RangeSpec {
+    /// Parse a single HTTP `Range: bytes=...` header value.
+    pub fn parse(header: &str) -> Result<Self, RangeError> {
+        let trimmed = header.trim();
+        let spec = trimmed
+            .strip_prefix("bytes=")
+            .ok_or_else(|| RangeError::InvalidSyntax(trimmed.to_string()))?;
+        if spec.contains(',') {
+            return Err(RangeError::InvalidSyntax(
+                "multipart byte ranges are not supported".to_string(),
+            ));
+        }
+        let (raw_start, raw_end) = spec
+            .split_once('-')
+            .ok_or_else(|| RangeError::InvalidSyntax(trimmed.to_string()))?;
+        if raw_start.is_empty() {
+            if raw_end.is_empty() {
+                return Err(RangeError::InvalidSyntax(trimmed.to_string()));
+            }
+            let length = raw_end.parse::<u64>().map_err(|_| RangeError::Overflow)?;
+            return Ok(Self::Suffix { length });
+        }
+        let start = raw_start.parse::<u64>().map_err(|_| RangeError::Overflow)?;
+        let end = if raw_end.is_empty() {
+            None
+        } else {
+            let parsed_end = raw_end.parse::<u64>().map_err(|_| RangeError::Overflow)?;
+            if parsed_end < start {
+                return Err(RangeError::InvalidSyntax(format!(
+                    "start ({start}) > end ({parsed_end})"
+                )));
+            }
+            Some(parsed_end)
+        };
+        Ok(Self::ByteRange { start, end })
+    }
+
+    /// Resolve against an object of size `object_len` using overflow-safe arithmetic.
+    ///
+    /// Per RFC 9110 and `rustfs/rustfs#10056`, any range (including suffix ranges
+    /// `bytes=-N`) on a 0-byte object returns `Err(RangeError::NotSatisfiable)` (`416`).
+    pub fn resolve(&self, object_len: u64) -> Result<ResolvedRange, RangeError> {
+        if object_len == 0 {
+            return Err(RangeError::NotSatisfiable);
+        }
+        match *self {
+            Self::Suffix { length } => {
+                if length == 0 {
+                    return Err(RangeError::NotSatisfiable);
+                }
+                let len = length.min(object_len);
+                let start = object_len.checked_sub(len).ok_or(RangeError::Overflow)?;
+                let end_inclusive = object_len
+                    .checked_sub(1)
+                    .ok_or(RangeError::NotSatisfiable)?;
+                Ok(ResolvedRange {
+                    start,
+                    end_inclusive,
+                    length: len,
+                })
+            }
+            Self::ByteRange { start, end } => {
+                if start >= object_len {
+                    return Err(RangeError::NotSatisfiable);
+                }
+                let max_end = object_len - 1;
+                let end_inclusive = match end {
+                    Some(e) => {
+                        if e < start {
+                            return Err(RangeError::InvalidSyntax(format!(
+                                "start ({start}) > end ({e})"
+                            )));
+                        }
+                        e.min(max_end)
+                    }
+                    None => max_end,
+                };
+                let length = end_inclusive
+                    .checked_sub(start)
+                    .and_then(|d| d.checked_add(1))
+                    .ok_or(RangeError::Overflow)?;
+                Ok(ResolvedRange {
+                    start,
+                    end_inclusive,
+                    length,
+                })
+            }
+        }
+    }
+
+    /// Signed `i64` validation mirror of `HTTPRangeSpec::resolve_i64` (`#10056`),
+    /// guarding `i64::MIN` negation and offset addition overflows.
+    pub fn resolve_signed_i64(
+        is_suffix_length: bool,
+        start: i64,
+        end: i64,
+        res_size: i64,
+    ) -> Result<ResolvedRange, RangeError> {
+        if res_size <= 0 {
+            return Err(RangeError::NotSatisfiable);
+        }
+        if is_suffix_length {
+            let suffix_len = if start < 0 {
+                start.checked_neg().ok_or(RangeError::Overflow)?
+            } else {
+                start
+            };
+            if suffix_len <= 0 {
+                return Err(RangeError::NotSatisfiable);
+            }
+            let len = suffix_len.min(res_size);
+            let resolved_start = res_size.checked_sub(len).ok_or(RangeError::Overflow)?;
+            let start_u = u64::try_from(resolved_start).map_err(|_| RangeError::Overflow)?;
+            let len_u = u64::try_from(len).map_err(|_| RangeError::Overflow)?;
+            let end_inclusive = start_u
+                .checked_add(len_u)
+                .and_then(|v| v.checked_sub(1))
+                .ok_or(RangeError::Overflow)?;
+            return Ok(ResolvedRange {
+                start: start_u,
+                end_inclusive,
+                length: len_u,
+            });
+        }
+        if start < 0 || end < -1 || (end > -1 && start > end) {
+            return Err(RangeError::InvalidSyntax(format!(
+                "invalid signed range start={start}, end={end}"
+            )));
+        }
+        if start >= res_size {
+            return Err(RangeError::NotSatisfiable);
+        }
+        let len = if end == -1 {
+            res_size.checked_sub(start).ok_or(RangeError::Overflow)?
+        } else {
+            let clamped = end.min(res_size - 1);
+            clamped
+                .checked_sub(start)
+                .and_then(|d| d.checked_add(1))
+                .ok_or(RangeError::Overflow)?
+        };
+        let start_u = u64::try_from(start).map_err(|_| RangeError::Overflow)?;
+        let len_u = u64::try_from(len).map_err(|_| RangeError::Overflow)?;
+        let end_inclusive = start_u
+            .checked_add(len_u)
+            .and_then(|v| v.checked_sub(1))
+            .ok_or(RangeError::Overflow)?;
+        Ok(ResolvedRange {
+            start: start_u,
+            end_inclusive,
+            length: len_u,
+        })
+    }
+
+    /// Slice an in-memory payload according to this `RangeSpec`.
+    pub fn slice_bytes<'a>(&self, payload: &'a [u8]) -> Result<(u16, &'a [u8]), RangeError> {
+        let resolved = self.resolve(payload.len() as u64)?;
+        let start = usize::try_from(resolved.start).map_err(|_| RangeError::Overflow)?;
+        let end = usize::try_from(resolved.end_inclusive).map_err(|_| RangeError::Overflow)?;
+        Ok((206, &payload[start..=end]))
+    }
+
+    /// Map a resolved range outcome to an HTTP status code (`206`, `416`, or `400`).
+    pub fn http_status(result: &Result<ResolvedRange, RangeError>) -> u16 {
+        match result {
+            Ok(_) => 206,
+            Err(RangeError::NotSatisfiable) => 416,
+            Err(RangeError::InvalidSyntax(_) | RangeError::Overflow) => 400,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

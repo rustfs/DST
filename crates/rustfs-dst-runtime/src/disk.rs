@@ -1401,6 +1401,18 @@ impl SimDiskIo {
         inode.durable_data.clone()
     }
 
+    /// Synchronously read a file from the live volatile namespace (if present and not unlinked).
+    pub fn read_volatile_file_sync(&self, path: &str) -> Option<Bytes> {
+        let norm = normalize_path(path).ok()?;
+        let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        let id = inner.lookup(&norm, false)?;
+        let inode = inner.inodes.get(&id)?;
+        if inode.is_dir {
+            return None;
+        }
+        Some(inode.volatile_data.clone())
+    }
+
     pub fn crash_count(&self) -> u64 {
         self.inner
             .lock()
