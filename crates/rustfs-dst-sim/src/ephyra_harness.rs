@@ -1247,8 +1247,9 @@ pub struct ScalePool {
     pub sets: Vec<SimCluster>,
 }
 
-/// Virtual multi-pool, multi-erasure-set cluster supporting 128-node / 256-drive (`32x2+32x2+64x2`)
-/// and 128-node / 512-drive (`128x4`) deterministic scale simulations over real [`SimCluster`] sets.
+/// Virtual multi-pool, multi-erasure-set cluster supporting 128-node and 256-node
+/// (`32x2+32x2+64x2`, `64x2+64x2+128x2`, `128x4`, and `256x4`) deterministic scale
+/// simulations over real [`SimCluster`] sets.
 pub struct MultiSetScaleCluster {
     pub base_seed: u64,
     pub pools: Vec<ScalePool>,
@@ -1275,6 +1276,21 @@ impl MultiSetScaleCluster {
         cluster
     }
 
+    /// Construct a `64x2` baseline pool (`64` virtual nodes, `128` drives, `8` erasure sets × 16).
+    pub fn new_64x2(seed: u64) -> Self {
+        let mut cluster = Self {
+            base_seed: seed,
+            pools: Vec::new(),
+            vnodes: Vec::new(),
+            key_routes: BTreeMap::new(),
+            compression: SimCompressionCluster::new(&[], CompressionPersistMode::FixedDeltaCas),
+            batch_locks: SimBatchLockManager::new(64),
+            versioned_buckets: BTreeSet::new(),
+        };
+        cluster.add_pool(64, 2);
+        cluster
+    }
+
     /// Construct a `128x4` full-width cluster (`128` virtual nodes, `512` drives, `32` erasure sets × 16).
     pub fn new_128x4(seed: u64) -> Self {
         let mut cluster = Self {
@@ -1287,6 +1303,21 @@ impl MultiSetScaleCluster {
             versioned_buckets: BTreeSet::new(),
         };
         cluster.add_pool(128, 4);
+        cluster
+    }
+
+    /// Construct a `256x4` full-width cluster (`256` virtual nodes, `1,024` drives, `64` erasure sets × 16).
+    pub fn new_256x4(seed: u64) -> Self {
+        let mut cluster = Self {
+            base_seed: seed,
+            pools: Vec::new(),
+            vnodes: Vec::new(),
+            key_routes: BTreeMap::new(),
+            compression: SimCompressionCluster::new(&[], CompressionPersistMode::FixedDeltaCas),
+            batch_locks: SimBatchLockManager::new(256),
+            versioned_buckets: BTreeSet::new(),
+        };
+        cluster.add_pool(256, 4);
         cluster
     }
 

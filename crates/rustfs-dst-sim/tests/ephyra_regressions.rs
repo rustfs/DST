@@ -926,3 +926,292 @@ async fn sim_128node_512drive_128x4_list_fanout_and_batch_lock() {
     }
     assert_eq!(mgr.current_lock_counts(), (0, 0));
 }
+
+#[tokio::test]
+async fn sim_256node_multipool_64x2_64x2_128x2_expand_and_shutdown() {
+    // Stage 1: 64x2 baseline (64 nodes, 128 drives, 8 erasure sets x 16).
+    let mut scale = MultiSetScaleCluster::new_64x2(20_262_561);
+    scale.enable_bucket_versioning("scale-256-bkt");
+    assert_eq!(scale.total_nodes(), 64);
+    assert_eq!(scale.total_drives(), 128);
+    assert_eq!(scale.total_erasure_sets(), 8);
+
+    let mut historical_v1 = Vec::new();
+    for i in 0..24 {
+        let key = format!("hist/obj-{i:02}");
+        let payload = format!("historical-256-payload-{i:02}-{}", "x".repeat(64)).into_bytes();
+        let (_, _, put) = scale
+            .put_object("scale-256-bkt", &key, &payload, Some(0))
+            .await
+            .unwrap();
+        historical_v1.push((key, payload, put.version_id));
+    }
+    let pool0_hashes_before = scale.pool_durable_hashes(0);
+
+    // Stage 2: Hot-expand +64x2 -> 128 nodes / 256 drives / 16 erasure sets.
+    let p1 = scale.add_pool(64, 2);
+    assert_eq!(p1, 1);
+    assert_eq!(scale.total_nodes(), 128);
+    assert_eq!(scale.total_drives(), 256);
+    assert_eq!(scale.total_erasure_sets(), 16);
+    assert_eq!(scale.pool_durable_hashes(0), pool0_hashes_before);
+
+    // Stage 3: Hot-expand +128x2 -> 256 nodes / 512 drives / 32 erasure sets ([8, 8, 16]).
+    let p2 = scale.add_pool(128, 2);
+    assert_eq!(p2, 2);
+    assert_eq!(scale.total_nodes(), 256);
+    assert_eq!(scale.total_drives(), 512);
+    assert_eq!(scale.total_erasure_sets(), 32);
+    let set_counts: Vec<usize> = scale.pools.iter().map(|p| p.sets.len()).collect();
+    assert_eq!(set_counts, vec![8, 8, 16]);
+    let names = scale.node_names();
+    assert_eq!(names.first().map(String::as_str), Some("n001"));
+    assert_eq!(names.last().map(String::as_str), Some("n256"));
+    assert_eq!(scale.pool_durable_hashes(0), pool0_hashes_before);
+
+    // Write versioned objects across all 3 pools in the 32-set cluster.
+    let mut all_versioned = Vec::new();
+    for (pidx, tag) in [(0usize, "p0"), (1usize, "p1"), (2usize, "p2")] {
+        for j in 0..4 {
+            let key = format!("ver/{tag}-{j}");
+            let payload = format!("pool-{pidx}-256-data-{j}").into_bytes();
+            let (_, _, put) = scale
+                .put_object("scale-256-bkt", &key, &payload, Some(pidx))
+                .await
+                .unwrap();
+            all_versioned.push((key, payload, put.version_id));
+        }
+    }
+
+    // Verify all pre-expansion historical objects remain intact across 256 nodes.
+    for (key, payload, _) in &historical_v1 {
+        let got = scale.get_object("scale-256-bkt", key).await.unwrap();
+        assert_eq!(&got.payload, payload);
+    }
+
+    // Cross-3-pool 3-node degraded fault (1 node offline per pool: n001, n065, n129).
+    // Each affected 8x2 set loses 2 drives (<= parity 4).
+    let outage_vnodes = [0usize, 64, 128];
+    for &vn in &outage_vnodes {
+        scale.crash_virtual_node(vn);
+    }
+
+    // Delete one versioned object per pool while the 3 cross-pool nodes are offline.
+    let deleted_targets = [
+        all_versioned[0].clone(),
+        all_versioned[4].clone(),
+        all_versioned[8].clone(),
+    ];
+    for (key, _, _) in &deleted_targets {
+        scale.delete_object("scale-256-bkt", key).await.unwrap();
+    }
+
+    // Restart all 3 faulted nodes and heal versioned DeleteMarkers across all 3 pools.
+    for &vn in &outage_vnodes {
+        scale.restart_virtual_node(vn);
+    }
+    for (key, orig_payload, orig_vid) in &deleted_targets {
+        scale.heal_object("scale-256-bkt", key).await.unwrap();
+        assert!(matches!(
+            scale.get_object("scale-256-bkt", key).await,
+            Err(StoreError::NotFound(_))
+        ));
+        let vers = scale
+            .list_object_versions("scale-256-bkt", key)
+            .await
+            .unwrap();
+        assert_eq!(vers.len(), 2);
+        assert!(!vers[0].is_delete_marker);
+        assert!(vers[1].is_delete_marker);
+        let recovered = scale
+            .get_object_version("scale-256-bkt", key, orig_vid)
+            .await
+            .unwrap();
+        assert_eq!(&recovered.payload, orig_payload);
+    }
+
+    // 256-node simultaneous shutdown with SimCompressionCluster (FixedDeltaCas):
+    // 1) Clean state: zero lock attempts and zero .compression.json lock errors across 256 nodes.
+    let clean_shutdown = scale.compression.shutdown_all_simultaneous().await;
+    assert_eq!(clean_shutdown.len(), 256);
+    assert!(clean_shutdown.iter().all(|(_, r)| r.is_ok()));
+    let m_clean = scale.compression.metrics();
+    assert_eq!(m_clean.lock_acquire_attempts, 0);
+    assert_eq!(m_clean.lock_timeouts_or_quorum_errors, 0);
+    assert_eq!(m_clean.skipped_clean_shutdowns, 256);
+
+    // 2) Dirty state across all 256 nodes: exact merged compression byte delta preserved.
+    let mut expected_orig = 0u64;
+    let mut expected_comp = 0u64;
+    for (idx, nid) in names.iter().enumerate() {
+        let orig = (idx as u64 + 1) * 512;
+        let comp = (idx as u64 + 1) * 200;
+        scale.compression.record_on_node(nid, orig, comp, 1_000);
+        expected_orig += orig;
+        expected_comp += comp;
+    }
+    let dirty_shutdown = scale.compression.shutdown_all_simultaneous().await;
+    assert_eq!(dirty_shutdown.len(), 256);
+    assert!(dirty_shutdown.iter().all(|(_, r)| r.is_ok()));
+    let m_dirty = scale.compression.metrics();
+    assert_eq!(m_dirty.lock_timeouts_or_quorum_errors, 0);
+    assert_eq!(
+        scale.compression.backend_total(),
+        CompressionTotalInfo {
+            original_bytes_total: expected_orig,
+            compressed_bytes_total: expected_comp,
+            compression_operations_total: 256,
+        }
+    );
+}
+
+#[tokio::test]
+async fn sim_256node_1024drive_256x4_list_fanout_and_batch_lock() {
+    // 256 virtual nodes x 4 drives = 1,024 drives, 64 erasure sets x 16 (`4x4`).
+    let mut scale = MultiSetScaleCluster::new_256x4(20_261_024);
+    assert_eq!(scale.total_nodes(), 256);
+    assert_eq!(scale.total_drives(), 1024);
+    assert_eq!(scale.total_erasure_sets(), 64);
+    let names = scale.node_names();
+    assert_eq!(names.first().map(String::as_str), Some("n001"));
+    assert_eq!(names.last().map(String::as_str), Some("n256"));
+
+    let bucket = "wide-1024-bkt";
+    // Populate keys hashed across the 64 erasure sets, with folded prefixes and tombstones.
+    let mut expected_sets_hit = BTreeSet::new();
+    let mut expected_live = BTreeSet::new();
+    let mut faulted_set_keys: Vec<(usize, String, Vec<u8>)> = Vec::new();
+    for i in 0..256usize {
+        let group = i % 8;
+        let key = format!("tenant/g{group:02}/sub/item-{i:03}");
+        let payload = format!("val-256-{i}").into_bytes();
+        let (_, set_idx, _) = scale
+            .put_object(bucket, &key, &payload, Some(0))
+            .await
+            .unwrap();
+        expected_sets_hit.insert(set_idx);
+        if i % 3 == 0 {
+            scale.delete_object(bucket, &key).await.unwrap();
+        } else {
+            if set_idx < 4 {
+                faulted_set_keys.push((set_idx, key.clone(), payload));
+            }
+            expected_live.insert(key);
+        }
+    }
+    scale
+        .put_object(bucket, "dir2/a/b/c/deep2", b"edge", Some(0))
+        .await
+        .unwrap();
+    scale
+        .put_object(bucket, "dir2/a/d/leaf", b"leaf", Some(0))
+        .await
+        .unwrap();
+    assert!(
+        expected_sets_hit.len() >= 56,
+        "expected keys spread widely across 64 erasure sets, got {}",
+        expected_sets_hit.len()
+    );
+    assert!(
+        !faulted_set_keys.is_empty(),
+        "expected live keys landing in the first 4 erasure sets"
+    );
+
+    // 1. Folded-prefix StartAfter across all 64 sets.
+    let folded = scale
+        .list_objects_v2_fanout(&ListObjectsV2Req {
+            bucket: bucket.to_string(),
+            prefix: "dir2/a/".to_string(),
+            delimiter: "/".to_string(),
+            start_after: Some("dir2/a/b/c/deep".to_string()),
+            continuation_token: None,
+            max_keys: 16,
+        })
+        .await
+        .unwrap();
+    assert_eq!(folded.common_prefixes, vec!["dir2/a/d/".to_string()]);
+    assert!(folded.contents.is_empty());
+
+    // 2. Paginated full fanout across all 64 sets (`max_keys = 11`) with tombstones.
+    let mut cursor = None;
+    let mut collected = BTreeSet::new();
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        let page = scale
+            .list_objects_v2_fanout(&ListObjectsV2Req {
+                bucket: bucket.to_string(),
+                prefix: "tenant/".to_string(),
+                delimiter: String::new(),
+                start_after: None,
+                continuation_token: cursor.clone(),
+                max_keys: 11,
+            })
+            .await
+            .unwrap();
+        for o in page.contents {
+            collected.insert(o.key);
+        }
+        if !page.is_truncated {
+            break;
+        }
+        cursor = page.next_continuation_token;
+        assert!(pages <= 32, "pagination exceeded expected bounds");
+    }
+    assert_eq!(collected, expected_live);
+
+    // 3. 4-node (16-drive) cross-set degraded fault + read/heal across sets 0..4.
+    let outage_vnodes = [0usize, 4, 8, 12];
+    for &vn in &outage_vnodes {
+        scale.crash_virtual_node(vn);
+    }
+    let mut updated_targets = Vec::new();
+    for (idx, (_, key, orig_payload)) in faulted_set_keys.iter().take(4).enumerate() {
+        let degraded_read = scale.get_object(bucket, key).await.unwrap();
+        assert_eq!(&degraded_read.payload, orig_payload);
+
+        let updated = format!("healed-after-4node-fault-{idx}").into_bytes();
+        scale
+            .put_object(bucket, key, &updated, Some(0))
+            .await
+            .unwrap();
+        let after_degraded_put = scale.get_object(bucket, key).await.unwrap();
+        assert_eq!(after_degraded_put.payload, updated);
+        updated_targets.push((key.clone(), updated));
+    }
+    for &vn in &outage_vnodes {
+        scale.restart_virtual_node(vn);
+    }
+    for (key, expected_payload) in &updated_targets {
+        scale.heal_object(bucket, key).await.unwrap();
+        let healed_read = scale.get_object(bucket, key).await.unwrap();
+        assert_eq!(&healed_read.payload, expected_payload);
+    }
+
+    // 4. 256-way concurrent batch lock coalescing across 256 virtual node owners.
+    let mgr = Arc::new(scale.batch_locks.clone());
+    let mut handles = Vec::with_capacity(256);
+    for owner_idx in 0..256usize {
+        let mgr_c = Arc::clone(&mgr);
+        handles.push(tokio::spawn(async move {
+            let owner = format!("n{:03}", owner_idx + 1);
+            let mut req = BatchLockRequest::new(&owner)
+                .with_all_or_nothing(true)
+                .with_coalesce_duplicates(true);
+            let own_key = format!("slot/key-{owner_idx:03}");
+            req.add_shared(own_key.clone());
+            req.add_exclusive(own_key);
+            req.add_shared("cluster/global-config");
+            let res = mgr_c.acquire_locks_batch(req).await;
+            assert!(res.all_acquired, "{owner} failed coalesced batch lock");
+            assert!(!res.self_deadlocked);
+            assert!(res.failed_locks.is_empty());
+            assert_eq!(res.coalesced_count, 2);
+            drop(res);
+        }));
+    }
+    for h in handles {
+        h.await.expect("256-way batch lock task");
+    }
+    assert_eq!(mgr.current_lock_counts(), (0, 0));
+}
