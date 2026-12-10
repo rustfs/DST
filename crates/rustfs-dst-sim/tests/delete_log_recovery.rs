@@ -149,39 +149,54 @@ fn records(bytes: &[u8]) -> impl Iterator<Item = Record> + '_ {
         .map(|line| serde_json::from_slice(line).unwrap())
 }
 
+fn apply_records(deletes: &mut BTreeMap<Delete, State>, bytes: &[u8]) {
+    for record in records(bytes) {
+        match record {
+            Record::Intent(delete, original) => {
+                assert!(deletes.insert(delete, State::Prepared(original)).is_none());
+            }
+            Record::Commit(delete) => {
+                // A durable prefix retirement can leave the terminal
+                // records in a younger segment without their INTENT.
+                if let Some(state) = deletes.get_mut(&delete) {
+                    assert!(matches!(state, State::Prepared(_)));
+                    *state = State::Committed;
+                }
+            }
+            Record::Done(delete) => {
+                if let Some(state) = deletes.get_mut(&delete) {
+                    assert!(matches!(state, State::Committed));
+                    *state = State::Done;
+                }
+            }
+            Record::Handover(delete) => {
+                if let Some(state) = deletes.get_mut(&delete) {
+                    assert!(matches!(state, State::Committed));
+                    *state = State::HandedOver;
+                }
+            }
+        }
+    }
+}
+
+fn durable_inspection_end(disk: &SimDiskIo) -> Option<usize> {
+    disk.read_durable_file_sync(INSPECTION_EXTENT)
+        .map(|bytes| serde_json::from_slice(&bytes).unwrap())
+}
+
 async fn replay(disk: &SimDiskIo) {
     let mut segments = disk.list_dir(LOG).await.unwrap();
     segments.sort_unstable();
     let mut deletes = BTreeMap::new();
     for segment in segments {
-        let bytes = disk.read_file(&format!("{LOG}/{segment}")).await.unwrap();
-        for record in records(&bytes) {
-            match record {
-                Record::Intent(delete, original) => {
-                    assert!(deletes.insert(delete, State::Prepared(original)).is_none());
-                }
-                Record::Commit(delete) => {
-                    // A durable prefix retirement can leave the terminal
-                    // records in a younger segment without their INTENT.
-                    if let Some(state) = deletes.get_mut(&delete) {
-                        assert!(matches!(state, State::Prepared(_)));
-                        *state = State::Committed;
-                    }
-                }
-                Record::Done(delete) => {
-                    if let Some(state) = deletes.get_mut(&delete) {
-                        assert!(matches!(state, State::Committed));
-                        *state = State::Done;
-                    }
-                }
-                Record::Handover(delete) => {
-                    if let Some(state) = deletes.get_mut(&delete) {
-                        assert!(matches!(state, State::Committed));
-                        *state = State::HandedOver;
-                    }
-                }
-            }
-        }
+        let path = format!("{LOG}/{segment}");
+        let bytes = disk.read_file(&path).await.unwrap();
+        let end = if path == FIRST {
+            durable_inspection_end(disk).unwrap_or(bytes.len())
+        } else {
+            bytes.len()
+        };
+        apply_records(&mut deletes, &bytes[..end]);
     }
     for (delete, state) in deletes {
         match state {
@@ -231,8 +246,7 @@ enum Observation {
 }
 
 async fn inspect_receipt(disk: &SimDiskIo, requested: Delete) -> Observation {
-    let durable_extent = disk.read_durable_file_sync(INSPECTION_EXTENT).unwrap();
-    let durable_end: usize = serde_json::from_slice(&durable_extent).unwrap();
+    let durable_end = durable_inspection_end(disk).unwrap();
     let log = disk.read_file(FIRST).await.unwrap();
     let (durable, pending) = log.split_at(durable_end);
 
@@ -244,19 +258,25 @@ async fn inspect_receipt(disk: &SimDiskIo, requested: Delete) -> Observation {
         return Observation::Deferred;
     }
 
+    let mut deletes = BTreeMap::new();
+    apply_records(&mut deletes, durable);
+    let state = deletes.get(&requested);
+    let has_commit = matches!(
+        state,
+        Some(State::Committed | State::Done | State::HandedOver)
+    );
     match disk.read_file(&requested.proof("committed")).await {
-        Ok(_)
-            if records(durable)
-                .any(|record| matches!(record, Record::Commit(entry) if entry == requested)) =>
-        {
-            Observation::Committed
-        }
+        Ok(_) if has_commit => Observation::Committed,
         Ok(_) => Observation::Deferred,
         Err(DiskError::NotFound(_)) => {
-            if records(durable)
-                .any(|record| matches!(record, Record::Intent(entry, _) if entry == requested))
-            {
+            if matches!(state, Some(State::Prepared(_))) {
                 Observation::Prepared
+            } else if has_commit
+                || deletes.iter().any(|(entry, state)| {
+                    entry.key == requested.key && matches!(state, State::Prepared(_))
+                })
+            {
+                Observation::Deferred
             } else {
                 Observation::Absent
             }
@@ -283,6 +303,7 @@ async fn heal_inspection_accepts_only_receipts_covered_by_the_synced_extent() {
         ..delete
     };
     let other = Delete { key: 2, ..delete };
+    let unrelated = Delete { key: 3, ..delete };
     for cut in [
         Cut::ReceiptOnly,
         Cut::ExtentSyncFailure,
@@ -304,7 +325,7 @@ async fn heal_inspection_accepts_only_receipts_covered_by_the_synced_extent() {
         disk.fsync_file(INSPECTION_EXTENT).await.unwrap();
         disk.fsync_dir("").await.unwrap();
         assert_eq!(inspect_receipt(&disk, delete).await, Observation::Prepared);
-        assert_eq!(inspect_receipt(&disk, older).await, Observation::Absent);
+        assert_eq!(inspect_receipt(&disk, older).await, Observation::Deferred);
 
         let receipt = delete.proof("committed");
         disk.write_file(&receipt, Bytes::from_static(b"receipt"))
@@ -342,10 +363,10 @@ async fn heal_inspection_accepts_only_receipts_covered_by_the_synced_extent() {
             Observation::Deferred
         };
         assert_eq!(inspect_receipt(&disk, delete).await, expected, "{cut:?}");
-        let expected_older = if cut == Cut::ExtentSyncFailure {
-            Observation::Deferred
-        } else {
+        let expected_older = if cut == Cut::AfterExtentSync {
             Observation::Absent
+        } else {
+            Observation::Deferred
         };
         assert_eq!(
             inspect_receipt(&disk, older).await,
@@ -358,6 +379,44 @@ async fn heal_inspection_accepts_only_receipts_covered_by_the_synced_extent() {
 
         disk.crash_and_reboot();
         assert_absent(&disk, &receipt).await;
+        assert_contents(&disk, FIRST, &log_before).await;
+        let expected_end = if cut == Cut::AfterExtentSync {
+            log_before.len()
+        } else {
+            prepared_end
+        };
+        assert_eq!(durable_inspection_end(&disk), Some(expected_end), "{cut:?}");
+        assert_contents(&disk, &delete.object(), b"old").await;
+        assert_eq!(
+            inspect_receipt(&disk, delete).await,
+            if cut == Cut::ReceiptOnly {
+                Observation::Prepared
+            } else {
+                Observation::Deferred
+            },
+            "{cut:?}"
+        );
+        assert_eq!(
+            inspect_receipt(&disk, older).await,
+            expected_older,
+            "{cut:?}"
+        );
+
+        replay(&disk).await;
+        if cut == Cut::AfterExtentSync {
+            assert_contents(&disk, &receipt, b"receipt").await;
+            assert_absent(&disk, &delete.proof("prepared")).await;
+            assert_absent(&disk, &delete.object()).await;
+            assert_eq!(inspect_receipt(&disk, delete).await, Observation::Committed);
+        } else {
+            assert_contents(&disk, &delete.proof("prepared"), b"old").await;
+            assert_absent(&disk, &receipt).await;
+            assert_contents(&disk, &delete.object(), b"old").await;
+        }
+        assert_contents(&disk, &other.proof("committed"), b"receipt").await;
+        assert_absent(&disk, &other.object()).await;
+        assert_eq!(inspect_receipt(&disk, other).await, Observation::Committed);
+        assert_eq!(inspect_receipt(&disk, unrelated).await, Observation::Absent);
         assert_contents(&disk, CONTROL, CONTROL_BYTES).await;
     }
 }
