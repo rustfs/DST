@@ -1,0 +1,43 @@
+name: Production MRF checkpoint recovery
+
+on:
+  workflow_dispatch:
+    inputs:
+      rustfs_ref:
+        description: RustFS commit SHA or ref containing the MRF checkpoint regression
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  mrf-checkpoint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Require a candidate ref
+        env:
+          RUSTFS_CANDIDATE_REF: ${{ inputs.rustfs_ref }}
+        run: test -n "$RUSTFS_CANDIDATE_REF"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: rustfs/rustfs
+          ref: ${{ inputs.rustfs_ref }}
+          path: rustfs-under-test
+          persist-credentials: false
+      - uses: ./rustfs-under-test/.github/actions/setup
+        with:
+          install-build-packaging-tools: 'false'
+          install-test-tools: 'false'
+          cache-save-if: 'false'
+      - name: Verify admitted MRF intents survive checkpoint replay
+        run: scripts/check-mrf-checkpoint.sh rustfs-under-test
