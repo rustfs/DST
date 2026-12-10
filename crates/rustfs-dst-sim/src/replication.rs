@@ -868,3 +868,54 @@ pub async fn run_bucket_replication_scenario(
     trace.push(format!("bucket_repl:replicated_keys={final_target_len}"));
     ops
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn expired_retention_rejection_survives_crash_without_blocking_other_targets() {
+        let disk = SimDiskIo::new("retention-rejection", SimRng::from_seed(10261));
+        let status = "version-status.json";
+        let expired_until = 100_i64;
+        let targets = ["rejected", "transient", "accepts-expired-retention"];
+
+        // The model persists the target's rejection and FAILED status in one
+        // object-version update. A transient target has no rejection evidence.
+        let initial = BTreeMap::from([
+            (targets[0], ("FAILED", Some(expired_until))),
+            (targets[1], ("FAILED", None)),
+            (targets[2], ("COMPLETED", None)),
+        ]);
+        let encoded = serde_json::to_vec(&initial).expect("serialize status");
+        disk.write_file("next.json", encoded.into())
+            .await
+            .expect("stage status");
+        disk.fsync_file("next.json").await.expect("sync status");
+        disk.rename("next.json", status)
+            .await
+            .expect("publish status");
+        disk.fsync_dir("").await.expect("sync directory");
+
+        // Recovered scanner and MRF reads should agree across process crashes.
+        for _ in 0..4 {
+            disk.crash_and_reboot();
+            let persisted = disk.read_file(status).await.expect("read committed status");
+            let recovered: BTreeMap<String, (String, Option<i64>)> =
+                serde_json::from_slice(&persisted).expect("decode recovered status");
+            let admit = |deadline, manual| {
+                targets
+                    .into_iter()
+                    .filter(|arn| {
+                        let (status, rejected_deadline) = &recovered[*arn];
+                        manual || (status == "FAILED" && *rejected_deadline != Some(deadline))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(admit(expired_until, false), ["transient"]);
+            assert!(admit(expired_until, true).contains(&"rejected"));
+            assert!(admit(expired_until + 1, false).contains(&"rejected"));
+            assert_eq!(recovered["rejected"].0, "FAILED");
+        }
+    }
+}
