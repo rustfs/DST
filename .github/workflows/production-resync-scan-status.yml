@@ -1,0 +1,49 @@
+name: Production bucket resync scan status
+
+on:
+  workflow_dispatch:
+    inputs:
+      rustfs_ref:
+        description: RustFS commit SHA or ref containing the resync scan regression
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      rustfs_ref:
+        description: RustFS commit SHA or ref containing the resync scan regression
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  resync-scan-status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Require a candidate ref
+        env:
+          RUSTFS_CANDIDATE_REF: ${{ inputs.rustfs_ref }}
+        run: test -n "$RUSTFS_CANDIDATE_REF"
+      - uses: actions/checkout@v4
+        with:
+          repository: rustfs/rustfs
+          ref: ${{ inputs.rustfs_ref }}
+          path: rustfs-under-test
+          persist-credentials: false
+      - uses: ./rustfs-under-test/.github/actions/setup
+        with:
+          install-build-packaging-tools: 'false'
+          install-test-tools: 'true'
+          cache-save-if: 'false'
+      - name: Run the native bucket resync scan regression
+        working-directory: rustfs-under-test
+        run: >-
+          cargo nextest run --locked -p rustfs-ecstore --lib --no-tests fail
+          -E 'test(=bucket::replication::replication_resyncer::tests::resync_dispatch_persists_scan_outcome)'
