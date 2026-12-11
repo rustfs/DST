@@ -135,3 +135,9 @@ Run `scripts/check-http1-etag.sh /path/to/rustfs` against a RustFS checkout cont
 Run `cargo test -p rustfs-dst-sim --test delete_log_recovery` for model coverage of [rustfs/rustfs#10197](https://github.com/rustfs/rustfs/issues/10197). The tests use `SimDiskIo` to discard unflushed writes, verify that a failed COMMIT sync leaves only the prepared proof, preserve a replacement after handover across rotation, and verify that a durable DONE still needs a namespace sync before checkpoint reclamation. The model covers one drive with deterministic power cuts. The RustFS `LocalDisk` code, physical filesystem behavior, and erasure quorum settlement need production tests.
 
 The Heal inspection case uses a visible legacy receipt and synced COMMIT bytes with a failed extent sync. It verifies that inspection accepts only receipts covered by the durable extent, defers an older transaction on the same key, and leaves the disk state unchanged.
+
+### Bucket resync scan status
+
+Run `cargo test -p rustfs-dst-sim --test bucket_resync_scan` for the [#10283](https://github.com/rustfs/rustfs/issues/10283) model. A second source page goes offline after the first page produces both replica progress and a refused version. The model reboots the status disk and checks that the incomplete-scan reason survives with the partial counts. After the page recovers, the complete scan exposes the refusal, and a successful retry clears the error.
+
+The [production workflow](.github/workflows/production-resync-scan-status.yml) runs the native dispatch and persistence regression on a RustFS candidate. Pass the candidate commit SHA as `rustfs_ref` for manual runs or reusable calls.
