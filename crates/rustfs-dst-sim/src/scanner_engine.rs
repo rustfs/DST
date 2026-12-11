@@ -3111,7 +3111,8 @@ pub async fn run_scanner_cross_duty_ordering_chaos_scenario(
 }
 
 /// [S11] `scanner-drive-replacement-and-unrecoverable-bitrot`: Exercises full bare-drive
-/// wipe (`SimDiskIo::wipe_drive`) rebuilt autonomously by Data Scanner, alongside an object
+/// wipe (`SimDiskIo::wipe_drive`) rebuilt by a checkpointed scanner sweep spanning
+/// the old 300s administrative deadline (rustfs#10282), alongside an object
 /// with `> parity_shards` corrupted shards (unrecoverable bitrot, INV-7) and ENOSPC delete
 /// recovery — verifying unrecoverable corruption is cleanly quarantined without wedging the
 /// scanner or blocking healthy healing, ILM, replication, or usage accounting.
@@ -3178,8 +3179,10 @@ pub async fn run_scanner_drive_replacement_and_unrecoverable_bitrot_scenario(
         }],
     );
 
+    scanner.bucket_quantum_objects = 2;
     let mut ops = 0u64;
     let mut healthy_keys = Vec::new();
+    let mut shard_paths = Vec::new();
     for i in 0..4 {
         let p = deterministic_bytes(&rng, 512, 1536);
         let obj = scanner
@@ -3195,6 +3198,7 @@ pub async fn run_scanner_drive_replacement_and_unrecoverable_bitrot_scenario(
             )
             .await
             .expect("seed healthy");
+        shard_paths.push(format!("bkt-replace/{}/{}/part.1", obj.key, obj.version_id));
         healthy_keys.push(obj.key);
         ops += 1;
     }
@@ -3231,17 +3235,68 @@ pub async fn run_scanner_drive_replacement_and_unrecoverable_bitrot_scenario(
     // Wipe an entire drive on the last node (bare-disk replacement) — leaves `total - 1 >= data_shards`
     // healthy shards for all healthy objects!
     let (wipe_node, wipe_drive, _) = slots[slots.len() - 1].clone();
+    let replacement = &site_a.nodes[&wipe_node].disks[wipe_drive];
+    let first_shard = replacement
+        .read_durable_file_sync(&shard_paths[0])
+        .expect("first healthy shard before the wipe");
+    let last_shard = replacement
+        .read_durable_file_sync(&shard_paths[3])
+        .expect("last healthy shard before the wipe");
     site_a.wipe_drive(&wipe_node, wipe_drive);
     probes.reachable(
         "scanner.wiped_drive_replacement_triggered",
         json!({"node": wipe_node, "drive": wipe_drive}),
     );
 
-    // Run scanner cycles: must rebuild wiped drive for all healthy objects, replicate them,
-    // publish certified usage, AND cleanly quarantine `doomed/corrupt` without wedging (INV-7)!
-    for _ in 0..3 {
+    // The first cycle processes the corrupt object and the first healthy object.
+    // Hold the next page until after the old deadline while the target is still incomplete.
+    let started = clock.now_instant();
+    ops += scanner.run_cycle(trace).await;
+    clock.advance(Duration::from_secs(301));
+    let elapsed = clock.now_instant().saturating_duration_since(started);
+    let checkpoint = scanner.bucket_checkpoints.get("bkt-replace");
+    let partial_rebuild = elapsed > Duration::from_secs(300)
+        && checkpoint == Some(&healthy_keys[1])
+        && replacement.read_durable_file_sync(&shard_paths[0]).as_ref() == Some(&first_shard)
+        && replacement
+            .read_durable_file_sync(&shard_paths[3])
+            .is_none();
+    probes.always(
+        "invariant.replacement_checkpoint_beyond_admin_deadline",
+        partial_rebuild,
+        json!({"elapsed_secs": elapsed.as_secs(), "checkpoint": checkpoint}),
+    );
+    if !partial_rebuild {
+        oracle.record_violation(
+            "replacement_checkpoint_beyond_admin_deadline",
+            "bkt-replace",
+            "expected a saved cursor and a partially rebuilt target after the old deadline",
+        );
+    }
+    trace.push(format!(
+        "replace_checkpoint={checkpoint:?}:elapsed={}",
+        elapsed.as_secs()
+    ));
+
+    for _ in 0..2 {
         clock.advance(Duration::from_secs(5));
         ops += scanner.run_cycle(trace).await;
+    }
+
+    let resumed = scanner.bucket_checkpoints.is_empty()
+        && replacement.read_durable_file_sync(&shard_paths[0]).as_ref() == Some(&first_shard)
+        && replacement.read_durable_file_sync(&shard_paths[3]).as_ref() == Some(&last_shard);
+    probes.always(
+        "invariant.replacement_resumed_and_completed",
+        resumed,
+        json!({"remaining_checkpoints": scanner.bucket_checkpoints.len()}),
+    );
+    if !resumed {
+        oracle.record_violation(
+            "replacement_resumed_and_completed",
+            "bkt-replace",
+            "expected the remaining page to commit without losing the first rebuilt shard",
+        );
     }
 
     // Check INV-7: doomed object was quarantined and did not block healthy objects.
@@ -3307,6 +3362,30 @@ fn hex_prefix(bytes: &[u8; 32]) -> String {
 mod tests {
     use super::*;
     use crate::topology::TopologyKind;
+
+    #[tokio::test]
+    async fn checkpointed_drive_replacement_crosses_old_admin_deadline_on_4x1() {
+        let probes = ProbeRegistry::new();
+        let mut oracle = ConsistencyOracle::new(probes.clone());
+        let mut trace = Vec::new();
+        run_scanner_drive_replacement_and_unrecoverable_bitrot_scenario(
+            TopologySpec::new("4x1", 4, 1),
+            2026,
+            probes.clone(),
+            &mut oracle,
+            &mut trace,
+        )
+        .await;
+
+        assert!(oracle.violations().is_empty(), "{:?}", oracle.violations());
+        let stats = probes.snapshot();
+        for name in [
+            "invariant.replacement_checkpoint_beyond_admin_deadline",
+            "invariant.replacement_resumed_and_completed",
+        ] {
+            assert!(stats.get(name).is_some_and(|probe| probe.pass_count == 1));
+        }
+    }
 
     #[tokio::test]
     async fn disk_io_budget_throttles_when_iops_or_bytes_exceeded() {
