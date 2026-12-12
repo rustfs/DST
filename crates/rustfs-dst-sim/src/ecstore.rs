@@ -9401,6 +9401,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn issue_10308_heal_and_restart_preserve_subquorum_delete_evidence() {
+        for (key, live_copies, split) in [("split", 11, true), ("legacy-backups", 10, false)] {
+            let cluster = SimCluster::new_with_config(
+                TopologyKind::FourByFour.spec(),
+                10308,
+                ClusterSimConfig {
+                    buggify_prob: 0.0,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(cluster.topology.data_shards, 12);
+            assert_eq!(cluster.topology.total_drives, 16);
+            let bucket = "subquorum-delete";
+            let object_dir = format!("{bucket}/{key}");
+            let meta_path = format!("{object_dir}/xl.meta");
+            let put = cluster
+                .put_object("n1", bucket, key, b"retained", PutConditions::default())
+                .await
+                .expect("commit a healthy starting object");
+            let slots = cluster.drive_slots();
+            for (idx, (node, drive, _)) in slots.iter().enumerate().skip(live_copies) {
+                let disk = &cluster.nodes[node].disks[*drive];
+                if split && idx == live_copies {
+                    let marker = XlMeta {
+                        bucket: bucket.to_owned(),
+                        key: key.to_owned(),
+                        ..delete_meta(put.generation + 1)
+                    };
+                    let bytes = serde_json::to_vec(&marker).expect("encode simulated marker");
+                    disk.write_file(&meta_path, bytes.into()).await.unwrap();
+                    disk.fsync_file(&meta_path).await.unwrap();
+                } else {
+                    if !split {
+                        let backup = disk.read_file(&meta_path).await.unwrap();
+                        let backup_dir = format!("{object_dir}/legacy");
+                        let backup_path = format!("{backup_dir}/xl.meta.bkp");
+                        disk.create_dir_all(&backup_dir).await.unwrap();
+                        disk.write_file(&backup_path, backup).await.unwrap();
+                        disk.fsync_file(&backup_path).await.unwrap();
+                        fsync_dir_chain(disk, &backup_dir).await.unwrap();
+                    }
+                    disk.remove_file(&meta_path).await.unwrap();
+                }
+                disk.fsync_dir(&object_dir).await.unwrap();
+            }
+
+            let snapshot = async || {
+                let mut files = BTreeMap::new();
+                for (node, drive, slot) in &slots {
+                    let disk = &cluster.nodes[node].disks[*drive];
+                    for path in disk.all_files() {
+                        files.insert((*slot, path.clone()), disk.read_file(&path).await.unwrap());
+                    }
+                }
+                files
+            };
+            let before = snapshot().await;
+            for peer in ["n2", "n3"] {
+                match (split, cluster.get_object(peer, bucket, key).await) {
+                    (
+                        true,
+                        Err(StoreError::ReadQuorumNotMet {
+                            healthy: 11,
+                            required: 12,
+                        }),
+                    ) => {}
+                    (false, Err(StoreError::NotFound(_))) => {}
+                    result => panic!("{key}: unexpected read result: {result:?}"),
+                }
+                assert_eq!(
+                    cluster.heal_object_locked(peer, bucket, key).await,
+                    Ok(0),
+                    "{key}"
+                );
+                assert_eq!(snapshot().await, before, "{key}: heal changed evidence");
+                for (node, drive, _) in &slots {
+                    cluster.nodes[node].disks[*drive].crash_and_reboot();
+                }
+                assert_eq!(
+                    cluster.rehydrate_delete_recovery_from_durable_media(0),
+                    0,
+                    "{key}"
+                );
+                assert_eq!(snapshot().await, before, "{key}: reboot changed evidence");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn failed_upload_part_removes_only_that_attempt() {
         let mut cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 14);
         for (node_id, drive_idx, _) in cluster.drive_slots().into_iter().skip(3) {
